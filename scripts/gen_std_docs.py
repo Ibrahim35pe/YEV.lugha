@@ -267,7 +267,7 @@ def status_page(units, rows, header, unit_counts):
     return "\n".join(out)
 
 
-def index(units, rows, unit_counts):
+def index(units, rows, header, unit_counts):
     with_example = sum(1 for u in units
                        if (EXAMPLES / f"{u}.yev").exists())
     out = ["# YEV standard library reference", "",
@@ -287,7 +287,9 @@ def index(units, rows, unit_counts):
            f"device/platform proof — {unit_counts[2]}; (3) not yet "
            f"complete in the documents' full sense — "
            f"{unit_counts[3]}. The audit counter counts components "
-           "(5 and 32); [STATUS.md](STATUS.md) reconciles the two "
+           f"({header['audit_components_complete']} and "
+           f"{header['audit_components_except_device']}); "
+           "[STATUS.md](STATUS.md) reconciles the two "
            "and lists every unit.", "",
            "New to the language? Start with the "
            "[language guide](../guide/README.md).", "",
@@ -309,7 +311,7 @@ def main():
     units = sorted(p.stem for p in STD.glob("*.yev"))
     rows, header, unit_counts = load_status(units)
     pages = {f"{u}.md": page(u, rows[u]) for u in units}
-    pages["README.md"] = index(units, rows, unit_counts)
+    pages["README.md"] = index(units, rows, header, unit_counts)
     pages["STATUS.md"] = status_page(units, rows, header, unit_counts)
     stale = []
     for name, content in pages.items():

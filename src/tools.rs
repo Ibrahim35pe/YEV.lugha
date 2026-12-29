@@ -6501,7 +6501,7 @@ fn safe_package_path(path: &str) -> bool {
         && path.len() <= 512
         && !path.starts_with('/')
         && !path.contains('\\')
-        && !path.contains('\0')
+        && !path.chars().any(|c| c.is_control())
         && path.split('/').count() <= 32
         && path
             .split('/')
@@ -14959,6 +14959,7 @@ const YEV_STD_CRYPTO: &str = include_str!("../std/crypto.yev");
 const YEV_STD_X509: &str = include_str!("../std/x509.yev");
 const YEV_STD_TLS: &str = include_str!("../std/tls.yev");
 const YEV_STD_HTTP: &str = include_str!("../std/http.yev");
+const YEV_STD_CONCURRENT: &str = include_str!("../std/concurrent.yev");
 const YEV_STD_HTTP2: &str = include_str!("../std/http2.yev");
 const YEV_STD_HTTPS: &str = include_str!("../std/https.yev");
 
@@ -14974,6 +14975,10 @@ fn yev_https_program(main_source: &str) -> String {
         YEV_STD_X509,
         YEV_STD_TLS,
         YEV_STD_HTTP,
+        // std/http2.yev imports concurrent.yev (Mutex for the
+        // shared connection); without it the serve helper does
+        // not compile and `registry serve` cannot start.
+        YEV_STD_CONCURRENT,
         YEV_STD_HTTP2,
         YEV_STD_HTTPS,
     ] {
@@ -15902,21 +15907,43 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8], private: bool) -> Result<(
     // one process must not share a temp path (pid alone
     // collided once serving became concurrent).
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let unique = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{unique}", std::process::id()));
-    {
-        use std::io::Write;
+    // create_new + retry: never follow a symlink planted at a
+    // predictable temp name (that would redirect private bytes,
+    // e.g. a bearer-token request file, into a victim file).
+    let mut tmp = path.to_path_buf();
+    let mut opened = None;
+    for _ in 0..64 {
+        let unique = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        tmp = path.with_extension(format!(
+            "tmp-{}-{unique}-{nanos}",
+            std::process::id()
+        ));
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         if private {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
         let _ = private;
-        let mut file = options
-            .open(&tmp)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        match options.open(&tmp) {
+            Ok(file) => {
+                opened = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot write {}: {e}", tmp.display())),
+        }
+    }
+    let Some(mut file) = opened else {
+        return Err(format!("cannot create a unique temp file beside {}", path.display()));
+    };
+    {
+        use std::io::Write;
         file.write_all(bytes)
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
         file.sync_all()

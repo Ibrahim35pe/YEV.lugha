@@ -36,6 +36,7 @@ fn start() -> Server {
         token: Some("tok".to_string()),
         allow_anonymous_publish: false,
         yevc: PathBuf::from("yevc"),
+        allowed_hosts: vec![],
     });
     std::thread::spawn(move || yev_studio::serve(listener, app));
     Server { addr, registry_dir }
@@ -62,7 +63,7 @@ fn request(server: &Server, raw: &str) -> (u16, String) {
 fn get(server: &Server, path: &str) -> (u16, String) {
     request(
         server,
-        &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+        &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
     )
 }
 
@@ -70,7 +71,7 @@ fn post(server: &Server, path: &str, body: &str) -> (u16, String) {
     request(
         server,
         &format!(
-            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n{body}",
             body.len()
         ),

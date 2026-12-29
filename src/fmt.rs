@@ -27,7 +27,6 @@
 //! over the corpus by `scripts/check_deepen9_fmt.py`.
 use crate::ast::*;
 use crate::diag::Span;
-use crate::lexer::{raw_string_end, raw_string_hashes};
 
 /// Format, preserving comments found in `source` (the text
 /// `prog` was parsed from).
@@ -88,100 +87,6 @@ pub fn format_program_with_source(prog: &Program, source: &str) -> String {
     wrap_long_lines(&out)
 }
 
-/// Index just past the string literal at `chars[i]` --
-/// plain `"..."`, interpolated `f"...{expr}..."` (holes
-/// scanned as code, so nested plain/f/raw literals and
-/// char literals inside them are skipped whole), or
-/// Closure69-a raw `r"..."` / `r#"..."#` (no escapes, so
-/// a backslash before the closing quote does not extend
-/// it, and quotes inside hash delimiters are content).
-/// `None` when no string literal starts there. An
-/// unterminated literal (a multiline raw string seen one
-/// line at a time) returns `chars.len()`.
-fn skip_string_literal(chars: &[char], i: usize) -> Option<usize> {
-    match chars.get(i) {
-        Some('"') => Some(skip_plain_string(chars, i)),
-        Some('f') if chars.get(i + 1) == Some(&'"') => Some(skip_fstring(chars, i)),
-        Some('r') => {
-            raw_string_end(chars, i).or_else(|| raw_string_hashes(chars, i).map(|_| chars.len()))
-        }
-        _ => None,
-    }
-}
-
-fn skip_plain_string(chars: &[char], i: usize) -> usize {
-    // chars[i] is the opening quote.
-    let mut i = i + 1;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => i += 2,
-            '"' => return i + 1,
-            '\n' => return i,
-            _ => i += 1,
-        }
-    }
-    i
-}
-
-fn skip_fstring(chars: &[char], i: usize) -> usize {
-    // chars[i] is `f`, chars[i + 1] the opening quote.
-    let mut i = i + 2;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => i += 2,
-            '"' => return i + 1,
-            '\n' => return i,
-            '{' if chars.get(i + 1) == Some(&'{') => i += 2,
-            '}' if chars.get(i + 1) == Some(&'}') => i += 2,
-            '{' => {
-                i += 1;
-                let mut depth = 1usize;
-                while i < chars.len() && depth > 0 {
-                    if let Some(end) = skip_string_literal(chars, i) {
-                        i = end;
-                        continue;
-                    }
-                    match chars[i] {
-                        '\'' => {
-                            i += 1;
-                            while i < chars.len() && chars[i] != '\n' {
-                                if chars[i] == '\\' {
-                                    i += 2;
-                                    continue;
-                                }
-                                let closed = chars[i] == '\'';
-                                i += 1;
-                                if closed {
-                                    break;
-                                }
-                            }
-                        }
-                        '/' if chars.get(i + 1) == Some(&'*') => {
-                            i = skip_block_comment(chars, i);
-                        }
-                        '/' if chars.get(i + 1) == Some(&'/') => {
-                            while i < chars.len() && chars[i] != '\n' {
-                                i += 1;
-                            }
-                        }
-                        '{' => {
-                            depth += 1;
-                            i += 1;
-                        }
-                        '}' => {
-                            depth -= 1;
-                            i += 1;
-                        }
-                        _ => i += 1,
-                    }
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    i
-}
-
 /// Line wrapping (closure stage 9, extended closure21): a
 /// formatted line longer than 100 columns is broken at the
 /// first construct that can break, in order: a bracket,
@@ -231,23 +136,14 @@ fn skip_block_comment(chars: &[char], mut i: usize) -> usize {
 fn wrap_long_lines(text: &str) -> String {
     let mut out = String::new();
     let mut in_block_comment = 0usize;
-    // Closure69-a: hash count of a multiline raw string
-    // this line starts inside, if any. Lines that start
-    // or end inside a raw literal are emitted verbatim:
-    // wrapping or reindenting them would change the
-    // string's value.
-    let mut in_raw: Option<usize> = None;
     for line in text.lines() {
-        let starts_in_raw = in_raw.is_some();
-        let (next_comment, next_raw) = line_state_after(line, in_block_comment, in_raw);
-        if in_block_comment > 0 || starts_in_raw || next_raw.is_some() {
+        if in_block_comment > 0 {
             out.push_str(line);
         } else {
             out.push_str(&wrap_one_line(line));
         }
         out.push('\n');
-        in_block_comment = next_comment;
-        in_raw = next_raw;
+        in_block_comment = block_comment_state(line, in_block_comment);
     }
     if !text.ends_with('\n') && out.ends_with('\n') {
         out.pop();
@@ -255,36 +151,15 @@ fn wrap_long_lines(text: &str) -> String {
     out
 }
 
-/// Block-comment nesting depth and multiline-raw-string
-/// hash count at the end of `line`, given the state it
-/// started in (closure53-a: comments nest; Closure69-a:
-/// a raw literal may span lines, and comment markers or
-/// quotes inside it are content). Strings, char literals
-/// and line comments are skipped so markers inside them
-/// do not flip the state.
-fn line_state_after(
-    line: &str,
-    mut depth: usize,
-    mut raw_hashes: Option<usize>,
-) -> (usize, Option<usize>) {
+/// Block-comment nesting depth at the end of `line`,
+/// given the depth it started at (closure53-a: comments
+/// nest). Strings, char literals and line comments are
+/// skipped so comment markers inside them do not flip
+/// the state.
+fn block_comment_state(line: &str, mut depth: usize) -> usize {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if let Some(hashes) = raw_hashes {
-            if chars[i] == '"' {
-                let mut k = 0usize;
-                while chars.get(i + 1 + k) == Some(&'#') {
-                    k += 1;
-                }
-                if k >= hashes {
-                    i += 1 + hashes;
-                    raw_hashes = None;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
         if depth > 0 {
             if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
                 depth += 1;
@@ -298,25 +173,19 @@ fn line_state_after(
             continue;
         }
         match chars[i] {
-            '"' | 'f' | 'r' if skip_string_literal(&chars, i).is_some() => {
-                let end = skip_string_literal(&chars, i).unwrap();
-                if end >= chars.len() {
-                    // A multiline raw literal opens on this
-                    // line (directly, or inside an f-string
-                    // hole): the rest of the line is content.
-                    let mut j = i;
-                    while j < chars.len() {
-                        if chars[j] == 'r' {
-                            if let Some(hashes) = raw_string_hashes(&chars, j) {
-                                if raw_string_end(&chars, j).is_none() {
-                                    return (depth, Some(hashes));
-                                }
-                            }
-                        }
-                        j += 1;
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
                     }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
                 }
-                i = end;
             }
             '\'' if chars.get(i + 2) == Some(&'\'') => i += 3,
             '\'' if chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'') => i += 4,
@@ -328,20 +197,30 @@ fn line_state_after(
             _ => i += 1,
         }
     }
-    (depth, raw_hashes)
+    depth
 }
 
 /// Byte index of a trailing `//` comment outside strings,
 /// char literals and block comments, if any.
 fn trailing_line_comment(line: &str) -> Option<usize> {
     let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let plain: Vec<char> = chars.iter().map(|(_, c)| *c).collect();
     let mut i = 0;
     while i < chars.len() {
         let (byte, c) = chars[i];
         match c {
-            '"' | 'f' | 'r' if skip_string_literal(&plain, i).is_some() => {
-                i = skip_string_literal(&plain, i).unwrap();
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i].1 == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i].1 == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
             }
             '\'' if chars.get(i + 2).map(|(_, c)| *c) == Some('\'') => i += 3,
             '\'' if chars.get(i + 1).map(|(_, c)| *c) == Some('\\')
@@ -414,8 +293,19 @@ fn wrap_code_line(line: &str, depth: usize) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            '"' | 'f' | 'r' if skip_string_literal(&bytes, i).is_some() => {
-                i = skip_string_literal(&bytes, i).unwrap();
+            '"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
                 continue;
             }
             '\'' if bytes.get(i + 2) == Some(&'\'') => {
@@ -494,8 +384,19 @@ fn wrap_at_dots(line: &str) -> Option<String> {
     while i < chars.len() {
         let c = chars[i];
         match c {
-            '"' | 'f' | 'r' if skip_string_literal(&chars, i).is_some() => {
-                i = skip_string_literal(&chars, i).unwrap();
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
                 continue;
             }
             '\'' if chars.get(i + 2) == Some(&'\'') => {
@@ -572,8 +473,19 @@ fn wrap_lambda_params(line: &str) -> Option<String> {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
-        if let Some(end) = skip_string_literal(&chars, i) {
-            i = end;
+        if chars[i] == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
             continue;
         }
         if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
@@ -605,8 +517,14 @@ fn wrap_lambda_params(line: &str) -> Option<String> {
         let mut j = i + 1;
         while j < chars.len() {
             match chars[j] {
-                '"' | 'f' | 'r' if skip_string_literal(&chars, j).is_some() => {
-                    j = skip_string_literal(&chars, j).unwrap() - 1;
+                '"' => {
+                    j += 1;
+                    while j < chars.len() && chars[j] != '"' {
+                        if chars[j] == '\\' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
                 }
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => depth -= 1,
@@ -691,8 +609,19 @@ fn try_wrap_angle(line: &str, bytes: &[char], open: usize, wrap_depth: usize) ->
     let mut i = open;
     while i < bytes.len() {
         match bytes[i] {
-            '"' | 'f' | 'r' if skip_string_literal(bytes, i).is_some() => {
-                i = skip_string_literal(bytes, i).unwrap();
+            '"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
                 continue;
             }
             '/' if bytes.get(i + 1) == Some(&'*') => {
@@ -815,8 +744,23 @@ fn wrap_at_operators(line: &str) -> Option<String> {
     while i < chars.len() {
         let c = chars[i];
         match c {
-            '"' | 'f' | 'r' if skip_string_literal(&chars, i).is_some() => {
-                i = skip_string_literal(&chars, i).unwrap();
+            '"' => {
+                // Skip a string literal (f-string holes are
+                // inside the quotes; breaking there would
+                // need hole awareness, so the whole literal
+                // is opaque here).
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
                 continue;
             }
             '\'' => {
@@ -916,8 +860,19 @@ fn try_wrap_at(line: &str, bytes: &[char], open: usize, wrap_depth: usize) -> Op
     let mut i = open;
     while i < bytes.len() {
         match bytes[i] {
-            '"' | 'f' | 'r' if skip_string_literal(bytes, i).is_some() => {
-                i = skip_string_literal(bytes, i).unwrap();
+            '"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == '\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == '"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
                 continue;
             }
             '\'' if bytes.get(i + 2) == Some(&'\'') => {
@@ -1183,10 +1138,10 @@ impl CommentScanner {
                 self.i += 1;
                 self.code_on_line = true;
                 return;
-            } else if c == '"'
-                || (c == 'f' && self.peek(1) == Some('"'))
-                || (c == 'r' && raw_string_hashes(&self.chars, self.i).is_some())
-            {
+            } else if c == 'r' && self.raw_string_hashes().is_some() {
+                let hashes = self.raw_string_hashes().unwrap();
+                self.scan_raw_string(hashes);
+            } else if c == '"' || (c == 'f' && self.peek(1) == Some('"')) {
                 self.scan_string(c == 'f');
             } else if c == '\'' {
                 // Character literal: `'/'`, `'\''`, `'\u{7d}'`,
@@ -1283,30 +1238,59 @@ impl CommentScanner {
         }
     }
 
+    /// If a raw string `r"..."` / `r#"..."#` starts at the
+    /// cursor, its '#' count. A preceding identifier
+    /// character means the `r` is part of a name, not a
+    /// raw-string opener.
+    fn raw_string_hashes(&self) -> Option<usize> {
+        if self.i > 0 {
+            let prev = self.chars[self.i - 1];
+            if prev.is_alphanumeric() || prev == '_' {
+                return None;
+            }
+        }
+        let mut hashes = 0usize;
+        while self.peek(1 + hashes) == Some('#') {
+            hashes += 1;
+        }
+        if self.peek(1 + hashes) == Some('"') {
+            Some(hashes)
+        } else {
+            None
+        }
+    }
+
+    /// Scan a raw string at the cursor: no escapes, may span
+    /// lines, ends at a quote followed by `hashes` '#'.
+    /// Comment markers inside are text, never comments.
+    fn scan_raw_string(&mut self, hashes: usize) {
+        self.code_on_line = true;
+        self.i += hashes + 2; // r, the '#'s, opening quote
+        while self.i < self.chars.len() {
+            let c = self.chars[self.i];
+            if c == '"'
+                && (0..hashes).all(|k| self.peek(1 + k) == Some('#'))
+            {
+                self.i += hashes + 1;
+                return;
+            }
+            if c == '\n' {
+                self.line += 1;
+                self.i += 1;
+                self.line_start = self.i;
+                self.code_on_line = true;
+                continue;
+            }
+            self.i += 1;
+        }
+    }
+
     /// Scan a string literal starting at the opening quote
     /// (or the `f` before it). Interpolated holes are scanned
     /// as code so their comments are collected; `{{` and
     /// `}}` are literal braces in the text.
     fn scan_string(&mut self, interpolated: bool) {
         self.code_on_line = true;
-        if self.chars.get(self.i) == Some(&'r') {
-            // Closure69-a: raw literal; comment markers and
-            // braces inside are content, and it may span
-            // lines, so line tracking advances through it.
-            let end = raw_string_end(&self.chars, self.i).unwrap_or(self.chars.len());
-            while self.i < end {
-                if self.chars[self.i] == '\n' {
-                    self.line += 1;
-                    self.i += 1;
-                    self.line_start = self.i;
-                    self.code_on_line = false;
-                } else {
-                    self.i += 1;
-                }
-            }
-            self.code_on_line = true;
-            return;
-        }
         if interpolated {
             self.i += 1; // the `f`
         }
@@ -1370,86 +1354,6 @@ impl Formatter {
         self.comments.get(self.next_comment)
     }
 
-    /// Position just past the raw literal opening at
-    /// `(line, col)` (1-based), scanning across lines, or
-    /// `None` when no raw literal opens there or it is
-    /// unterminated (Closure69-a).
-    fn skip_raw_source(&self, line: usize, col: usize) -> Option<(usize, usize)> {
-        let text = self.source_lines.get(line.checked_sub(1)?)?;
-        let hashes = raw_string_hashes(text, col.checked_sub(1)?)?;
-        let mut l = line;
-        let mut start = col - 1 + 1 + hashes + 1;
-        loop {
-            let text = self.source_lines.get(l - 1)?;
-            let mut i = start;
-            while i < text.len() {
-                if text[i] == '"' {
-                    let mut k = 0usize;
-                    while text.get(i + 1 + k) == Some(&'#') {
-                        k += 1;
-                    }
-                    if k >= hashes {
-                        return Some((l, i + hashes + 2));
-                    }
-                }
-                i += 1;
-            }
-            l += 1;
-            start = 0;
-        }
-    }
-
-    /// Render a string literal value, preserving the raw
-    /// form it was written in when the source at `span`
-    /// is exactly that raw literal (Closure69-a: the AST
-    /// holds only the decoded value, so the source is
-    /// checked character for character; a synthetic or
-    /// desugared string falls back to the escaped form).
-    /// Annotation arguments and import paths have no
-    /// expression span to check and canonicalize to the
-    /// escaped form, which is the same value.
-    fn str_literal(&self, span: Span, s: &str) -> String {
-        if let Some(raw) = self.raw_source_form(span, s) {
-            return raw;
-        }
-        format!("\"{}\"", escape(s))
-    }
-
-    fn raw_source_form(&self, span: Span, s: &str) -> Option<String> {
-        let line = self.source_lines.get(span.line.checked_sub(1)?)?;
-        let start = span.col.checked_sub(1)?;
-        let hashes = raw_string_hashes(line, start)?;
-        let candidate = format!("r{}\"{}\"{}", "#".repeat(hashes), s, "#".repeat(hashes));
-        // Source text from the span, lines joined with LF
-        // (source_lines already dropped each CRLF's CR, and
-        // the lexer normalized CRLF in the value to LF, so
-        // the two agree). Only as much as the candidate.
-        let want = candidate.chars().count();
-        let mut src = String::new();
-        let mut have = 0usize;
-        let mut l = span.line;
-        while have < want {
-            let text = self.source_lines.get(l - 1)?;
-            let from = if l == span.line { start } else { 0 };
-            if from > text.len() {
-                return None;
-            }
-            src.extend(&text[from..]);
-            have += text.len() - from;
-            if have >= want {
-                break;
-            }
-            src.push('\n');
-            have += 1;
-            l += 1;
-        }
-        if src.starts_with(&candidate) {
-            Some(candidate)
-        } else {
-            None
-        }
-    }
-
     fn source_char(&self, pos: (usize, usize)) -> Option<char> {
         self.source_lines
             .get(pos.0.checked_sub(1)?)
@@ -1491,11 +1395,8 @@ impl Formatter {
         let mut depth = 0usize;
         let mut line = open.0;
         let mut scanned = 0usize;
-        let mut resume_col: Option<usize> = None;
         while let Some(text) = self.source_lines.get(line - 1) {
-            let mut col = resume_col
-                .take()
-                .unwrap_or(if line == open.0 { open.1 } else { 1 });
+            let mut col = if line == open.0 { open.1 } else { 1 };
             while col <= text.len() {
                 scanned += 1;
                 if scanned > 200_000 {
@@ -1515,19 +1416,6 @@ impl Formatter {
                                 }
                                 _ => col += 1,
                             }
-                        }
-                    }
-                    // Closure69-a: parentheses inside a raw
-                    // literal (possibly multiline) are text.
-                    'r' if raw_string_hashes(text, col - 1).is_some() => {
-                        match self.skip_raw_source(line, col) {
-                            Some((l, c)) if l == line => col = c,
-                            Some((l, c)) => {
-                                line = l;
-                                resume_col = Some(c);
-                                break;
-                            }
-                            None => return None,
                         }
                     }
                     '\'' if text.get(col + 1) == Some(&'\'') => col += 3,
@@ -1573,9 +1461,7 @@ impl Formatter {
                     _ => col += 1,
                 }
             }
-            if resume_col.is_none() {
-                line += 1;
-            }
+            line += 1;
         }
         None
     }
@@ -2322,7 +2208,6 @@ impl Formatter {
         marker: &str,
         indent: usize,
     ) -> String {
-        let mut rendered = rendered;
         let aligned = self
             .scan_pattern_source(scan_from, boundary)
             .and_then(|(mut source_tokens, _, comments)| {
@@ -2344,7 +2229,6 @@ impl Formatter {
                 Some((source_tokens, inside))
             })
             .and_then(|(source_tokens, inside)| {
-                rendered = preserve_raw_pattern_tokens(rendered.clone(), &source_tokens);
                 self.claim_aligned(rendered.clone(), &source_tokens, &inside, indent)
             });
         let out = aligned.unwrap_or(rendered);
@@ -2579,11 +2463,10 @@ impl Formatter {
             return rendered;
         };
         if source_tokens.len() != k
-            || !source_tokens.iter().zip(&rendered_tokens).all(|(a, b)| {
-                a == b
-                    || ((a.starts_with('"') || a.starts_with("r\"") || a.starts_with("r#"))
-                        && b.starts_with('"'))
-            })
+            || !source_tokens
+                .iter()
+                .zip(&rendered_tokens)
+                .all(|(a, b)| a == b || (a.starts_with('"') && b.starts_with('"')))
         {
             return rendered;
         }
@@ -3236,17 +3119,6 @@ impl Formatter {
             let next = chars.get(col).copied();
             match c {
                 '}' => return true,
-                // Closure69-a: a `}` inside a raw literal
-                // is text, not the closing brace.
-                'r' if raw_string_hashes(chars, col - 1).is_some() => {
-                    match self.skip_raw_source(line, col) {
-                        Some((l, c)) => {
-                            line = l;
-                            col = c;
-                        }
-                        None => return false,
-                    }
-                }
                 '"' => {
                     col += 1;
                     while col <= chars.len() {
@@ -3827,6 +3699,27 @@ fn escape(s: &str) -> String {
     out
 }
 
+/// Print a string value as a literal. Values containing a
+/// newline or a quote use the raw form `r#"..."#` (with as
+/// many '#' as the value needs) so embedded HTML/JSON stays
+/// readable and formatting stays idempotent: the raw form
+/// lexes back to the same value and prints the same way.
+/// Values with other control characters keep escapes.
+fn string_literal(s: &str) -> String {
+    let raw_ok = (s.contains('\n') || s.contains('"'))
+        && s.chars()
+            .all(|c| c == '\n' || c == '\t' || ((c as u32) >= 0x20 && (c as u32) != 0x7f));
+    if !raw_ok {
+        return format!("\"{}\"", escape(s));
+    }
+    let mut hashes = 1usize;
+    while s.contains(&format!("\"{}", "#".repeat(hashes))) {
+        hashes += 1;
+    }
+    let marks = "#".repeat(hashes);
+    format!("r{marks}\"{s}\"{marks}")
+}
+
 fn annotation_text(ann: &Annotation) -> String {
     if ann.args.is_empty() {
         format!("@{}", ann.name)
@@ -3882,11 +3775,7 @@ fn align_tokens(source: &[String], rendered: &[String]) -> Vec<usize> {
     fn literal_class(token: &str) -> Option<char> {
         let first = token.chars().next()?;
         match first {
-            '"' => Some('"'),
-            // Closure69-a: a raw literal aligns with the
-            // plain string it may render as, and vice versa.
-            'r' if token.starts_with("r\"") || token.starts_with("r#") => Some('"'),
-            '\'' => Some('\''),
+            '"' | '\'' => Some(first),
             c if c.is_ascii_digit() => Some('0'),
             _ => None,
         }
@@ -4008,11 +3897,7 @@ fn align_tokens_greedy(source: &[String], rendered: &[String]) -> Vec<usize> {
     fn literal_class(token: &str) -> Option<char> {
         let first = token.chars().next()?;
         match first {
-            '"' => Some('"'),
-            // Closure69-a: a raw literal aligns with the
-            // plain string it may render as, and vice versa.
-            'r' if token.starts_with("r\"") || token.starts_with("r#") => Some('"'),
-            '\'' => Some('\''),
+            '"' | '\'' => Some(first),
             c if c.is_ascii_digit() => Some('0'),
             _ => None,
         }
@@ -4175,19 +4060,6 @@ fn pattern_tokens(rendered: &str) -> Vec<(String, usize)> {
 fn scan_pattern_token(chars: &[(char, usize, usize)], i: usize) -> Option<(String, usize)> {
     let c = chars.get(i)?.0;
     let peek = |j: usize| chars.get(j).map(|(c, _, _)| *c);
-    // Closure69-a: a raw literal is one pattern token,
-    // exactly as written (it may span lines in source;
-    // the flattened chars carry the newline).
-    if c == 'r' && matches!(peek(i + 1), Some('"') | Some('#')) {
-        let plain: Vec<char> = chars[i..].iter().map(|(c, _, _)| *c).collect();
-        if raw_string_hashes(&plain, 0).is_some() {
-            let end = raw_string_end(&plain, 0)?;
-            return Some((
-                chars[i..i + end].iter().map(|(c, _, _)| c).collect(),
-                i + end,
-            ));
-        }
-    }
     if c.is_alphanumeric() || c == '_' {
         let mut j = i;
         while peek(j).is_some_and(|c| c.is_alphanumeric() || c == '_') {
@@ -4232,90 +4104,6 @@ fn scan_pattern_token(chars: &[(char, usize, usize)], i: usize) -> Option<(Strin
     Some((c.to_string(), i + 1))
 }
 
-/// Decode a plain `"..."` token (the formatter's escaped
-/// rendering of a string value), or `None` if malformed.
-fn decode_plain_string_token(token: &str) -> Option<String> {
-    let chars: Vec<char> = token.chars().collect();
-    if chars.first() != Some(&'"') || chars.last() != Some(&'"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut i = 1usize;
-    while i + 1 < chars.len() {
-        if chars[i] == '\\' {
-            i += 1;
-            match chars.get(i) {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('0') => out.push('\0'),
-                Some('u') => {
-                    if chars.get(i + 1) != Some(&'{') {
-                        return None;
-                    }
-                    let mut j = i + 2;
-                    let mut value: u32 = 0;
-                    while chars.get(j) != Some(&'}') {
-                        value = value
-                            .checked_mul(16)?
-                            .checked_add(chars.get(j)?.to_digit(16)?)?;
-                        j += 1;
-                    }
-                    out.push(char::from_u32(value)?);
-                    i = j;
-                }
-                _ => return None,
-            }
-            i += 1;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    Some(out)
-}
-
-/// Closure69-a: preserve raw literals in a rendered
-/// pattern. Patterns carry no span, so when the source
-/// tokens align one-to-one with the rendered tokens and
-/// each differing pair is a raw literal rendering as the
-/// plain string of the same value, splice the raw form
-/// back in. Anything else renders as before.
-fn preserve_raw_pattern_tokens(rendered: String, source_tokens: &[String]) -> String {
-    let rendered_tokens = pattern_tokens(&rendered);
-    if rendered_tokens.len() != source_tokens.len() {
-        return rendered;
-    }
-    let mut out = String::new();
-    let mut last = 0usize;
-    for ((rtok, offset), stok) in rendered_tokens.iter().zip(source_tokens) {
-        if rtok == stok {
-            continue;
-        }
-        let plain: Vec<char> = stok.chars().collect();
-        let Some(hashes) = raw_string_hashes(&plain, 0) else {
-            return rendered;
-        };
-        if raw_string_end(&plain, 0) != Some(plain.len()) {
-            return rendered;
-        }
-        let content: String = plain[1 + hashes + 1..plain.len() - 1 - hashes]
-            .iter()
-            .collect();
-        let content = content.replace("\r\n", "\n");
-        if decode_plain_string_token(rtok).as_deref() != Some(content.as_str()) {
-            return rendered;
-        }
-        out.push_str(&rendered[last..*offset]);
-        out.push_str(stok);
-        last = offset + rtok.len();
-    }
-    out.push_str(&rendered[last..]);
-    out
-}
-
 fn pattern(p: &Pattern) -> String {
     match p {
         Pattern::Wildcard => "_".into(),
@@ -4323,7 +4111,7 @@ fn pattern(p: &Pattern) -> String {
         Pattern::Literal(LitPat::Int(n)) => n.to_string(),
         Pattern::Literal(LitPat::Num(v)) => v.render(),
         Pattern::Literal(LitPat::Bool(b)) => b.to_string(),
-        Pattern::Literal(LitPat::Str(s)) => format!("\"{}\"", escape(s)),
+        Pattern::Literal(LitPat::Str(s)) => string_literal(s),
         Pattern::Tuple(pats) => {
             if pats.len() == 1 {
                 format!("({},)", pattern(&pats[0]))
@@ -7345,7 +7133,7 @@ impl Formatter {
             }
             ExprKind::Float(n) => render_float64(*n),
             ExprKind::Bool(b) => b.to_string(),
-            ExprKind::Str(s) => self.str_literal(e.span, s),
+            ExprKind::Str(s) => string_literal(s),
             ExprKind::Interp(segs) => {
                 let mut out = String::from("f\"");
                 for seg in segs {
@@ -7950,27 +7738,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_strings_format_as_written_and_idempotently() {
-        // Closure69-a: raw form preserved in expression
-        // and pattern position, multiline content lines
-        // verbatim (never reindented or wrapped), comment
-        // markers inside raw content are not comments.
-        let src = "fn main() -> Int {\n    let p = r\"C:\\tmp\\a.txt\";\n    let q = r#\"say \"hi\" // not a comment\"#;\n    let m = r\"first\nsecond + line, with.dots\nthird\";\n    match p {\n        r\"C:\\tmp\\a.txt\" => println(q),\n        _ => println(m)\n    };\n    return 0;\n}\n";
-        let once = fmt(src);
-        assert!(once.contains("let p = r\"C:\\tmp\\a.txt\";"), "{once}");
-        assert!(
-            once.contains("let q = r#\"say \"hi\" // not a comment\"#;"),
-            "{once}"
-        );
-        assert!(
-            once.contains("let m = r\"first\nsecond + line, with.dots\nthird\";"),
-            "{once}"
-        );
-        assert!(once.contains("r\"C:\\tmp\\a.txt\" =>"), "{once}");
-        assert_eq!(fmt(&once), once);
-    }
-
-    #[test]
     fn binding_comments_stay_with_the_binding() {
         // Closure18 stage 9: let/for binding comments.
         let src = "fn main() -> Int {\n    let x /* one */ = 1;\n    var y /* two */: Int = 2;\n    for i /* idx */ in 0..3 { y = y + i; }\n    for v in /* iter */ [1] { y = y + v; }\n    println(x + y);\n    return 0;\n}\n";
@@ -8001,6 +7768,24 @@ mod tests {
         assert!(once.contains("const K /* kc */: Int = 3;"), "{once}");
         assert!(once.contains("fn f(a /* pa */: Int, b: Int)"), "{once}");
         assert!(once.contains("P { x /* ix */: 1, y: 2 }"), "{once}");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn raw_strings_format_as_raw_and_idempotently() {
+        // Embedded HTML keeps the raw form; a comment marker
+        // inside it is text, and the real trailing comment
+        // survives. Re-formatting is byte-identical.
+        let src = "fn main()->Int{let h=r#\"<a href=\"x\">// not a comment\n<b>\\n</b>\"#;println(h);return 0;} // tail\n";
+        let once = fmt(src);
+        assert!(once.contains("r#\"<a href=\"x\">// not a comment"), "{once}");
+        assert!(once.contains("<b>\\n</b>\"#;"), "{once}");
+        assert!(once.contains("// tail"), "{once}");
+        assert_eq!(fmt(&once), once);
+        // A plain escaped quote also prints raw; control
+        // characters keep escapes.
+        let once = fmt("fn main() -> Int { println(\"x\\u{1}y\"); return 0; }\n");
+        assert!(once.contains("\\u{1}"), "{once}");
         assert_eq!(fmt(&once), once);
     }
 

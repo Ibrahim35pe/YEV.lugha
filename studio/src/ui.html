@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title data-i18n="title">YEV Studio — استوديو YEV</title>
+<title>YEV Studio — استوديو YEV</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -11,7 +11,7 @@
          background: #0f1420; color: #e6ebf5; display: flex; flex-direction: column;
          height: 100vh; }
   header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-           padding: 10px 16px; background: #161e30; border-bottom: 1px solid #263354; }
+           padding: 10px 16px; background: #161e30; border-bottom: 1px solid #2e3d6e; }
   header h1 { font-size: 18px; margin: 0; }
   header .sub { color: #93a4c4; font-size: 13px; }
   .spacer { flex: 1; }
@@ -40,13 +40,13 @@
             border: 0; outline: none; resize: none; width: 100%; height: 100%; }
   #editor::selection { background: rgba(56, 80, 143, .55); }
   #io-wrap { display: flex; gap: 16px; flex-wrap: wrap; padding: 6px 16px;
-             background: #111828; border-top: 1px solid #263354; font-size: 13px; color: #93a4c4; }
+             background: #111828; border-top: 1px solid #2e3d6e; font-size: 13px; color: #93a4c4; }
   #io-wrap label { display: flex; align-items: flex-start; gap: 8px; flex: 1; min-width: 220px; }
-  #io-wrap textarea { flex: 1; background: #0b101c; color: #e6ebf5; border: 1px solid #263354;
+  #io-wrap textarea { flex: 1; background: #0b101c; color: #e6ebf5; border: 1px solid #2e3d6e;
            border-radius: 6px; padding: 5px 8px; direction: ltr; resize: vertical;
            font: 13px ui-monospace, Consolas, monospace; }
   #output-wrap { flex: 2; display: flex; flex-direction: column; min-height: 0;
-                 border-top: 1px solid #263354; }
+                 border-top: 1px solid #2e3d6e; }
   #status { padding: 6px 16px; font-size: 13px; background: #161e30; color: #93a4c4;
             display: flex; gap: 12px; }
   #status.ok { color: #4ade80; } #status.err { color: #f87171; }
@@ -61,131 +61,121 @@
             text-align: left; white-space: pre-wrap; word-break: break-word;
             font: 13.5px/1.55 ui-monospace, Consolas, monospace; }
   #output .stderr { color: #fca5a5; }
-  kbd { background: #263354; border-radius: 4px; padding: 0 5px; font-size: 11px; }
+  kbd { background: #2e3d6e; border-radius: 4px; padding: 0 5px; font-size: 11px; }
 </style>
 </head>
 <body>
 <header>
   <h1>YEV Studio</h1>
-  <span class="sub" data-i18n="subtitle">حرّر، افحص، ابنِ، اختبر، وشغّل برامج YEV بالمترجم الحقيقي</span>
+  <span class="sub">حرّر، افحص، ابنِ، اختبر، وشغّل برامج YEV بالمترجم الحقيقي</span>
   <span class="spacer"></span>
-  <label><span data-i18n="language">اللغة</span>
-    <select id="ui-lang" title="Language / اللغة" aria-label="Language / اللغة">
-      <option value="ar">العربية</option>
-      <option value="en">English</option>
-    </select></label>
-  <select id="examples" data-i18n-title="examples" data-i18n-aria="examples" title="أمثلة" aria-label="أمثلة">
-    <option value="" data-i18n="examplesEllipsis">أمثلة…</option>
-    <option value="hello" data-i18n="exHello">مرحبًا</option>
-    <option value="fib" data-i18n="exFib">فيبوناتشي</option>
-    <option value="class" data-i18n="exClass">كلاس وواجهة</option>
-    <option value="lists" data-i18n="exLists">قوائم وسلاسل</option>
-    <option value="spawn" data-i18n="exSpawn">مهام متوازية</option>
+  <select id="examples" title="أمثلة" aria-label="أمثلة">
+    <option value="">أمثلة…</option>
+    <option value="hello">مرحبًا</option>
+    <option value="fib">فيبوناتشي</option>
+    <option value="class">كلاس وواجهة</option>
+    <option value="lists">قوائم وسلاسل</option>
+    <option value="spawn">مهام متوازية</option>
   </select>
-  <button id="btn-open" title="فتح ملف .yev من جهازك" data-i18n="open" data-i18n-title="openTitle">فتح</button>
-  <button id="btn-download" title="تنزيل الكود كملف main.yev" data-i18n="download" data-i18n-title="downloadTitle">تنزيل</button>
+  <button id="btn-open" title="فتح ملف .yev من جهازك">فتح</button>
+  <button id="btn-download" title="تنزيل الكود كملف main.yev">تنزيل</button>
   <input id="file-input" type="file" accept=".yev,text/plain" hidden>
-  <button id="btn-format" title="تنسيق الكود (yevc fmt) — Ctrl+Shift+F" data-i18n="format" data-i18n-title="formatTitle">تنسيق</button>
-  <button id="btn-check" title="فحص الأنواع والأخطاء (yevc check) — Ctrl+S" data-i18n="check" data-i18n-title="checkTitle">فحص</button>
-  <button id="btn-build" title="بناء البرنامج دون تشغيله (yevc build)" data-i18n="build" data-i18n-title="buildTitle">بناء</button>
-  <button id="btn-test" title="تشغيل كاختبار: مقارنة الخرج بالخرج المتوقع (yevc test)" data-i18n="test" data-i18n-title="testTitle">اختبار</button>
-  <button id="btn-designer" title="المصمم المرئي للواجهات" data-i18n="designer" data-i18n-title="designerTitle">المصمم</button>
-  <button id="btn-preview" title="معاينة بصرية لعناصر الواجهة ui_add_* في الكود" data-i18n="preview" data-i18n-title="previewTitle">معاينة واجهة</button>
-  <button id="btn-packages" title="عارض الحزم: الصق yev.toml أو yev.lock في المحرر ثم اضغط" data-i18n="packages" data-i18n-title="packagesTitle">حزم</button>
-  <button id="btn-debug" title="المصحح: نقاط توقف وأوامر تصحيح (yevc debug)" data-i18n="debug" data-i18n-title="debugTitle">مصحح</button>
-  <button id="btn-profile" title="الأداء: عدّادات استدعاء وأزمنة (yevc profile)" data-i18n="profile" data-i18n-title="profileTitle">أداء</button>
-  <button id="btn-run" class="primary" title="بناء وتشغيل (Ctrl+Enter)" data-i18n="run" data-i18n-title="runTitle">▶ تشغيل</button>
-  <button id="btn-stop" title="إيقاف البرنامج الجاري" data-i18n="stop" data-i18n-title="stopTitle" disabled>■ إيقاف</button>
-  <button id="btn-build-plan" title="خطة البناء والتوقيع لأندرويد/iOS/سطح المكتب" data-i18n="buildPlan" data-i18n-title="buildPlanTitle">خطة بناء/توقيع</button>
+  <button id="btn-format" title="تنسيق الكود (yevc fmt) — Ctrl+Shift+F">تنسيق</button>
+  <button id="btn-check" title="فحص الأنواع والأخطاء (yevc check) — Ctrl+S">فحص</button>
+  <button id="btn-build" title="بناء البرنامج دون تشغيله (yevc build)">بناء</button>
+  <button id="btn-test" title="تشغيل كاختبار: مقارنة الخرج بالخرج المتوقع (yevc test)">اختبار</button>
+  <button id="btn-designer" title="المصمم المرئي للواجهات">المصمم</button>
+  <button id="btn-preview" title="معاينة بصرية لعناصر الواجهة ui_add_* في الكود">معاينة واجهة</button>
+  <button id="btn-packages" title="عارض الحزم: الصق yev.toml أو yev.lock في المحرر ثم اضغط">حزم</button>
+  <button id="btn-debug" title="المصحح: نقاط توقف وأوامر تصحيح (yevc debug)">مصحح</button>
+  <button id="btn-profile" title="الأداء: عدّادات استدعاء وأزمنة (yevc profile)">أداء</button>
+  <button id="btn-run" class="primary" title="بناء وتشغيل (Ctrl+Enter)">▶ تشغيل</button>
+  <button id="btn-stop" title="إيقاف البرنامج الجاري" disabled>■ إيقاف</button>
+  <button id="btn-build-plan" title="خطة البناء والتوقيع لأندرويد/iOS/سطح المكتب">خطة بناء/توقيع</button>
 </header>
-<section id="build-plan" hidden data-i18n-aria="buildPlan" aria-label="خطة البناء والتوقيع">
-  <strong data-i18n="buildPlan">خطة بناء/توقيع</strong>
-  <label><span data-i18n="platform">المنصة</span>
+<section id="build-plan" hidden aria-label="خطة البناء والتوقيع">
+  <strong>خطة بناء/توقيع</strong>
+  <label>المنصة
     <select id="bp-platform">
       <option value="android">Android</option>
       <option value="ios">iOS</option>
-      <option value="desktop" data-i18n="desktop">سطح مكتب</option>
+      <option value="desktop">سطح مكتب</option>
     </select></label>
-  <label><span data-i18n="profileFile">الملف</span>
+  <label>الملف
     <select id="bp-profile">
       <option value="debug">debug</option>
       <option value="release">release</option>
     </select></label>
-  <label><span data-i18n="artifact">الناتج</span>
+  <label>الناتج
     <select id="bp-artifact">
-      <option value="" data-i18n="auto">تلقائي</option>
+      <option value="">تلقائي</option>
       <option value="apk">APK</option>
       <option value="aab">AAB</option>
       <option value="ipa">IPA</option>
       <option value="app">APP</option>
       <option value="binary">binary</option>
     </select></label>
-  <label><input type="checkbox" id="bp-sdk"> <span data-i18n="sdkPresent">SDK موجود</span></label>
-  <label><input type="checkbox" id="bp-ndk"> <span data-i18n="ndkPresent">NDK موجود</span></label>
-  <label><input type="checkbox" id="bp-bundletool"> <span data-i18n="bundletoolPresent">bundletool موجود</span></label>
-  <label><input type="checkbox" id="bp-xcode"> <span data-i18n="xcodePresent">Xcode موجود</span></label>
-  <label><input type="checkbox" id="bp-keystore"> <span data-i18n="keystorePresent">keystore إصدار موجود</span></label>
-  <label><input type="checkbox" id="bp-alias"> <span data-i18n="aliasPresent">alias موجود</span></label>
-  <label><input type="checkbox" id="bp-team"> <span data-i18n="teamPresent">فريق Apple موجود</span></label>
-  <label><input type="checkbox" id="bp-cert"> <span data-i18n="certPresent">شهادة توقيع موجودة</span></label>
-  <label><input type="checkbox" id="bp-prov"> <span data-i18n="provPresent">provisioning موجود</span></label>
-  <button id="bp-decide" class="primary" data-i18n="decidePlan">قرّر الخطة</button>
-  <span data-i18n="noSecrets">لا تُدخل أي كلمة سر أو مفتاح — فقط هل المادة موجودة أم لا.</span>
+  <label><input type="checkbox" id="bp-sdk"> SDK موجود</label>
+  <label><input type="checkbox" id="bp-ndk"> NDK موجود</label>
+  <label><input type="checkbox" id="bp-bundletool"> bundletool موجود</label>
+  <label><input type="checkbox" id="bp-xcode"> Xcode موجود</label>
+  <label><input type="checkbox" id="bp-keystore"> keystore إصدار موجود</label>
+  <label><input type="checkbox" id="bp-alias"> alias موجود</label>
+  <label><input type="checkbox" id="bp-team"> فريق Apple موجود</label>
+  <label><input type="checkbox" id="bp-cert"> شهادة توقيع موجودة</label>
+  <label><input type="checkbox" id="bp-prov"> provisioning موجود</label>
+  <button id="bp-decide" class="primary">قرّر الخطة</button>
+  <span>لا تُدخل أي كلمة سر أو مفتاح — فقط هل المادة موجودة أم لا.</span>
 </section>
-<section id="designer" hidden data-i18n-aria="visualDesigner" aria-label="المصمم المرئي">
+<section id="designer" hidden aria-label="المصمم المرئي">
   <div id="designer-bar">
-    <strong data-i18n="visualDesigner">المصمم المرئي</strong>
-    <span data-i18n="designerHint">أضف عنصرًا، اسحبه في اللوحة، عدّل خصائصه، ثم ولّد الكود:</span>
-    <button data-add="panel" data-i18n="wPanel">لوحة</button>
-    <button data-add="label" data-i18n="wLabel">نص</button>
-    <button data-add="button" data-i18n="wButton">زر</button>
-    <button data-add="checkbox" data-i18n="wCheckbox">خانة اختيار</button>
-    <button data-add="slider" data-i18n="wSlider">منزلق</button>
-    <button data-add="progress" data-i18n="wProgress">تقدم</button>
-    <button data-add="textfield" data-i18n="wTextfield">حقل نص</button>
-    <button id="designer-delete" data-i18n="deleteSelected">حذف المحدد</button>
-    <button id="designer-duplicate" title="نسخ المحدد" data-i18n="duplicate" data-i18n-title="duplicateTitle">نسخ</button>
-    <button id="designer-align-left" title="محاذاة الإخوة لليسار" data-i18n="alignLeft" data-i18n-title="alignLeftTitle">محاذاة يسار</button>
-    <button id="designer-align-right" title="محاذاة الإخوة لليمين" data-i18n="alignRight" data-i18n-title="alignRightTitle">محاذاة يمين</button>
-    <button id="designer-align-top" title="محاذاة الإخوة للأعلى" data-i18n="alignTop" data-i18n-title="alignTopTitle">محاذاة أعلى</button>
-    <button id="designer-align-bottom" title="محاذاة الإخوة للأسفل" data-i18n="alignBottom" data-i18n-title="alignBottomTitle">محاذاة أسفل</button>
-    <button id="designer-align-center-x" title="محاذاة الإخوة للمنتصف أفقيًا" data-i18n="centerX" data-i18n-title="centerXTitle">منتصف أفقي</button>
-    <button id="designer-align-center-y" title="محاذاة الإخوة للمنتصف رأسيًا" data-i18n="centerY" data-i18n-title="centerYTitle">منتصف رأسي</button>
-    <button id="designer-distribute-x" title="توزيع الإخوة بمسافات متساوية أفقيًا" data-i18n="distributeX" data-i18n-title="distributeXTitle">توزيع أفقي</button>
-    <button id="designer-distribute-y" title="توزيع الإخوة بمسافات متساوية رأسيًا" data-i18n="distributeY" data-i18n-title="distributeYTitle">توزيع رأسي</button>
-    <button id="designer-group" title="تجميع الإخوة في لوحة" data-i18n="group" data-i18n-title="groupTitle">تجميع</button>
-    <button id="designer-ungroup" title="فك تجميع اللوحة المحددة" data-i18n="ungroup" data-i18n-title="ungroupTitle">فك تجميع</button>
-    <button id="designer-match-size" title="مطابقة حجم الإخوة مع المحدد" data-i18n="matchSize" data-i18n-title="matchSizeTitle">مطابقة الحجم</button>
-    <button id="designer-undo" title="تراجع" data-i18n="undo" data-i18n-title="undo">تراجع</button>
-    <button id="designer-redo" title="إعادة" data-i18n="redo" data-i18n-title="redo">إعادة</button>
-    <button id="designer-save" title="حفظ التصميم JSON" data-i18n="saveDesign" data-i18n-title="saveDesignTitle">حفظ التصميم</button>
-    <button id="designer-load" title="تحميل تصميم JSON" data-i18n="loadDesign" data-i18n-title="loadDesignTitle">تحميل تصميم</button>
+    <strong>المصمم المرئي</strong>
+    <span>أضف عنصرًا وهيظهر في معاينة الهاتف الوحيدة، عدّل خصائصه، ثم ولّد الكود:</span>
+    <button data-add="panel">لوحة</button>
+    <button data-add="label">نص</button>
+    <button data-add="button">زر</button>
+    <button data-add="checkbox">خانة اختيار</button>
+    <button data-add="slider">منزلق</button>
+    <button data-add="progress">تقدم</button>
+    <button data-add="textfield">حقل نص</button>
+    <button id="designer-delete">حذف المحدد</button>
+    <button id="designer-duplicate" title="نسخ المحدد">نسخ</button>
+    <button id="designer-align-left" title="محاذاة الإخوة لليسار">محاذاة يسار</button>
+    <button id="designer-align-right" title="محاذاة الإخوة لليمين">محاذاة يمين</button>
+    <button id="designer-align-top" title="محاذاة الإخوة للأعلى">محاذاة أعلى</button>
+    <button id="designer-align-bottom" title="محاذاة الإخوة للأسفل">محاذاة أسفل</button>
+    <button id="designer-align-center-x" title="محاذاة الإخوة للمنتصف أفقيًا">منتصف أفقي</button>
+    <button id="designer-align-center-y" title="محاذاة الإخوة للمنتصف رأسيًا">منتصف رأسي</button>
+    <button id="designer-distribute-x" title="توزيع الإخوة بمسافات متساوية أفقيًا">توزيع أفقي</button>
+    <button id="designer-distribute-y" title="توزيع الإخوة بمسافات متساوية رأسيًا">توزيع رأسي</button>
+    <button id="designer-group" title="تجميع الإخوة في لوحة">تجميع</button>
+    <button id="designer-ungroup" title="فك تجميع اللوحة المحددة">فك تجميع</button>
+    <button id="designer-match-size" title="مطابقة حجم الإخوة مع المحدد">مطابقة الحجم</button>
+    <button id="designer-undo" title="تراجع">تراجع</button>
+    <button id="designer-redo" title="إعادة">إعادة</button>
+    <button id="designer-save" title="حفظ التصميم JSON">حفظ التصميم</button>
+    <button id="designer-load" title="تحميل تصميم JSON">تحميل تصميم</button>
     <input id="designer-file" type="file" accept="application/json,.json" hidden>
-    <button id="designer-generate" class="primary" data-i18n="generateCode">توليد كود YEV</button>
+    <button id="designer-generate" class="primary">توليد كود YEV</button>
   </div>
   <div id="designer-body">
-    <div id="designer-canvas" dir="ltr"></div>
     <div id="designer-props">
-      <label><span data-i18n="propName">الاسم</span> <input id="dp-name" dir="ltr"></label>
-      <label><span data-i18n="propText">النص</span> <input id="dp-text"></label>
+      <label>الاسم <input id="dp-name" dir="ltr"></label>
+      <label>النص <input id="dp-text"></label>
       <label>x <input id="dp-x" type="number" dir="ltr"></label>
       <label>y <input id="dp-y" type="number" dir="ltr"></label>
-      <label><span data-i18n="propWidth">العرض</span> <input id="dp-w" type="number" dir="ltr"></label>
-      <label><span data-i18n="propHeight">الارتفاع</span> <input id="dp-h" type="number" dir="ltr"></label>
-      <label><span data-i18n="propValue">القيمة</span> <input id="dp-value" type="number" min="0" max="100" dir="ltr"></label>
-      <label><input id="dp-checked" type="checkbox"> <span data-i18n="propChecked">مُعلّم</span></label>
-      <label><span data-i18n="propParent">الأب</span> <input id="dp-parent" dir="ltr" data-i18n-placeholder="parentPlaceholder" placeholder="panel name / فارغ"></label>
-      <div id="designer-preview" dir="ltr" data-i18n-aria="livePreview" aria-label="معاينة حية"></div>
+      <label>العرض <input id="dp-w" type="number" dir="ltr"></label>
+      <label>الارتفاع <input id="dp-h" type="number" dir="ltr"></label>
+      <label>القيمة <input id="dp-value" type="number" min="0" max="100" dir="ltr"></label>
+      <label><input id="dp-checked" type="checkbox"> مُعلّم</label>
+      <label>الأب <input id="dp-parent" dir="ltr" placeholder="panel name / فارغ"></label>
     </div>
   </div>
 </section>
 <style>
-  #designer { border-bottom: 1px solid #263354; background: #111828; padding: 10px 16px; }
+  #designer { border-bottom: 1px solid #2e3d6e; background: #111828; padding: 10px 16px; }
   #designer-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
   #designer-body { display: flex; gap: 16px; flex-wrap: wrap; }
-  #designer-canvas { position: relative; width: 640px; max-width: 100%; height: 360px;
-    background: #eef0f4; border-radius: 8px; overflow: hidden; flex: none; }
-  .dw { position: absolute; border: 1px solid #38508f; border-radius: 6px; color: #14213d;
     background: #dbe4f5; font-size: 13px; padding: 4px 8px; cursor: move; user-select: none;
     overflow: hidden; white-space: nowrap; }
   .dw.panel { background: rgba(180,196,230,.45); }
@@ -193,295 +183,37 @@
   .dw.textfield { background: #fff; }
   .dw.selected { outline: 2px solid #f59e0b; }
   #designer-props { display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: #93a4c4; }
-  #designer-preview { font-size: 12px; white-space: pre-wrap; max-width: 320px; }
-  #designer-props input { background: #0b101c; color: #e6ebf5; border: 1px solid #263354;
+  #designer-props input { background: #0b101c; color: #e6ebf5; border: 1px solid #2e3d6e;
     border-radius: 6px; padding: 4px 8px; }
 </style>
 <main>
-  <div id="file-tabs" dir="ltr" data-i18n-aria="projectFiles" aria-label="ملفات المشروع"></div>
+  <div id="file-tabs" dir="ltr" aria-label="ملفات المشروع"></div>
   <div id="editor-wrap">
     <div id="lines" aria-hidden="true">1</div>
     <div id="code-wrap">
       <pre id="highlight" aria-hidden="true"></pre>
-      <textarea id="editor" spellcheck="false" dir="ltr" data-i18n-aria="codeEditor" aria-label="محرر كود YEV"></textarea>
+      <textarea id="editor" spellcheck="false" dir="ltr" aria-label="محرر كود YEV"></textarea>
     </div>
   </div>
   <div id="io-wrap">
-    <label for="stdin"><span data-i18n="stdinLabel">إدخال البرنامج (stdin):</span>
-      <textarea id="stdin" rows="2" data-i18n-placeholder="stdinPlaceholder" placeholder="نص يقرأه input()"></textarea></label>
-    <label for="expected"><span data-i18n="expectedLabel">الخرج المتوقع للاختبار:</span>
-      <textarea id="expected" rows="2" data-i18n-placeholder="expectedPlaceholder" placeholder="الخرج المتوقع عند الضغط على اختبار"></textarea></label>
-    <label for="breakpoints"><span data-i18n="breakpointsLabel">نقاط التوقف (أسطر/دوال، بفواصل):</span>
+    <label for="stdin">إدخال البرنامج (stdin):
+      <textarea id="stdin" rows="2" placeholder="نص يقرأه input()"></textarea></label>
+    <label for="expected">الخرج المتوقع للاختبار:
+      <textarea id="expected" rows="2" placeholder="الخرج المتوقع عند الضغط على اختبار"></textarea></label>
+    <label for="breakpoints">نقاط التوقف (أسطر/دوال، بفواصل):
       <textarea id="breakpoints" rows="2" dir="ltr" placeholder="3, main"></textarea></label>
-    <label for="debug-commands"><span data-i18n="debugCommandsLabel">أوامر المصحح (أمر في كل سطر):</span>
+    <label for="debug-commands">أوامر المصحح (أمر في كل سطر):
       <textarea id="debug-commands" rows="2" dir="ltr" placeholder="locals&#10;print x + 1&#10;continue"></textarea></label>
-    <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> <span data-i18n="runPlain">تشغيل</span> · <kbd>Ctrl</kbd>+<kbd>S</kbd> <span data-i18n="checkPlain">فحص</span></span>
+    <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> تشغيل · <kbd>Ctrl</kbd>+<kbd>S</kbd> فحص</span>
   </div>
   <div id="output-wrap">
-    <div id="status"><span id="status-text" data-i18n="ready">جاهز</span><span id="cursor">Ln 1, Col 1</span></div>
-    <div id="diagnostics" role="list" data-i18n-aria="diagnostics" aria-label="الأخطاء والتحذيرات"></div>
-    <div id="preview" dir="ltr" hidden style="position:relative;min-height:120px;background:#10182e;border:1px solid #38508f;border-radius:8px;overflow:auto"></div>
+    <div id="status"><span id="status-text">جاهز</span><span id="cursor">Ln 1, Col 1</span></div>
+    <div id="diagnostics" role="list" aria-label="الأخطاء والتحذيرات"></div>
     <pre id="output" dir="ltr"></pre>
   </div>
 </main>
 <script>
 "use strict";
-// Closure67-a: selectable UI language (Arabic RTL /
-// English LTR). The choice persists in localStorage
-// (yev-studio-lang) and can be forced with ?lang=en or
-// ?lang=ar. Arabic remains the default markup, so the
-// page is correct before this script runs.
-const STRINGS = {
-  ar: {
-    title: "YEV Studio — استوديو YEV", language: "اللغة",
-    subtitle: "حرّر، افحص، ابنِ، اختبر، وشغّل برامج YEV بالمترجم الحقيقي",
-    examples: "أمثلة", examplesEllipsis: "أمثلة…", exHello: "مرحبًا",
-    exFib: "فيبوناتشي", exClass: "كلاس وواجهة", exLists: "قوائم وسلاسل",
-    exSpawn: "مهام متوازية",
-    open: "فتح", openTitle: "فتح ملف .yev من جهازك",
-    download: "تنزيل", downloadTitle: "تنزيل الكود كملف main.yev",
-    format: "تنسيق", formatTitle: "تنسيق الكود (yevc fmt) — Ctrl+Shift+F",
-    check: "فحص", checkPlain: "فحص",
-    checkTitle: "فحص الأنواع والأخطاء (yevc check) — Ctrl+S",
-    build: "بناء", buildTitle: "بناء البرنامج دون تشغيله (yevc build)",
-    test: "اختبار", testTitle: "تشغيل كاختبار: مقارنة الخرج بالخرج المتوقع (yevc test)",
-    designer: "المصمم", designerTitle: "المصمم المرئي للواجهات",
-    preview: "معاينة واجهة", previewTitle: "معاينة بصرية لعناصر الواجهة ui_add_* في الكود",
-    packages: "حزم", packagesTitle: "عارض الحزم: الصق yev.toml أو yev.lock في المحرر ثم اضغط",
-    debug: "مصحح", debugTitle: "المصحح: نقاط توقف وأوامر تصحيح (yevc debug)",
-    profile: "أداء", profileTitle: "الأداء: عدّادات استدعاء وأزمنة (yevc profile)",
-    run: "▶ تشغيل", runPlain: "تشغيل", runTitle: "بناء وتشغيل (Ctrl+Enter)",
-    stop: "■ إيقاف", stopTitle: "إيقاف البرنامج الجاري",
-    buildPlan: "خطة بناء/توقيع",
-    buildPlanTitle: "خطة البناء والتوقيع لأندرويد/iOS/سطح المكتب",
-    platform: "المنصة", desktop: "سطح مكتب", profileFile: "الملف",
-    artifact: "الناتج", auto: "تلقائي",
-    sdkPresent: "SDK موجود", ndkPresent: "NDK موجود",
-    bundletoolPresent: "bundletool موجود", xcodePresent: "Xcode موجود",
-    keystorePresent: "keystore إصدار موجود", aliasPresent: "alias موجود",
-    teamPresent: "فريق Apple موجود", certPresent: "شهادة توقيع موجودة",
-    provPresent: "provisioning موجود", decidePlan: "قرّر الخطة",
-    noSecrets: "لا تُدخل أي كلمة سر أو مفتاح — فقط هل المادة موجودة أم لا.",
-    visualDesigner: "المصمم المرئي",
-    designerHint: "أضف عنصرًا، اسحبه في اللوحة، عدّل خصائصه، ثم ولّد الكود:",
-    wPanel: "لوحة", wLabel: "نص", wButton: "زر", wCheckbox: "خانة اختيار",
-    wSlider: "منزلق", wProgress: "تقدم", wTextfield: "حقل نص",
-    deleteSelected: "حذف المحدد", duplicate: "نسخ", duplicateTitle: "نسخ المحدد",
-    alignLeft: "محاذاة يسار", alignLeftTitle: "محاذاة الإخوة لليسار",
-    alignRight: "محاذاة يمين", alignRightTitle: "محاذاة الإخوة لليمين",
-    alignTop: "محاذاة أعلى", alignTopTitle: "محاذاة الإخوة للأعلى",
-    alignBottom: "محاذاة أسفل", alignBottomTitle: "محاذاة الإخوة للأسفل",
-    centerX: "منتصف أفقي", centerXTitle: "محاذاة الإخوة للمنتصف أفقيًا",
-    centerY: "منتصف رأسي", centerYTitle: "محاذاة الإخوة للمنتصف رأسيًا",
-    distributeX: "توزيع أفقي", distributeXTitle: "توزيع الإخوة بمسافات متساوية أفقيًا",
-    distributeY: "توزيع رأسي", distributeYTitle: "توزيع الإخوة بمسافات متساوية رأسيًا",
-    group: "تجميع", groupTitle: "تجميع الإخوة في لوحة",
-    ungroup: "فك تجميع", ungroupTitle: "فك تجميع اللوحة المحددة",
-    matchSize: "مطابقة الحجم", matchSizeTitle: "مطابقة حجم الإخوة مع المحدد",
-    undo: "تراجع", redo: "إعادة",
-    saveDesign: "حفظ التصميم", saveDesignTitle: "حفظ التصميم JSON",
-    loadDesign: "تحميل تصميم", loadDesignTitle: "تحميل تصميم JSON",
-    generateCode: "توليد كود YEV",
-    propName: "الاسم", propText: "النص", propWidth: "العرض",
-    propHeight: "الارتفاع", propValue: "القيمة", propChecked: "مُعلّم",
-    propParent: "الأب", parentPlaceholder: "panel name / فارغ",
-    livePreview: "معاينة حية", projectFiles: "ملفات المشروع",
-    codeEditor: "محرر كود YEV",
-    stdinLabel: "إدخال البرنامج (stdin):", stdinPlaceholder: "نص يقرأه input()",
-    expectedLabel: "الخرج المتوقع للاختبار:",
-    expectedPlaceholder: "الخرج المتوقع عند الضغط على اختبار",
-    breakpointsLabel: "نقاط التوقف (أسطر/دوال، بفواصل):",
-    debugCommandsLabel: "أوامر المصحح (أمر في كل سطر):",
-    ready: "جاهز", diagnostics: "الأخطاء والتحذيرات",
-    exampleLoaded: "تم تحميل المثال — اضغط تشغيل",
-    opened: "تم فتح {name}", noOutput: "(لا خرج)",
-    jumpTo: "الانتقال إلى هذا الموضع",
-    tokenPrompt: "الخادم يطلب رمز الوصول (token):",
-    stopping: "جارٍ الإيقاف…",
-    stoppedByButton: "{verb}: تم إيقافه بزر الإيقاف",
-    timedOut: "{verb}: تجاوز المهلة وتم إيقافه",
-    succeeded: "{verb}: نجح (exit 0)", truncated: " — الخرج مقصوص",
-    failedPhase: "{verb}: فشل في مرحلة {phase} (exit {exit})",
-    serverError: "خطأ في الاتصال بالخادم",
-    verbRun: "التشغيل", busyRun: "جارٍ البناء والتشغيل…",
-    verbCheck: "الفحص", busyCheck: "جارٍ الفحص…",
-    verbBuild: "البناء", busyBuild: "جارٍ البناء…",
-    buildOk: "البناء: نجح — حجم البرنامج {size} بايت",
-    verbTest: "الاختبار", busyTest: "جارٍ تشغيل الاختبار…",
-    busyFormat: "جارٍ التنسيق…", formatted: "تم التنسيق",
-    verbFormat: "التنسيق",
-    planReady: "الخطة جاهزة للبناء",
-    planBlocked: "الخطة فيها عوائق — انظر blockers",
-    planError: "خطأ في طلب الخطة",
-    busyPreview: "جارٍ بناء المعاينة…",
-    previewCount: "المعاينة: {count} عنصر واجهة",
-    previewError: "خطأ في المعاينة",
-    busyPackages: "جارٍ قراءة الحزم…",
-    packagesCount: "الحزم: {count} ({parts})",
-    integrityFailures: " — ⚠ {count} integrity failure(s)",
-    packagesError: "خطأ في قراءة الحزم",
-    addFile: "+ ملف", addFileTitle: "إضافة ملف .yev للمشروع",
-    fileNamePrompt: "اسم الملف (مثل lib.yev):",
-    badFileName: "اسم ملف غير صالح", deleteFile: "حذف الملف",
-    verbDebug: "المصحح", busyDebug: "جارٍ جلسة التصحيح…",
-    verbProfile: "الأداء", busyProfile: "جارٍ قياس الأداء…",
-    readyVersion: "جاهز — {version}",
-    yevcUnavailable: "تحذير: yevc غير متاح للخادم أو يلزم رمز وصول",
-    designError: "خطأ في التصميم: {error}",
-    designSaved: "تم حفظ التصميم", designLoaded: "تم تحميل التصميم",
-    badDesignFile: "ملف تصميم غير صالح",
-    codeGenerated: "تم توليد الكود من المصمم — احفظه في جذر المشروع حتى يعمل استيراد std/ui.yev"
-  },
-  en: {
-    title: "YEV Studio", language: "Language",
-    subtitle: "Edit, check, build, test, and run YEV programs with the real compiler",
-    examples: "Examples", examplesEllipsis: "Examples…", exHello: "Hello",
-    exFib: "Fibonacci", exClass: "Class and interface", exLists: "Lists and strings",
-    exSpawn: "Parallel tasks",
-    open: "Open", openTitle: "Open a .yev file from your device",
-    download: "Download", downloadTitle: "Download the code as main.yev",
-    format: "Format", formatTitle: "Format the code (yevc fmt) — Ctrl+Shift+F",
-    check: "Check", checkPlain: "check",
-    checkTitle: "Check types and errors (yevc check) — Ctrl+S",
-    build: "Build", buildTitle: "Build the program without running it (yevc build)",
-    test: "Test", testTitle: "Run as a test: compare output with the expected output (yevc test)",
-    designer: "Designer", designerTitle: "Visual UI designer",
-    preview: "UI preview", previewTitle: "Visual preview of the ui_add_* widgets in the code",
-    packages: "Packages", packagesTitle: "Package viewer: paste yev.toml or yev.lock in the editor, then click",
-    debug: "Debugger", debugTitle: "Debugger: breakpoints and debug commands (yevc debug)",
-    profile: "Profile", profileTitle: "Performance: call counts and timings (yevc profile)",
-    run: "▶ Run", runPlain: "run", runTitle: "Build and run (Ctrl+Enter)",
-    stop: "■ Stop", stopTitle: "Stop the running program",
-    buildPlan: "Build/sign plan",
-    buildPlanTitle: "Build and signing plan for Android/iOS/desktop",
-    platform: "Platform", desktop: "Desktop", profileFile: "Profile",
-    artifact: "Artifact", auto: "Automatic",
-    sdkPresent: "SDK present", ndkPresent: "NDK present",
-    bundletoolPresent: "bundletool present", xcodePresent: "Xcode present",
-    keystorePresent: "release keystore present", aliasPresent: "alias present",
-    teamPresent: "Apple team present", certPresent: "signing certificate present",
-    provPresent: "provisioning present", decidePlan: "Decide the plan",
-    noSecrets: "Never enter a password or key — only whether the material exists.",
-    visualDesigner: "Visual designer",
-    designerHint: "Add a widget, drag it on the canvas, edit its properties, then generate the code:",
-    wPanel: "Panel", wLabel: "Label", wButton: "Button", wCheckbox: "Checkbox",
-    wSlider: "Slider", wProgress: "Progress", wTextfield: "Text field",
-    deleteSelected: "Delete selected", duplicate: "Duplicate", duplicateTitle: "Duplicate selected",
-    alignLeft: "Align left", alignLeftTitle: "Align siblings left",
-    alignRight: "Align right", alignRightTitle: "Align siblings right",
-    alignTop: "Align top", alignTopTitle: "Align siblings top",
-    alignBottom: "Align bottom", alignBottomTitle: "Align siblings bottom",
-    centerX: "Center horizontally", centerXTitle: "Center siblings horizontally",
-    centerY: "Center vertically", centerYTitle: "Center siblings vertically",
-    distributeX: "Distribute horizontally", distributeXTitle: "Distribute siblings evenly horizontally",
-    distributeY: "Distribute vertically", distributeYTitle: "Distribute siblings evenly vertically",
-    group: "Group", groupTitle: "Group siblings into a panel",
-    ungroup: "Ungroup", ungroupTitle: "Ungroup the selected panel",
-    matchSize: "Match size", matchSizeTitle: "Match sibling sizes to the selected widget",
-    undo: "Undo", redo: "Redo",
-    saveDesign: "Save design", saveDesignTitle: "Save the design as JSON",
-    loadDesign: "Load design", loadDesignTitle: "Load a design JSON",
-    generateCode: "Generate YEV code",
-    propName: "Name", propText: "Text", propWidth: "Width",
-    propHeight: "Height", propValue: "Value", propChecked: "Checked",
-    propParent: "Parent", parentPlaceholder: "panel name / empty",
-    livePreview: "Live preview", projectFiles: "Project files",
-    codeEditor: "YEV code editor",
-    stdinLabel: "Program input (stdin):", stdinPlaceholder: "Text read by input()",
-    expectedLabel: "Expected output for the test:",
-    expectedPlaceholder: "Expected output when you click Test",
-    breakpointsLabel: "Breakpoints (lines/functions, comma-separated):",
-    debugCommandsLabel: "Debugger commands (one per line):",
-    ready: "Ready", diagnostics: "Errors and warnings",
-    exampleLoaded: "Example loaded — click Run",
-    opened: "Opened {name}", noOutput: "(no output)",
-    jumpTo: "Jump to this position",
-    tokenPrompt: "The server requires an access token:",
-    stopping: "Stopping…",
-    stoppedByButton: "{verb}: stopped with the Stop button",
-    timedOut: "{verb}: timed out and was stopped",
-    succeeded: "{verb}: succeeded (exit 0)", truncated: " — output truncated",
-    failedPhase: "{verb}: failed in phase {phase} (exit {exit})",
-    serverError: "Error talking to the server",
-    verbRun: "Run", busyRun: "Building and running…",
-    verbCheck: "Check", busyCheck: "Checking…",
-    verbBuild: "Build", busyBuild: "Building…",
-    buildOk: "Build: succeeded — program size {size} bytes",
-    verbTest: "Test", busyTest: "Running the test…",
-    busyFormat: "Formatting…", formatted: "Formatted",
-    verbFormat: "Format",
-    planReady: "The plan is ready to build",
-    planBlocked: "The plan has blockers — see blockers",
-    planError: "Error requesting the plan",
-    busyPreview: "Building the preview…",
-    previewCount: "Preview: {count} UI widget(s)",
-    previewError: "Preview error",
-    busyPackages: "Reading packages…",
-    packagesCount: "Packages: {count} ({parts})",
-    integrityFailures: " — ⚠ {count} integrity failure(s)",
-    packagesError: "Error reading packages",
-    addFile: "+ File", addFileTitle: "Add a .yev file to the project",
-    fileNamePrompt: "File name (e.g. lib.yev):",
-    badFileName: "Invalid file name", deleteFile: "Delete file",
-    verbDebug: "Debugger", busyDebug: "Running the debug session…",
-    verbProfile: "Profile", busyProfile: "Measuring performance…",
-    readyVersion: "Ready — {version}",
-    yevcUnavailable: "Warning: yevc is unavailable to the server, or an access token is required",
-    designError: "Design error: {error}",
-    designSaved: "Design saved", designLoaded: "Design loaded",
-    badDesignFile: "Invalid design file",
-    codeGenerated: "Code generated from the designer — save it at the project root so the std/ui.yev import works"
-  }
-};
-let uiLang = "ar";
-function t(key, vars) {
-  let text = (STRINGS[uiLang] && STRINGS[uiLang][key]) ||
-    STRINGS.ar[key] || key;
-  if (vars) {
-    for (const name of Object.keys(vars)) {
-      text = text.split("{" + name + "}").join(String(vars[name]));
-    }
-  }
-  return text;
-}
-function applyLanguage(lang) {
-  uiLang = lang === "en" ? "en" : "ar";
-  document.documentElement.lang = uiLang;
-  document.documentElement.dir = uiLang === "ar" ? "rtl" : "ltr";
-  document.title = t("title");
-  document.querySelectorAll("[data-i18n]").forEach(el => {
-    el.textContent = t(el.getAttribute("data-i18n"));
-  });
-  document.querySelectorAll("[data-i18n-title]").forEach(el => {
-    el.title = t(el.getAttribute("data-i18n-title"));
-  });
-  document.querySelectorAll("[data-i18n-aria]").forEach(el => {
-    el.setAttribute("aria-label",
-      t(el.getAttribute("data-i18n-aria")));
-  });
-  document.querySelectorAll("[data-i18n-placeholder]")
-    .forEach(el => {
-      el.placeholder =
-        t(el.getAttribute("data-i18n-placeholder"));
-    });
-  const selector = document.getElementById("ui-lang");
-  if (selector) selector.value = uiLang;
-  try { localStorage.setItem("yev-studio-lang", uiLang); }
-  catch (err) { /* storage unavailable */ }
-  if (typeof renderTabs === "function") renderTabs();
-}
-function initialLanguage() {
-  try {
-    const fromUrl = new URLSearchParams(location.search)
-      .get("lang");
-    if (fromUrl === "en" || fromUrl === "ar") return fromUrl;
-    const stored = localStorage.getItem("yev-studio-lang");
-    if (stored === "en" || stored === "ar") return stored;
-  } catch (err) { /* ignore */ }
-  // Server default (--lang / YEV_STUDIO_LANG) is rendered
-  // into the <html lang> attribute.
-  return document.documentElement.lang === "en" ? "en" : "ar";
-}
 const EXAMPLES = {
   hello: [
     'fn main() -> Int {',
@@ -677,7 +409,7 @@ document.getElementById("examples").addEventListener("change", (e) => {
   if (EXAMPLES[e.target.value]) {
     editor.value = EXAMPLES[e.target.value];
     refreshEditor(); saveDraft();
-    setStatus(t("exampleLoaded"), "");
+    setStatus("تم تحميل المثال — اضغط تشغيل", "");
   }
   e.target.value = "";
 });
@@ -689,7 +421,7 @@ fileInput.addEventListener("change", async () => {
   if (!file) return;
   editor.value = await file.text();
   refreshEditor(); saveDraft();
-  setStatus(t("opened", { name: file.name }), "ok");
+  setStatus("تم فتح " + file.name, "ok");
   fileInput.value = "";
 });
 document.getElementById("btn-download").addEventListener("click", () => {
@@ -714,7 +446,7 @@ function showOutput(stdout, stderr) {
     span.textContent = stderr;
     output.appendChild(span);
   }
-  if (!stdout && !stderr) output.textContent = t("noOutput");
+  if (!stdout && !stderr) output.textContent = "(لا خرج)";
 }
 function jumpTo(line, column) {
   const textLines = editor.value.split("\n");
@@ -740,7 +472,7 @@ function showDiagnostics(diagnostics) {
     button.className = diag.severity === "warning" ? "warning" : "";
     button.textContent = diag.file + ":" + diag.line + ":" + diag.column + " " +
       diag.severity + (diag.code ? "[" + diag.code + "]" : "") + ": " + diag.message;
-    button.title = t("jumpTo");
+    button.title = "الانتقال إلى هذا الموضع";
     button.addEventListener("click", () => jumpTo(diag.line, diag.column));
     diagnosticsBox.appendChild(button);
   }
@@ -767,7 +499,7 @@ async function callApi(path, payload) {
       method: "POST", headers: headers, body: JSON.stringify(payload)
     });
     if (response.status === 401) {
-      const token = prompt(t("tokenPrompt"));
+      const token = prompt("الخادم يطلب رمز الوصول (token):");
       if (token) {
         try { localStorage.setItem("yev-studio-token", token); } catch (err) { /* ignore */ }
         const retryHeaders = authHeaders();
@@ -793,17 +525,17 @@ async function stopCurrent() {
       method: "POST", headers: authHeaders(),
       body: JSON.stringify({ job: currentJob })
     });
-    setStatus(t("stopping"), "");
+    setStatus("جارٍ الإيقاف…", "");
   } catch (err) { /* the run request reports the outcome */ }
 }
 document.getElementById("btn-stop")
   .addEventListener("click", stopCurrent);
 
 function describe(data, verb) {
-  if (data.stopped) return t("stoppedByButton", { verb: verb });
-  if (data.timed_out) return t("timedOut", { verb: verb });
-  if (data.ok) return t("succeeded", { verb: verb }) + (data.truncated ? t("truncated") : "");
-  return t("failedPhase", { verb: verb, phase: data.phase, exit: data.exit });
+  if (data.stopped) return verb + ": تم إيقافه بزر الإيقاف";
+  if (data.timed_out) return verb + ": تجاوز المهلة وتم إيقافه";
+  if (data.ok) return verb + ": نجح (exit 0)" + (data.truncated ? " — الخرج مقصوص" : "");
+  return verb + ": فشل في مرحلة " + data.phase + " (exit " + data.exit + ")";
 }
 async function runAction(path, payload, verb, busy) {
   setStatus(busy, "");
@@ -816,40 +548,40 @@ async function runAction(path, payload, verb, busy) {
   } catch (err) {
     showOutput("", String(err));
     showDiagnostics([]);
-    setStatus(t("serverError"), "err");
+    setStatus("خطأ في الاتصال بالخادم", "err");
     return null;
   }
 }
 async function run() {
   if (typeof multiFile === "function" && multiFile()) {
     await runAction("/api/project", projectPayload("run"),
-      t("verbRun"), t("busyRun"));
+      "التشغيل", "جارٍ البناء والتشغيل…");
     return;
   }
   await runAction("/api/run",
     { source: editor.value, stdin: stdinInput.value },
-    t("verbRun"), t("busyRun"));
+    "التشغيل", "جارٍ البناء والتشغيل…");
 }
 async function check() {
   if (typeof multiFile === "function" && multiFile()) {
-    await runAction("/api/project", projectPayload("check"), t("verbCheck"), t("busyCheck"));
+    await runAction("/api/project", projectPayload("check"), "الفحص", "جارٍ الفحص…");
     return;
   }
-  await runAction("/api/check", { source: editor.value }, t("verbCheck"), t("busyCheck"));
+  await runAction("/api/check", { source: editor.value }, "الفحص", "جارٍ الفحص…");
 }
 async function build() {
-  const data = await runAction("/api/build", { source: editor.value }, t("verbBuild"), t("busyBuild"));
+  const data = await runAction("/api/build", { source: editor.value }, "البناء", "جارٍ البناء…");
   if (data && data.ok) {
-    setStatus(t("buildOk", { size: data.binary_size }), "ok");
+    setStatus("البناء: نجح — حجم البرنامج " + data.binary_size + " بايت", "ok");
   }
 }
 async function test() {
   await runAction("/api/test",
     { source: editor.value, expected: expectedInput.value },
-    t("verbTest"), t("busyTest"));
+    "الاختبار", "جارٍ تشغيل الاختبار…");
 }
 async function format() {
-  setStatus(t("busyFormat"), "");
+  setStatus("جارٍ التنسيق…", "");
   const selectionStart = editor.selectionStart;
   const scrollTop = editor.scrollTop;
   try {
@@ -862,15 +594,15 @@ async function format() {
       editor.scrollTop = scrollTop;
       refreshEditor(); saveDraft();
       showOutput("", ""); showDiagnostics([]);
-      setStatus(t("formatted"), "ok");
+      setStatus("تم التنسيق", "ok");
     } else {
       showOutput(data.stdout || "", data.stderr || "");
       showDiagnostics(data.diagnostics);
-      setStatus(describe(data, t("verbFormat")), "err");
+      setStatus(describe(data, "التنسيق"), "err");
     }
   } catch (err) {
     showOutput("", String(err));
-    setStatus(t("serverError"), "err");
+    setStatus("خطأ في الاتصال بالخادم", "err");
   }
 }
 
@@ -910,47 +642,18 @@ document.getElementById("bp-decide")
       const data = await callApi("/api/build-plan", payload);
       showOutput(JSON.stringify(data, null, 2), "");
       showDiagnostics([]);
-      setStatus(data.ready ? t("planReady")
-        : t("planBlocked"),
+      setStatus(data.ready ? "الخطة جاهزة للبناء"
+        : "الخطة فيها عوائق — انظر blockers",
         data.ready ? "ok" : "err");
     } catch (err) {
       showOutput("", String(err));
-      setStatus(t("planError"), "err");
+      setStatus("خطأ في طلب الخطة", "err");
     }
   });
 document.getElementById("btn-check").addEventListener("click", check);
 document.getElementById("btn-build").addEventListener("click", build);
 document.getElementById("btn-test").addEventListener("click", test);
 document.getElementById("btn-format").addEventListener("click", format);
-async function preview() {
-  setStatus(t("busyPreview"), "");
-  try {
-    const data = await callApi("/api/preview", { source: editor.value });
-    const box = document.getElementById("preview");
-    box.textContent = "";
-    box.hidden = false;
-    let maxY = 120;
-    for (const w of data.widgets) {
-      const el = document.createElement("div");
-      el.textContent = (w.text || w.kind);
-      el.title = w.kind + " — line " + w.line;
-      el.style.cssText = "position:absolute;border:1px solid #27a367;border-radius:4px;" +
-        "background:#22315a;color:#e6ebf5;font-size:12px;padding:2px 4px;overflow:hidden";
-      el.style.left = (w.x === null ? 8 : w.x) + "px";
-      el.style.top = (w.y === null ? 8 : w.y) + "px";
-      el.style.width = (w.w === null ? 120 : w.w) + "px";
-      el.style.height = (w.h === null ? 28 : w.h) + "px";
-      if (w.y !== null && w.h !== null) maxY = Math.max(maxY, w.y + w.h + 12);
-      box.appendChild(el);
-    }
-    box.style.minHeight = maxY + "px";
-    showOutput(data.widgets.length + " widget(s)", "");
-    setStatus(t("previewCount", { count: data.widgets.length }), "ok");
-  } catch (err) {
-    showOutput("", String(err));
-    setStatus(t("previewError"), "err");
-  }
-}
 // The merged table needs both texts, but the editor holds
 // one at a time: remember the last manifest and the last
 // lockfile seen this session and send both, so pasting
@@ -961,7 +664,7 @@ let lastManifest = "";
 let lastLock = "";
 let lastVerify = null;
 async function packages() {
-  setStatus(t("busyPackages"), "");
+  setStatus("جارٍ قراءة الحزم…", "");
   try {
     const text = editor.value;
     // Closure22: a JSON verify bundle ({"verify":[{name,
@@ -1018,16 +721,16 @@ async function packages() {
       (lastManifest && lastLock ? " + " : "") +
       (lastLock ? "yev.lock" : "") +
       (lastVerify ? " + verify" : "");
-    setStatus(t("packagesCount",
-        { count: data.packages.length, parts: parts }) +
-      (bad ? t("integrityFailures", { count: bad }) : ""),
+    setStatus("الحزم: " + data.packages.length +
+      " (" + parts + ")" +
+      (bad ? " — ⚠ " + bad + " integrity failure(s)" : ""),
       bad ? "err" : "ok");
   } catch (err) {
     showOutput("", String(err));
-    setStatus(t("packagesError"), "err");
+    setStatus("خطأ في قراءة الحزم", "err");
   }
 }
-document.getElementById("btn-preview").addEventListener("click", preview);
+document.getElementById("btn-preview").addEventListener("click", () => window.__toggleLive && window.__toggleLive());
 document.getElementById("btn-packages").addEventListener("click", packages);
 
 
@@ -1071,13 +774,13 @@ function renderTabs() {
     box.appendChild(tab);
   }
   const add = document.createElement("button");
-  add.textContent = t("addFile");
-  add.title = t("addFileTitle");
+  add.textContent = "+ ملف";
+  add.title = "إضافة ملف .yev للمشروع";
   add.addEventListener("click", () => {
-    const name = prompt(t("fileNamePrompt"), "lib.yev");
+    const name = prompt("اسم الملف (مثل lib.yev):", "lib.yev");
     if (!name) return;
     if (!/^[A-Za-z0-9_.\/-]+\.yev$/.test(name) || name.includes("..")) {
-      setStatus(t("badFileName"), "err"); return;
+      setStatus("اسم ملف غير صالح", "err"); return;
     }
     projectFiles[currentFile] = editor.value;
     if (!(name in projectFiles)) projectFiles[name] = "";
@@ -1088,7 +791,7 @@ function renderTabs() {
   box.appendChild(add);
   if (Object.keys(projectFiles).length > 1) {
     const del = document.createElement("button");
-    del.textContent = t("deleteFile");
+    del.textContent = "حذف الملف";
     del.addEventListener("click", () => {
       delete projectFiles[currentFile];
       currentFile = Object.keys(projectFiles).sort()[0];
@@ -1117,17 +820,17 @@ async function debugSession() {
   if (multiFile()) {
     await runAction("/api/project",
       projectPayload("debug", { breakpoints: breakpoints, commands: commands }),
-      t("verbDebug"), t("busyDebug"));
+      "المصحح", "جارٍ جلسة التصحيح…");
   } else {
     await runAction("/api/debug",
       { source: editor.value, breakpoints: breakpoints, commands: commands },
-      t("verbDebug"), t("busyDebug"));
+      "المصحح", "جارٍ جلسة التصحيح…");
   }
 }
 async function profileSession() {
   const data = multiFile()
-    ? await runAction("/api/project", projectPayload("profile"), t("verbProfile"), t("busyProfile"))
-    : await runAction("/api/profile", { source: editor.value }, t("verbProfile"), t("busyProfile"));
+    ? await runAction("/api/project", projectPayload("profile"), "الأداء", "جارٍ قياس الأداء…")
+    : await runAction("/api/profile", { source: editor.value }, "الأداء", "جارٍ قياس الأداء…");
   if (data && data.profile && Array.isArray(data.profile.summary)) {
     const rows = data.profile.summary
       .slice()
@@ -1139,22 +842,10 @@ async function profileSession() {
 document.getElementById("btn-debug").addEventListener("click", debugSession);
 document.getElementById("btn-profile").addEventListener("click", profileSession);
 
-document.getElementById("ui-lang")
-  .addEventListener("change", (e) => {
-    applyLanguage(e.target.value);
-    try {
-      const url = new URL(location.href);
-      url.searchParams.set("lang", uiLang);
-      history.replaceState(null, "", url);
-    } catch (err) { /* file:// or similar */ }
-    setStatus(t("ready"), "");
-  });
-applyLanguage(initialLanguage());
-
 fetch("/api/health", { headers: authHeaders() }).then(r => r.json()).then(data => {
-  if (data.ok) setStatus(t("readyVersion", { version: data.yevc_version }), "ok");
-  else setStatus(t("yevcUnavailable"), "err");
-}).catch(() => setStatus(t("ready"), ""));
+  if (data.ok) setStatus("جاهز — " + data.yevc_version, "ok");
+  else setStatus("تحذير: yevc غير متاح للخادم أو يلزم رمز وصول", "err");
+}).catch(() => setStatus("جاهز", ""));
 </script>
 <script>
 "use strict";
@@ -1172,7 +863,6 @@ let designWidgets = [];
 let designPreview = [];
 let designSelected = "";
 let designCounter = 0;
-const designCanvas = document.getElementById("designer-canvas");
 function findDesignWidget(widgets, name) {
   for (const w of widgets) {
     if (w.name === name) return w;
@@ -1195,7 +885,7 @@ async function designOp(op) {
       headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
       body: JSON.stringify({ session: designSession, op }) });
     const data = await r.json();
-    if (!data.ok) { setStatus(t("designError", { error: data.error || r.status }), "err"); return null; }
+    if (!data.ok) { setStatus("خطأ في التصميم: " + (data.error || r.status), "err"); return null; }
     designSession = data.session;
     designWidgets = data.design.widgets;
     designPreview = data.preview.widgets;
@@ -1203,79 +893,12 @@ async function designOp(op) {
     document.getElementById("designer-redo").disabled = !data.can_redo;
     renderDesign();
     return data;
-  } catch (err) { setStatus(t("serverError"), "err"); return null; }
+  } catch (err) { setStatus("خطأ في الاتصال بالخادم", "err"); return null; }
 }
 function renderDesign() {
-  designCanvas.innerHTML = "";
-  const renderInto = (widgets, host) => {
-    for (const w of widgets) {
-      const el = document.createElement("div");
-      el.className = "dw " + w.kind + (w.name === designSelected ? " selected" : "");
-      el.style.left = w.x + "px"; el.style.top = w.y + "px";
-      el.style.width = w.w + "px"; el.style.height = w.h + "px";
-      el.textContent = w.kind === "checkbox" ? (w.checked ? "☑ " : "☐ ") + w.text
-        : (w.kind === "slider" || w.kind === "progress") ? w.name + " " + w.value + "%"
-        : w.text || w.name;
-      el.addEventListener("pointerdown", ev => {
-        ev.stopPropagation();
-        designSelected = w.name; syncDesignProps(); renderDesign();
-        const dx = ev.clientX - w.x, dy = ev.clientY - w.y;
-        const startClientX = ev.clientX, startClientY = ev.clientY;
-        const startPreview = designPreview.find(r => r.name === w.name);
-        let moved = false;
-        const move = e2 => { moved = true;
-          w.x = Math.max(0, e2.clientX - dx); w.y = Math.max(0, e2.clientY - dy);
-          syncDesignProps(); renderDesign(); };
-        const up = async e2 => { removeEventListener("pointermove", move); removeEventListener("pointerup", up);
-          if (!moved) return;
-          // Closure16 drag reparenting: hit-test the drop
-          // point against the preview's absolute panel
-          // rects (deepest panel wins; the dragged widget
-          // and its descendants are excluded, so a panel
-          // can never be dropped into itself). Dropping
-          // off every panel unparents to the root.
-          const rect = designCanvas.getBoundingClientRect();
-          const dropX = e2.clientX - rect.left;
-          const dropY = e2.clientY - rect.top;
-          const excluded = new Set([w.name]);
-          let grew = true;
-          while (grew) { grew = false;
-            for (const r of designPreview) {
-              if (r.parent && excluded.has(r.parent) && !excluded.has(r.name)) {
-                excluded.add(r.name); grew = true; } } }
-          let target = null;
-          for (const r of designPreview) {
-            if (r.kind !== "panel" || excluded.has(r.name)) continue;
-            if (dropX >= r.x && dropX < r.x + r.w
-                && dropY >= r.y && dropY < r.y + r.h
-                && (!target || r.depth >= target.depth)) target = r;
-          }
-          const currentParent = parentOfDesignWidget(designWidgets, w.name, "") || "";
-          const newParent = target ? target.name : "";
-          if (newParent !== currentParent && startPreview) {
-            const absX = Math.max(0, startPreview.x + (e2.clientX - startClientX));
-            const absY = Math.max(0, startPreview.y + (e2.clientY - startClientY));
-            const relX = Math.max(0, absX - (target ? target.x : 0));
-            const relY = Math.max(0, absY - (target ? target.y : 0));
-            const data = await designOp({ op: "reparent", name: w.name,
-              parent: newParent || null });
-            if (data) await designOp({ op: "set", name: w.name,
-              props: { x: relX, y: relY } });
-            syncDesignProps(); renderDesign();
-          } else {
-            designOp({ op: "set", name: w.name, props: { x: w.x, y: w.y } });
-          } };
-        addEventListener("pointermove", move); addEventListener("pointerup", up);
-      });
-      host.appendChild(el);
-      renderInto(w.children || [], el);
-    }
-  };
-  renderInto(designWidgets, designCanvas);
-  const preview = document.getElementById("designer-preview");
-  preview.textContent = designPreview.map(r =>
-    "  ".repeat(r.depth) + r.name + " (" + r.kind + ") @ " + r.x + "," + r.y +
-    (r.parent ? " in " + r.parent : "")).join("\n");
+  /* No second canvas/preview: the phone live preview on the right
+     is the only preview. Designer state lives in the tools/props
+     panel and is mirrored into code + phone preview. */
 }
 function syncDesignProps() {
   const w = findDesignWidget(designWidgets, designSelected);
@@ -1322,11 +945,9 @@ document.querySelectorAll("[data-add]").forEach(btn => {
     const selected = findDesignWidget(designWidgets, designSelected);
     const parent = selected && selected.kind === "panel" ? selected.name : null;
     const name = kind + designCounter;
+    const slot = freeSlot(kind, parent);
     const data = await designOp({ op: "add", parent, widget: {
-      kind, name, text: kind,
-      x: parent ? 12 : 16 + (designCounter % 5) * 24,
-      y: parent ? 12 + (designCounter % 5) * 24 : 16 + (designCounter % 5) * 24,
-      w: kind === "panel" ? 320 : 160, h: kind === "panel" ? 200 : 36,
+      kind, name, text: kind, x: slot.x, y: slot.y, w: slot.w, h: slot.h,
       value: 50, checked: false, children: [] } });
     if (data) { designSelected = name; syncDesignProps(); renderDesign(); }
   });
@@ -1411,7 +1032,7 @@ document.getElementById("designer-save").addEventListener("click", () => {
   a.download = "yev-design.json";
   a.click();
   URL.revokeObjectURL(a.href);
-  setStatus(t("designSaved"), "ok");
+  setStatus("تم حفظ التصميم", "ok");
 });
 document.getElementById("designer-load").addEventListener("click", () => {
   document.getElementById("designer-file").click();
@@ -1423,8 +1044,8 @@ document.getElementById("designer-file").addEventListener("change", async ev => 
     const parsed = JSON.parse(await file.text());
     const design = parsed.design || parsed;
     const data = await designOp({ op: "load", design });
-    if (data) { designSelected = ""; renderDesign(); setStatus(t("designLoaded"), "ok"); }
-  } catch (err) { setStatus(t("badDesignFile"), "err"); }
+    if (data) { designSelected = ""; renderDesign(); setStatus("تم تحميل التصميم", "ok"); }
+  } catch (err) { setStatus("ملف تصميم غير صالح", "err"); }
   ev.target.value = "";
 });
 document.getElementById("designer-generate").addEventListener("click", async () => {
@@ -1433,7 +1054,7 @@ document.getElementById("designer-generate").addEventListener("click", async () 
     const editor = document.getElementById("editor");
     editor.value = data.source;
     editor.dispatchEvent(new Event("input"));
-    setStatus(t("codeGenerated"), "ok");
+    setStatus("تم توليد الكود من المصمم — احفظه في جذر المشروع حتى يعمل استيراد std/ui.yev", "ok");
   }
 });
 document.getElementById("btn-designer").addEventListener("click", async () => {
@@ -1448,6 +1069,1680 @@ document.getElementById("btn-designer").addEventListener("click", async () => {
   }
   if (!panel.hidden) renderDesign();
 });
+</script>
+<style>
+  /* ---- YEV Studio global upgrade (local work copy) ---- */
+  [hidden]{display:none!important} html[data-theme="light"] kbd{background:#d7e2f5;color:#16233c} header{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin}
+  header>*{flex:none} header button,header select{padding:6px 10px;font-size:13px} @media(max-width:1750px){header .sub{display:none}} #io-wrap label{flex-direction:column;gap:4px} #io-wrap textarea{width:100%} #more-menu{position:fixed;top:52px;inset-inline-end:14px;z-index:65;background:#161e30;border:1px solid #38508f;border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:7px;box-shadow:0 18px 50px rgba(0,0,0,.5)} html[data-theme="light"] #more-menu{background:#fff}
+  header h1{background:linear-gradient(90deg,#2dd4bf,#38bdf8,#a78bfa);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:800;letter-spacing:.3px}
+  button,select{transition:background .15s,transform .1s} button:active{transform:scale(.97)}
+  #file-tabs{display:flex;gap:6px;padding:6px 12px;background:#111828;border-bottom:1px solid #2e3d6e;overflow-x:auto}
+  #file-tabs button{padding:4px 12px;font-size:13px;border-radius:999px}
+  .panel-overlay{position:fixed;top:54px;inset-inline-end:14px;z-index:60;background:#161e30;color:#e6ebf5;border:1px solid #38508f;border-radius:14px;padding:16px;box-shadow:0 18px 50px rgba(0,0,0,.5);width:320px;max-width:92vw}
+  .panel-overlay h2{margin:0 0 12px;font-size:16px}
+  .panel-overlay label{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:9px 0;font-size:14px}
+  .panel-overlay input[type=number]{width:76px;background:#0b101c;color:#e6ebf5;border:1px solid #38508f;border-radius:7px;padding:5px 8px}
+  .panel-overlay input[type=text]{flex:1;background:#0b101c;color:#e6ebf5;border:1px solid #38508f;border-radius:7px;padding:6px 9px;min-width:0}
+  .panel-overlay .row{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+  #sidebar{position:fixed;top:54px;bottom:0;inset-inline-start:0;width:250px;z-index:55;background:#111828;border-inline-end:1px solid #2e3d6e;padding:14px;overflow:auto;box-shadow:12px 0 34px rgba(0,0,0,.35)}
+  #sidebar h2{font-size:15px;margin:0 0 10px}
+  #sidebar .tree-file{display:block;width:100%;text-align:start;margin:4px 0;background:transparent;border:0;padding:7px 10px;border-radius:8px}
+  #sidebar .tree-file:hover{background:#22315a} #sidebar .tree-file.active{background:#1d7a4f}
+  #autocomplete{position:absolute;z-index:70;background:#161e30;border:1px solid #38508f;border-radius:10px;min-width:210px;max-height:240px;overflow:auto;box-shadow:0 14px 40px rgba(0,0,0,.5);direction:ltr}
+  #autocomplete button{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:0;padding:7px 12px;font:13px ui-monospace,monospace}
+  #autocomplete button.sel,#autocomplete button:hover{background:#2b3f73}
+  #output .out-line{unicode-bidi:plaintext;min-height:1.2em}
+  #shortcuts-list{font-size:13.5px;line-height:2}
+  html[data-theme="light"]{color-scheme:light}
+  html[data-theme="light"] body{background:#eef2f8;color:#16233c}
+  html[data-theme="light"] header,html[data-theme="light"] #status{background:#ffffff;border-color:#cfd9ec}
+  html[data-theme="light"] header .sub{color:#5a6c92}
+  html[data-theme="light"] button,html[data-theme="light"] select{background:#e3ebfa;color:#16233c;border-color:#b9c9e8}
+  html[data-theme="light"] button:hover{background:#cfdef7}
+  html[data-theme="light"] button.primary{background:#1d7a4f;color:#fff;border-color:#27a367}
+  html[data-theme="light"] #code-wrap{background:#fbfcfe}
+  html[data-theme="light"] #highlight{color:#16233c}
+  html[data-theme="light"] #editor{caret-color:#16233c}
+  html[data-theme="light"] #lines,html[data-theme="light"] #io-wrap,html[data-theme="light"] #file-tabs,html[data-theme="light"] #designer{background:#e7edf7;color:#43557a;border-color:#cfd9ec}
+  html[data-theme="light"] #io-wrap textarea,html[data-theme="light"] #designer-props input{background:#fff;color:#16233c;border-color:#b9c9e8}
+  html[data-theme="light"] #output-wrap{border-color:#cfd9ec}
+  html[data-theme="light"] .panel-overlay,html[data-theme="light"] #autocomplete{background:#fff;color:#16233c;border-color:#b9c9e8}
+  html[data-theme="light"] .panel-overlay input{background:#f4f7fc;color:#16233c;border-color:#b9c9e8}
+  html[data-theme="light"] #sidebar{background:#f4f7fc;border-color:#cfd9ec}
+  html[data-theme="light"] #sidebar .tree-file:hover{background:#dbe7fa}
+  html[data-theme="light"] #diagnostics{background:#fdf0f0}
+  html[data-theme="light"] #diagnostics button{color:#b91c1c}
+  @media(max-width:760px){.panel-overlay{top:50px}#sidebar{width:82vw}}
+</style>
+<script>
+"use strict";
+/* ============ i18n: complete UI translations ============ */
+/* order: ar, en, fr, es, de, tr, ur, id */
+const LANGS={ar:{name:"العربية",dir:"rtl"},en:{name:"English",dir:"ltr"},fr:{name:"Français",dir:"ltr"},es:{name:"Español",dir:"ltr"},de:{name:"Deutsch",dir:"ltr"},tr:{name:"Türkçe",dir:"ltr"},ur:{name:"اردو",dir:"rtl"},id:{name:"Bahasa Indonesia",dir:"ltr"}};
+const LANG_ORDER=["ar","en","fr","es","de","tr","ur","id"];
+const I18N={
+subtitle:["حرّر، افحص، ابنِ، اختبر، وشغّل برامج YEV بالمترجم الحقيقي","Edit, check, build, test and run YEV programs with the real compiler","Éditez, vérifiez, compilez, testez et exécutez des programmes YEV avec le vrai compilateur","Edita, verifica, compila, prueba y ejecuta programas YEV con el compilador real","YEV-Programme mit dem echten Compiler bearbeiten, prüfen, bauen, testen und ausführen","YEV programlarını gerçek derleyiciyle düzenleyin, denetleyin, derleyin, test edin ve çalıştırın","اصل کمپائلر کے ساتھ YEV پروگرام لکھیں، جانچیں، بنائیں، آزمائیں اور چلائیں","Edit, periksa, bangun, uji, dan jalankan program YEV dengan kompiler asli"],
+examples:["أمثلة…","Examples…","Exemples…","Ejemplos…","Beispiele…","Örnekler…","مثالیں…","Contoh…"],
+exHello:["مرحبًا","Hello","Bonjour","Hola","Hallo","Merhaba","سلام","Halo"],
+exFib:["فيبوناتشي","Fibonacci","Fibonacci","Fibonacci","Fibonacci","Fibonacci","فبوناچی","Fibonacci"],
+exClass:["كلاس وواجهة","Class & interface","Classe et interface","Clase e interfaz","Klasse & Schnittstelle","Sınıf ve arayüz","کلاس اور انٹرفیس","Kelas & antarmuka"],
+exLists:["قوائم وسلاسل","Lists & strings","Listes et chaînes","Listas y cadenas","Listen & Zeichenketten","Listeler ve dizeler","فہرستیں اور اسٹرنگز","Daftar & string"],
+exSpawn:["مهام متوازية","Parallel tasks","Tâches parallèles","Tareas paralelas","Parallele Aufgaben","Paralel görevler","متوازی کام","Tugas paralel"],
+open:["فتح","Open","Ouvrir","Abrir","Öffnen","Aç","کھولیں","Buka"],
+download:["تنزيل","Download","Télécharger","Descargar","Herunterladen","İndir","ڈاؤن لوڈ","Unduh"],
+format:["تنسيق","Format","Formater","Formatear","Formatieren","Biçimlendir","فارمیٹ","Format"],
+check:["فحص","Check","Vérifier","Verificar","Prüfen","Denetle","جانچیں","Periksa"],
+build:["بناء","Build","Compiler","Compilar","Bauen","Derle","بنائیں","Bangun"],
+test:["اختبار","Test","Tester","Probar","Testen","Test et","آزمائیں","Uji"],
+designer:["المصمم","Designer","Concepteur","Diseñador","Designer","Tasarımcı","ڈیزائنر","Perancang"],
+preview:["معاينة واجهة","UI preview","Aperçu UI","Vista previa UI","UI-Vorschau","Arayüz önizleme","انٹرفیس پیش نظارہ","Pratinjau UI"],
+packages:["حزم","Packages","Paquets","Paquetes","Pakete","Paketler","پیکجز","Paket"],
+debug:["مصحح","Debugger","Débogueur","Depurador","Debugger","Hata ayıklayıcı","ڈی بگر","Debugger"],
+profile:["أداء","Profile","Profil","Perfil","Profil","Performans","کارکردگی","Profil"],
+run:["▶ تشغيل","▶ Run","▶ Exécuter","▶ Ejecutar","▶ Ausführen","▶ Çalıştır","▶ چلائیں","▶ Jalankan"],
+stop:["■ إيقاف","■ Stop","■ Arrêter","■ Detener","■ Stopp","■ Durdur","■ روکیں","■ Berhenti"],
+buildPlan:["خطة بناء/توقيع","Build/sign plan","Plan build/signature","Plan de compilación/firma","Build-/Signierplan","Derleme/imza planı","بنانے/دستخط کا منصوبہ","Rencana build/tanda tangan"],
+platform:["المنصة","Platform","Plateforme","Plataforma","Plattform","Platform","پلیٹ فارم","Platform"],
+profileLbl:["الملف","Profile","Profil","Perfil","Profil","Profil","پروفائل","Profil"],
+artifact:["الناتج","Artifact","Artefact","Artefacto","Artefakt","Çıktı","آؤٹ پٹ","Artefak"],
+auto:["تلقائي","Automatic","Automatique","Automático","Automatisch","Otomatik","خودکار","Otomatis"],
+desktop:["سطح مكتب","Desktop","Bureau","Escritorio","Desktop","Masaüstü","ڈیسک ٹاپ","Desktop"],
+present:["موجود","present","présent","presente","vorhanden","var","موجود ہے","tersedia"],
+decide:["قرّر الخطة","Decide plan","Décider le plan","Decidir el plan","Plan entscheiden","Planı belirle","منصوبہ طے کریں","Tentukan rencana"],
+noSecrets:["لا تُدخل أي كلمة سر أو مفتاح — فقط هل المادة موجودة أم لا.","Never enter a password or key — only whether the material exists.","N'entrez jamais de mot de passe ni de clé — seulement si le matériel existe.","Nunca introduzcas una contraseña o clave, solo si el material existe.","Kein Passwort und keinen Schlüssel eingeben — nur, ob das Material existiert.","Asla parola veya anahtar girmeyin — yalnızca malzemenin var olup olmadığını belirtin.","کبھی پاس ورڈ یا کلید نہ لکھیں — صرف یہ کہ مواد موجود ہے یا نہیں۔","Jangan masukkan kata sandi atau kunci — hanya apakah materinya ada."],
+designerTitle:["المصمم المرئي","Visual designer","Concepteur visuel","Diseñador visual","Visueller Designer","Görsel tasarımcı","بصری ڈیزائنر","Perancang visual"],
+designerHint:["أضف عنصرًا وهيظهر في معاينة الهاتف الوحيدة، عدّل خصائصه، ثم ولّد الكود:","Add a widget — it appears in the one phone preview — edit its properties, then generate code:","Ajoutez un élément, déplacez-le, modifiez ses propriétés, puis générez le code :","Añade un elemento, arrástralo, edita sus propiedades y genera el código:","Element hinzufügen, auf der Leinwand ziehen, Eigenschaften ändern, Code erzeugen:","Öğe ekleyin, tuvalde sürükleyin, özelliklerini düzenleyin, kodu üretin:","عنصر شامل کریں، کینوس پر گھسیٹیں، خصوصیات بدلیں، پھر کوڈ بنائیں:","Tambah elemen, seret di kanvas, edit propertinya, lalu hasilkan kode:"],
+panel:["لوحة","Panel","Panneau","Panel","Panel","Panel","پینل","Panel"],
+label:["نص","Label","Étiquette","Etiqueta","Beschriftung","Etiket","لیبل","Label"],
+button:["زر","Button","Bouton","Botón","Schaltfläche","Düğme","بٹن","Tombol"],
+checkbox:["خانة اختيار","Checkbox","Case à cocher","Casilla","Kontrollkästchen","Onay kutusu","چیک باکس","Kotak centang"],
+slider:["منزلق","Slider","Curseur","Deslizador","Schieberegler","Kaydırıcı","سلائیڈر","Penggeser"],
+progress:["تقدم","Progress","Progression","Progreso","Fortschritt","İlerleme","پیش رفت","Kemajuan"],
+textfield:["حقل نص","Text field","Champ texte","Campo de texto","Textfeld","Metin alanı","متن خانہ","Kolom teks"],
+deleteSel:["حذف المحدد","Delete selected","Supprimer la sélection","Eliminar selección","Auswahl löschen","Seçileni sil","منتخب حذف کریں","Hapus pilihan"],
+duplicate:["نسخ","Duplicate","Dupliquer","Duplicar","Duplizieren","Çoğalt","نقل بنائیں","Duplikat"],
+alignLeft:["محاذاة يسار","Align left","Aligner à gauche","Alinear a la izquierda","Links ausrichten","Sola hizala","بائیں سیدھ","Rata kiri"],
+alignRight:["محاذاة يمين","Align right","Aligner à droite","Alinear a la derecha","Rechts ausrichten","Sağa hizala","دائیں سیدھ","Rata kanan"],
+alignTop:["محاذاة أعلى","Align top","Aligner en haut","Alinear arriba","Oben ausrichten","Üste hizala","اوپر سیدھ","Rata atas"],
+alignBottom:["محاذاة أسفل","Align bottom","Aligner en bas","Alinear abajo","Unten ausrichten","Alta hizala","نیچے سیدھ","Rata bawah"],
+centerX:["منتصف أفقي","Center horizontally","Centrer horizontalement","Centrar horizontalmente","Horizontal zentrieren","Yatay ortala","افقی مرکز","Tengah horizontal"],
+centerY:["منتصف رأسي","Center vertically","Centrer verticalement","Centrar verticalmente","Vertikal zentrieren","Dikey ortala","عمودی مرکز","Tengah vertikal"],
+distX:["توزيع أفقي","Distribute horizontally","Répartir horizontalement","Distribuir horizontalmente","Horizontal verteilen","Yatay dağıt","افقی تقسیم","Sebar horizontal"],
+distY:["توزيع رأسي","Distribute vertically","Répartir verticalement","Distribuir verticalmente","Vertikal verteilen","Dikey dağıt","عمودی تقسیم","Sebar vertikal"],
+group:["تجميع","Group","Grouper","Agrupar","Gruppieren","Grupla","گروپ کریں","Kelompokkan"],
+ungroup:["فك تجميع","Ungroup","Dégrouper","Desagrupar","Gruppierung aufheben","Grubu çöz","گروپ ختم کریں","Pisahkan grup"],
+matchSize:["مطابقة الحجم","Match size","Même taille","Igualar tamaño","Größe angleichen","Boyutu eşleştir","سائز برابر کریں","Samakan ukuran"],
+undo:["تراجع","Undo","Annuler","Deshacer","Rückgängig","Geri al","واپس کریں","Urungkan"],
+redo:["إعادة","Redo","Rétablir","Rehacer","Wiederholen","Yinele","دوبارہ کریں","Ulangi"],
+saveDesign:["حفظ التصميم","Save design","Enregistrer le design","Guardar diseño","Design speichern","Tasarımı kaydet","ڈیزائن محفوظ کریں","Simpan desain"],
+loadDesign:["تحميل تصميم","Load design","Charger un design","Cargar diseño","Design laden","Tasarım yükle","ڈیزائن لوڈ کریں","Muat desain"],
+generate:["توليد كود YEV","Generate YEV code","Générer le code YEV","Generar código YEV","YEV-Code erzeugen","YEV kodu üret","YEV کوڈ بنائیں","Hasilkan kode YEV"],
+name:["الاسم","Name","Nom","Nombre","Name","Ad","نام","Nama"],
+text:["النص","Text","Texte","Texto","Text","Metin","متن","Teks"],
+width:["العرض","Width","Largeur","Ancho","Breite","Genişlik","چوڑائی","Lebar"],
+height:["الارتفاع","Height","Hauteur","Alto","Höhe","Yükseklik","اونچائی","Tinggi"],
+value:["القيمة","Value","Valeur","Valor","Wert","Değer","قدر","Nilai"],
+checked:["مُعلّم","Checked","Coché","Marcado","Aktiviert","İşaretli","نشان زدہ","Tercentang"],
+parent:["الأب","Parent","Parent","Padre","Übergeordnet","Üst öğe","والد","Induk"],
+parentPh:["panel name / فارغ","panel name / empty","nom du panneau / vide","nombre del panel / vacío","Panelname / leer","panel adı / boş","پینل نام / خالی","nama panel / kosong"],
+stdin:["إدخال البرنامج (stdin):","Program input (stdin):","Entrée du programme (stdin) :","Entrada del programa (stdin):","Programmeingabe (stdin):","Program girdisi (stdin):","پروگرام ان پٹ (stdin):","Masukan program (stdin):"],
+stdinPh:["نص يقرأه input()","Text read by input()","Texte lu par input()","Texto que lee input()","Text, den input() liest","input() tarafından okunan metin","input() سے پڑھا جانے والا متن","Teks yang dibaca input()"],
+expected:["الخرج المتوقع للاختبار:","Expected test output:","Sortie attendue du test :","Salida esperada de la prueba:","Erwartete Testausgabe:","Beklenen test çıktısı:","متوقع ٹیسٹ آؤٹ پٹ:","Keluaran uji yang diharapkan:"],
+expectedPh:["الخرج المتوقع عند الضغط على اختبار","Expected output when you press Test","Sortie attendue en appuyant sur Tester","Salida esperada al pulsar Probar","Erwartete Ausgabe beim Testen","Test'e basınca beklenen çıktı","ٹیسٹ دبانے پر متوقع آؤٹ پٹ","Keluaran saat menekan Uji"],
+breakpoints:["نقاط التوقف (أسطر/دوال، بفواصل):","Breakpoints (lines/functions, comma-separated):","Points d'arrêt (lignes/fonctions, virgules) :","Puntos de interrupción (líneas/funciones, comas):","Haltepunkte (Zeilen/Funktionen, Kommas):","Kesme noktaları (satır/fonksiyon, virgülle):","بریک پوائنٹس (سطریں/فنکشن، کاما سے):","Breakpoint (baris/fungsi, pisah koma):"],
+debugCmds:["أوامر المصحح (أمر في كل سطر):","Debugger commands (one per line):","Commandes du débogueur (une par ligne) :","Comandos del depurador (uno por línea):","Debugger-Befehle (einer pro Zeile):","Hata ayıklayıcı komutları (satır başına bir):","ڈی بگر کمانڈز (ہر سطر میں ایک):","Perintah debugger (satu per baris):"],
+ready:["جاهز","Ready","Prêt","Listo","Bereit","Hazır","تیار","Siap"],
+noOutput:["(لا خرج)","(no output)","(aucune sortie)","(sin salida)","(keine Ausgabe)","(çıktı yok)","(کوئی آؤٹ پٹ نہیں)","(tidak ada keluaran)"],
+files:["ملفات المشروع","Project files","Fichiers du projet","Archivos del proyecto","Projektdateien","Proje dosyaları","پروجیکٹ فائلیں","Berkas proyek"],
+newFile:["+ ملف","+ File","+ Fichier","+ Archivo","+ Datei","+ Dosya","+ فائل","+ Berkas"],
+deleteFile:["حذف الملف","Delete file","Supprimer le fichier","Eliminar archivo","Datei löschen","Dosyayı sil","فائل حذف کریں","Hapus berkas"],
+find:["بحث","Find","Rechercher","Buscar","Suchen","Bul","تلاش","Cari"],
+replace:["استبدال","Replace","Remplacer","Reemplazar","Ersetzen","Değiştir","بدلیں","Ganti"],
+replaceAll:["استبدال الكل","Replace all","Tout remplacer","Reemplazar todo","Alle ersetzen","Tümünü değiştir","سب بدلیں","Ganti semua"],
+findNext:["التالي","Next","Suivant","Siguiente","Weiter","Sonraki","اگلا","Berikutnya"],
+settings:["الإعدادات","Settings","Paramètres","Ajustes","Einstellungen","Ayarlar","ترتیبات","Pengaturan"],
+theme:["المظهر","Theme","Thème","Tema","Design","Tema","تھیم","Tema"],
+dark:["داكن","Dark","Sombre","Oscuro","Dunkel","Koyu","تاریک","Gelap"],
+light:["فاتح","Light","Clair","Claro","Hell","Açık","روشن","Terang"],
+language:["لغة الواجهة","Interface language","Langue de l'interface","Idioma de la interfaz","Oberflächensprache","Arayüz dili","انٹرفیس زبان","Bahasa antarmuka"],
+fontSize:["حجم الخط","Font size","Taille de police","Tamaño de fuente","Schriftgröße","Yazı boyutu","فونٹ سائز","Ukuran huruf"],
+tabSize:["حجم التبويب","Tab size","Taille de tabulation","Tamaño de tabulación","Tabulatorgröße","Sekme boyutu","ٹیب سائز","Ukuran tab"],
+wrap:["التفاف الأسطر","Line wrap","Retour à la ligne","Ajuste de línea","Zeilenumbruch","Satır kaydır","سطریں لپیٹیں","Bungkus baris"],
+autoCheck:["تشخيص فوري أثناء الكتابة","Live diagnostics while typing","Diagnostic en direct pendant la saisie","Diagnóstico en vivo al escribir","Live-Diagnose beim Tippen","Yazarken canlı tanı","لکھتے وقت فوری تشخیص","Diagnostik langsung saat mengetik"],
+shortcuts:["اختصارات لوحة المفاتيح","Keyboard shortcuts","Raccourcis clavier","Atajos de teclado","Tastaturkürzel","Klavye kısayolları","کی بورڈ شارٹ کٹس","Pintasan papan ketik"],
+close:["إغلاق","Close","Fermer","Cerrar","Schließen","Kapat","بند کریں","Tutup"],
+sidebar:["الملفات","Files","Fichiers","Archivos","Dateien","Dosyalar","فائلیں","Berkas"],
+runHint:["تشغيل","run","exécuter","ejecutar","ausführen","çalıştır","چلائیں","jalankan"],
+checkHint:["فحص","check","vérifier","verificar","prüfen","denetle","جانچیں","periksa"],
+saved:["حُفظ تلقائيًا","Autosaved","Enregistré automatiquement","Guardado automáticamente","Automatisch gespeichert","Otomatik kaydedildi","خودکار محفوظ","Tersimpan otomatis"],
+notFound:["غير موجود","Not found","Introuvable","No encontrado","Nicht gefunden","Bulunamadı","نہیں ملا","Tidak ditemukan"],
+replaced:["تم الاستبدال","Replaced","Remplacé","Reemplazado","Ersetzt","Değiştirildi","بدل دیا گیا","Diganti"],
+diagOk:["لا أخطاء","No errors","Aucune erreur","Sin errores","Keine Fehler","Hata yok","کوئی غلطی نہیں","Tidak ada kesalahan"],
+editorLabel:["محرر كود YEV","YEV code editor","Éditeur de code YEV","Editor de código YEV","YEV-Codeeditor","YEV kod düzenleyici","YEV کوڈ ایڈیٹر","Editor kode YEV"],
+diagLabel:["الأخطاء والتحذيرات","Errors and warnings","Erreurs et avertissements","Errores y advertencias","Fehler und Warnungen","Hatalar ve uyarılar","غلطیاں اور انتباہات","Kesalahan dan peringatan"],
+livePreview:["معاينة حية","Live preview","Aperçu en direct","Vista previa en vivo","Live-Vorschau","Canlı önizleme","لائیو پیش نظارہ","Pratinjau langsung"]
+};
+let curLang="ar";
+function t(k){const v=I18N[k];return v?v[LANG_ORDER.indexOf(curLang)]||v[1]:k;}
+const STATUS_MAP=[
+[/^جارٍ البناء والتشغيل…$/,"runBusy"],["^جارٍ الفحص…$","checkBusy"],["^جارٍ البناء…$","buildBusy"],["^جارٍ تشغيل الاختبار…$","testBusy"],["^جارٍ التنسيق…$","formatBusy"],["^جارٍ قراءة الحزم…$","packagesBusy"],["^جارٍ بناء المعاينة…$","previewBusy"],["^جارٍ جلسة التصحيح…$","debugBusy"],["^جارٍ قياس الأداء…$","profileBusy"],["^جارٍ الإيقاف…$","stopping"],["^تم التنسيق$","formatted"],["^خطأ في الاتصال بالخادم$","connError"],["^تم حفظ التصميم$","designSaved"],["^تم تحميل التصميم$","designLoaded"],["^ملف تصميم غير صالح$","designInvalid"],["^اسم ملف غير صالح$","badFileName"],["^خطأ في طلب الخطة$","planError"],["^خطأ في المعاينة$","previewError"],["^خطأ في قراءة الحزم$","packagesError"],["^الخطة جاهزة للبناء$","planReady"],["^الخطة فيها عوائق — انظر blockers$","planBlocked"]];
+Object.assign(I18N,{
+runBusy:["جارٍ البناء والتشغيل…","Building and running…","Compilation et exécution…","Compilando y ejecutando…","Bauen und Ausführen…","Derleniyor ve çalıştırılıyor…","بن رہا ہے اور چل رہا ہے…","Membangun dan menjalankan…"],
+checkBusy:["جارٍ الفحص…","Checking…","Vérification…","Verificando…","Prüfen…","Denetleniyor…","جانچ ہو رہی ہے…","Memeriksa…"],
+buildBusy:["جارٍ البناء…","Building…","Compilation…","Compilando…","Bauen…","Derleniyor…","بن رہا ہے…","Membangun…"],
+testBusy:["جارٍ تشغيل الاختبار…","Running test…","Test en cours…","Ejecutando la prueba…","Test läuft…","Test çalışıyor…","ٹیسٹ چل رہا ہے…","Menjalankan uji…"],
+formatBusy:["جارٍ التنسيق…","Formatting…","Formatage…","Formateando…","Formatieren…","Biçimlendiriliyor…","فارمیٹ ہو رہا ہے…","Memformat…"],
+packagesBusy:["جارٍ قراءة الحزم…","Reading packages…","Lecture des paquets…","Leyendo paquetes…","Pakete lesen…","Paketler okunuyor…","پیکجز پڑھے جا رہے ہیں…","Membaca paket…"],
+previewBusy:["جارٍ بناء المعاينة…","Building preview…","Création de l'aperçu…","Creando la vista previa…","Vorschau erstellen…","Önizleme oluşturuluyor…","پیش نظارہ بن رہا ہے…","Membuat pratinjau…"],
+debugBusy:["جارٍ جلسة التصحيح…","Debug session…","Session de débogage…","Sesión de depuración…","Debug-Sitzung…","Hata ayıklama oturumu…","ڈی بگ سیشن…","Sesi debug…"],
+profileBusy:["جارٍ قياس الأداء…","Profiling…","Profilage…","Perfilando…","Profiling…","Performans ölçülüyor…","کارکردگی ناپی جا رہی ہے…","Memprofil…"],
+stopping:["جارٍ الإيقاف…","Stopping…","Arrêt…","Deteniendo…","Stoppen…","Durduruluyor…","رک رہا ہے…","Menghentikan…"],
+formatted:["تم التنسيق","Formatted","Formaté","Formateado","Formatiert","Biçimlendirildi","فارمیٹ ہو گیا","Terformat"],
+connError:["خطأ في الاتصال بالخادم","Server connection error","Erreur de connexion au serveur","Error de conexión con el servidor","Serververbindungsfehler","Sunucu bağlantı hatası","سرور رابطے کی غلطی","Kesalahan koneksi server"],
+designSaved:["تم حفظ التصميم","Design saved","Design enregistré","Diseño guardado","Design gespeichert","Tasarım kaydedildi","ڈیزائن محفوظ ہو گیا","Desain tersimpan"],
+designLoaded:["تم تحميل التصميم","Design loaded","Design chargé","Diseño cargado","Design geladen","Tasarım yüklendi","ڈیزائن لوڈ ہو گیا","Desain termuat"],
+designInvalid:["ملف تصميم غير صالح","Invalid design file","Fichier de design invalide","Archivo de diseño no válido","Ungültige Designdatei","Geçersiz tasarım dosyası","غلط ڈیزائن فائل","Berkas desain tidak valid"],
+badFileName:["اسم ملف غير صالح","Invalid file name","Nom de fichier invalide","Nombre de archivo no válido","Ungültiger Dateiname","Geçersiz dosya adı","غلط فائل نام","Nama berkas tidak valid"],
+planError:["خطأ في طلب الخطة","Plan request error","Erreur de demande de plan","Error al pedir el plan","Fehler bei der Plananfrage","Plan isteği hatası","منصوبے کی درخواست میں غلطی","Kesalahan permintaan rencana"],
+previewError:["خطأ في المعاينة","Preview error","Erreur d'aperçu","Error de vista previa","Vorschaufehler","Önizleme hatası","پیش نظارے کی غلطی","Kesalahan pratinjau"],
+packagesError:["خطأ في قراءة الحزم","Package read error","Erreur de lecture des paquets","Error al leer paquetes","Fehler beim Lesen der Pakete","Paket okuma hatası","پیکجز پڑھنے کی غلطی","Kesalahan membaca paket"],
+planReady:["الخطة جاهزة للبناء","Plan is ready to build","Le plan est prêt à compiler","El plan está listo para compilar","Plan ist bereit zum Bauen","Plan derlemeye hazır","منصوبہ بنانے کے لیے تیار ہے","Rencana siap dibangun"],
+planBlocked:["الخطة فيها عوائق — انظر blockers","Plan has blockers — see blockers","Le plan a des blocages — voir blockers","El plan tiene bloqueos: mira blockers","Plan hat Blocker — siehe blockers","Planda engeller var — blockers'a bakın","منصوبے میں رکاوٹیں ہیں — blockers دیکھیں","Rencana punya hambatan — lihat blockers"],
+loadedExample:["تم تحميل المثال — اضغط تشغيل","Example loaded — press Run","Exemple chargé — appuyez sur Exécuter","Ejemplo cargado: pulsa Ejecutar","Beispiel geladen — Ausführen drücken","Örnek yüklendi — Çalıştır'a basın","مثال لوڈ ہو گئی — چلائیں دبائیں","Contoh termuat — tekan Jalankan"],
+openedFile:["تم فتح ","Opened ","Ouvert ","Abierto ","Geöffnet ","Açıldı ","کھل گیا ","Terbuka "],
+generated:["تم توليد الكود من المصمم — احفظه في جذر المشروع حتى يعمل استيراد std/ui.yev","Code generated from the designer — save it at the project root so the std/ui.yev import works","Code généré depuis le concepteur — enregistrez-le à la racine du projet pour que l'import std/ui.yev fonctionne","Código generado desde el diseñador: guárdalo en la raíz del proyecto para que funcione la importación std/ui.yev","Code aus dem Designer erzeugt — im Projektstamm speichern, damit der Import std/ui.yev funktioniert","Tasarımcıdan kod üretildi — std/ui.yev içe aktarımı için proje köküne kaydedin","ڈیزائنر سے کوڈ بن گیا — std/ui.yev درآمد کے لیے پروجیکٹ جڑ میں محفوظ کریں","Kode dihasilkan dari perancang — simpan di akar proyek agar impor std/ui.yev berfungsi"],
+designError:["خطأ في التصميم: ","Design error: ","Erreur de design : ","Error de diseño: ","Designfehler: ","Tasarım hatası: ","ڈیزائن غلطی: ","Kesalahan desain: "],
+readyWarn:["تحذير: yevc غير متاح للخادم أو يلزم رمز وصول","Warning: yevc unavailable to the server or a token is required","Avertissement : yevc indisponible ou jeton requis","Aviso: yevc no disponible o se requiere token","Warnung: yevc nicht verfügbar oder Token erforderlich","Uyarı: yevc sunucuda yok veya belirteç gerekli","انتباہ: yevc دستیاب نہیں یا ٹوکن درکار ہے","Peringatan: yevc tidak tersedia atau token diperlukan"]
+});
+function trStatus(text){
+  if(curLang==="ar")return text;
+  for(const [re,k] of STATUS_MAP){if(new RegExp(re).test(text))return t(k);}
+  if(text.startsWith("تم تحميل المثال"))return t("loadedExample");
+  if(text.startsWith("تم فتح "))return t("openedFile")+text.slice(7);
+  if(text.startsWith("تم توليد الكود"))return t("generated");
+  if(text.startsWith("خطأ في التصميم: "))return t("designError")+text.slice(16);
+  if(text.startsWith("تحذير:"))return t("readyWarn");
+  if(text.startsWith("جاهز"))return t("ready")+text.slice(4);
+  const verbMap={"التشغيل":"run","الفحص":"check","البناء":"build","الاختبار":"test","التنسيق":"format","المصحح":"debug","الأداء":"profile"};
+  for(const [ar,k] of Object.entries(verbMap)){
+    if(text.startsWith(ar+": نجح"))return t(k)+": ✓ (exit 0)"+(text.includes("مقصوص")?" — truncated":"");
+    if(text.startsWith(ar+": فشل"))return t(k)+": ✗ "+text.slice(ar.length+2);
+    if(text.startsWith(ar+": تم إيقافه"))return t(k)+": stopped";
+    if(text.startsWith(ar+": تجاوز المهلة"))return t(k)+": timed out";
+  }
+  if(text.startsWith("البناء: نجح — حجم البرنامج "))return t("build")+": ✓ — "+text.slice(28)+" bytes";
+  if(text.startsWith("المعاينة: "))return t("preview")+": "+text.slice(10);
+  if(text.startsWith("الحزم: "))return t("packages")+": "+text.slice(7);
+  return text;
+}
+const _setStatus=setStatus;
+setStatus=function(text,kind){_setStatus(trStatus(text),kind);};
+/* bidi-correct output: one block per line, dir=auto */
+const _showOutput=showOutput;
+showOutput=function(stdout,stderr){
+  output.textContent="";
+  const add=(txt,cls)=>{if(!txt)return;for(const line of String(txt).replace(/\n$/,"").split("\n")){
+    const d=document.createElement("div");d.className="out-line"+(cls?" "+cls:"");
+    d.setAttribute("dir","auto");d.textContent=line||" ";output.appendChild(d);}};
+  add(stdout,"");add(stderr,"stderr");
+  if(!stdout&&!stderr)output.textContent=t("noOutput");
+};
+/* designer: free-slot placement, no overlap */
+function freeSlot(kind,parent){
+  const w=kind==="panel"?320:160,h=kind==="panel"?200:36;
+  const sibs=designPreview.filter(r=>(r.parent||null)===(parent||null));
+  const maxX=parent?560:640,maxY=parent?300:360;
+  for(let y=12;y+h<=maxY;y+=44)for(let x=12;x+w<=maxX;x+=24){
+    if(!sibs.some(r=>x<r.x+r.w+6&&x+w+6>r.x&&y<r.y+r.h+6&&y+h+6>r.y))return{x,y,w,h};
+  }
+  const n=sibs.length;return{x:12+(n%4)*28,y:12+(n%6)*28,w,h};
+}
+/* ---- build extra chrome ---- */
+const header=document.querySelector("header");
+function mkBtn(id,labelKey){const b=document.createElement("button");b.id=id;b.dataset.i18n=labelKey;b.textContent=t(labelKey);return b;}
+const langSel=document.createElement("select");langSel.id="lang-select";langSel.setAttribute("aria-label","Language");
+for(const code of LANG_ORDER){const o=document.createElement("option");o.value=code;o.textContent=LANGS[code].name;langSel.appendChild(o);}
+/* No hidden tools: every tool stays visible in the top toolbar
+   (wrapping to a second row when narrow) and in the activity bar. */
+header.appendChild(mkBtn("btn-sidebar","sidebar"));
+header.appendChild(mkBtn("btn-find","find"));
+header.appendChild(mkBtn("btn-settings","settings"));
+header.appendChild(langSel);
+/* activity bar like global editors: every section one click away */
+const shell=document.createElement("div");shell.id="shell";
+const mainEl=document.querySelector("main");
+mainEl.parentNode.insertBefore(shell,mainEl);
+const activityBar=document.createElement("nav");activityBar.id="activity-bar";
+activityBar.setAttribute("aria-label","Tools");
+for(const [icon,key,target] of [
+  ["▤","sidebar","btn-sidebar"],["⌕","find","btn-find"],
+  ["✦","designer","btn-designer"],["◉","preview","btn-preview"],
+  ["▦","packages","btn-packages"],["⬢","debug","btn-debug"],
+  ["∿","profile","btn-profile"],["⚙","settings","btn-settings"]]){
+  const b=document.createElement("button");b.className="rail-btn";
+  b.innerHTML='<span class="rail-icon" aria-hidden="true">'+icon+'</span>'+
+    '<span data-i18n="'+key+'"></span>';
+  b.addEventListener("click",()=>document.getElementById(target).click());
+  activityBar.appendChild(b);
+}
+shell.appendChild(activityBar);
+shell.appendChild(mainEl);
+/* sidebar file tree */
+const sidebar=document.createElement("aside");sidebar.id="sidebar";sidebar.hidden=true;
+sidebar.innerHTML='<h2 data-i18n="files"></h2><div id="tree"></div><div class="row" style="display:flex;gap:8px;margin-top:12px"><button id="tree-new"></button><button id="tree-del"></button></div>';
+document.body.appendChild(sidebar);
+function renderTree(){
+  const tree=document.getElementById("tree");tree.textContent="";
+  for(const name of Object.keys(projectFiles).sort()){
+    const b=document.createElement("button");b.className="tree-file"+(name===currentFile?" active":"");
+    b.textContent="📄 "+name;b.dir="ltr";
+    b.addEventListener("click",()=>{projectFiles[currentFile]=editor.value;currentFile=name;editor.value=projectFiles[name];refreshEditor();saveProject();renderTree();});
+    tree.appendChild(b);
+  }
+  document.getElementById("tree-new").textContent=t("newFile");
+  document.getElementById("tree-del").textContent=t("deleteFile");
+}
+document.getElementById("btn-sidebar").addEventListener("click",()=>{sidebar.hidden=!sidebar.hidden;renderTree();});
+document.getElementById("tree-new").addEventListener("click",()=>{
+  const name=prompt("lib.yev","lib.yev");if(!name)return;
+  if(!/^[A-Za-z0-9_.\/-]+\.yev$/.test(name)||name.includes("..")){setStatus("اسم ملف غير صالح","err");return;}
+  projectFiles[currentFile]=editor.value;if(!(name in projectFiles))projectFiles[name]="";
+  currentFile=name;editor.value=projectFiles[name];refreshEditor();saveProject();renderTree();
+});
+document.getElementById("tree-del").addEventListener("click",()=>{
+  if(Object.keys(projectFiles).length<2)return;
+  delete projectFiles[currentFile];currentFile=Object.keys(projectFiles).sort()[0];
+  editor.value=projectFiles[currentFile];refreshEditor();saveProject();renderTree();
+});
+const _renderTabs=renderTabs;renderTabs=function(){_renderTabs();renderTree();
+  const tabs=document.querySelectorAll("#file-tabs button");
+  tabs.forEach(b=>{if(b.textContent==="+ ملف")b.textContent=t("newFile");if(b.textContent==="حذف الملف")b.textContent=t("deleteFile");});};
+/* find & replace */
+const findBar=document.createElement("section");findBar.className="panel-overlay";findBar.id="find-bar";findBar.hidden=true;
+findBar.innerHTML='<h2 data-i18n="find"></h2><label><input type="text" id="find-q" dir="ltr"></label><label><input type="text" id="replace-q" dir="ltr"></label><div class="row"><button id="find-next"></button><button id="replace-one"></button><button id="replace-all"></button><button id="find-close"></button></div>';
+document.body.appendChild(findBar);
+function findNext(){
+  const q=document.getElementById("find-q").value;if(!q)return;
+  let i=editor.value.indexOf(q,editor.selectionEnd);
+  if(i<0)i=editor.value.indexOf(q);
+  if(i<0){setStatus(t("notFound"),"err");return;}
+  editor.focus();editor.setSelectionRange(i,i+q.length);refreshCursor();
+}
+document.getElementById("btn-find").addEventListener("click",()=>{findBar.hidden=!findBar.hidden;if(!findBar.hidden)document.getElementById("find-q").focus();});
+document.getElementById("find-next").addEventListener("click",findNext);
+document.getElementById("find-close").addEventListener("click",()=>findBar.hidden=true);
+document.getElementById("replace-one").addEventListener("click",()=>{
+  const q=document.getElementById("find-q").value,r=document.getElementById("replace-q").value;
+  if(q&&editor.value.slice(editor.selectionStart,editor.selectionEnd)===q){
+    editor.setRangeText(r,editor.selectionStart,editor.selectionEnd,"end");refreshEditor();saveDraft();saveProject();setStatus(t("replaced"),"ok");}
+  findNext();
+});
+document.getElementById("replace-all").addEventListener("click",()=>{
+  const q=document.getElementById("find-q").value,r=document.getElementById("replace-q").value;if(!q)return;
+  const n=editor.value.split(q).length-1;editor.value=editor.value.split(q).join(r);
+  refreshEditor();saveDraft();saveProject();setStatus(t("replaced")+": "+n,"ok");
+});
+/* settings */
+const settings=document.createElement("section");settings.className="panel-overlay";settings.id="settings-panel";settings.hidden=true;
+settings.innerHTML='<h2 data-i18n="settings"></h2>'+
+ '<label><span data-i18n="language"></span><span id="set-lang-slot"></span></label>'+
+ '<label><span data-i18n="theme"></span><select id="set-theme"><option value="dark"></option><option value="light"></option></select></label>'+
+ '<label><span data-i18n="fontSize"></span><input type="number" id="set-font" min="11" max="24"></label>'+
+ '<label><span data-i18n="tabSize"></span><input type="number" id="set-tab" min="2" max="8"></label>'+
+ '<label><span data-i18n="wrap"></span><input type="checkbox" id="set-wrap"></label>'+
+ '<label><span data-i18n="autoCheck"></span><input type="checkbox" id="set-autocheck"></label>'+
+ '<div class="row"><button id="btn-shortcuts"></button><button id="settings-close"></button></div>'+
+ '<div id="shortcuts-list" hidden dir="ltr">Ctrl+Enter run · Ctrl+S check · Ctrl+Shift+F format<br>Ctrl+F find · Ctrl+H replace · Ctrl+B files<br>Ctrl+Space autocomplete · F5 run · Esc close panels</div>';
+document.body.appendChild(settings);
+document.getElementById("btn-settings").addEventListener("click",()=>settings.hidden=!settings.hidden);
+document.getElementById("settings-close").addEventListener("click",()=>settings.hidden=true);
+document.getElementById("btn-shortcuts").addEventListener("click",()=>{const s=document.getElementById("shortcuts-list");s.hidden=!s.hidden;});
+const prefs=Object.assign({lang:"ar",theme:"dark",font:14,tab:4,wrap:false,autoCheck:true},
+  JSON.parse(localStorage.getItem("yev-studio-prefs")||"{}"));
+const qs=new URLSearchParams(location.search);
+if(qs.get("lang")&&LANGS[qs.get("lang")])prefs.lang=qs.get("lang");
+if(qs.get("theme"))prefs.theme=qs.get("theme");
+function savePrefs(){try{localStorage.setItem("yev-studio-prefs",JSON.stringify(prefs));}catch(e){}}
+function applyPrefs(){
+  document.documentElement.dataset.theme=prefs.theme;
+  const fs=prefs.font+"px";
+  for(const el of [editor,highlight,lines]){el.style.fontSize=fs;el.style.tabSize=prefs.tab;}
+  editor.style.whiteSpace=prefs.wrap?"pre-wrap":"pre";
+  highlight.style.whiteSpace=prefs.wrap?"pre-wrap":"pre";
+  document.getElementById("set-theme").value=prefs.theme;
+  document.getElementById("set-font").value=prefs.font;
+  document.getElementById("set-tab").value=prefs.tab;
+  document.getElementById("set-wrap").checked=prefs.wrap;
+  document.getElementById("set-autocheck").checked=prefs.autoCheck;
+  savePrefs();
+}
+const langSel2=document.createElement("select");langSel2.id="lang-select-2";
+for(const code of LANG_ORDER){const o=document.createElement("option");o.value=code;o.textContent=LANGS[code].name;langSel2.appendChild(o);}
+document.getElementById("set-lang-slot").appendChild(langSel2);
+langSel2.addEventListener("change",()=>applyLang(langSel2.value));
+document.getElementById("set-theme").addEventListener("change",e=>{prefs.theme=e.target.value;applyPrefs();});
+document.getElementById("set-font").addEventListener("input",e=>{prefs.font=Math.min(24,Math.max(11,+e.target.value||14));applyPrefs();refreshEditor();});
+document.getElementById("set-tab").addEventListener("input",e=>{prefs.tab=Math.min(8,Math.max(2,+e.target.value||4));applyPrefs();});
+document.getElementById("set-wrap").addEventListener("change",e=>{prefs.wrap=e.target.checked;applyPrefs();});
+document.getElementById("set-autocheck").addEventListener("change",e=>{prefs.autoCheck=e.target.checked;applyPrefs();});
+/* autocomplete */
+const acBox=document.createElement("div");acBox.id="autocomplete";acBox.hidden=true;
+document.getElementById("code-wrap").appendChild(acBox);
+const SNIPPETS=["fn main() -> Int {\n    \n    return 0;\n}","println(\"\");","if  {\n    \n}","for i in 0..10 {\n    \n}","while  {\n    \n}","let x: Int = ;","var items: List<Int> = [];","match  {\n    _ => {}\n}","struct Name {\n    field: Int,\n}","class Name {\n    fn new() -> Self { return Name {}; }\n}"];
+let acItems=[],acSel=0,acStart=0;
+function acCandidates(prefix){
+  const words=new Set([...KEYWORDS,"println","print","input","len","push","upper","lower","String","Int","Float","Bool","List","Option","Result","Task","spawn","import","std"]);
+  for(const m of editor.value.matchAll(/[\p{L}_][\p{L}\p{N}_]*/gu))words.add(m[0]);
+  const list=[...words].filter(w=>w.startsWith(prefix)&&w!==prefix).sort().slice(0,12);
+  if(prefix.length>=2)for(const s of SNIPPETS)if(s.startsWith(prefix))list.push(s);
+  return list;
+}
+let acSeq=0;
+function renderAutocomplete(before){
+  if(!acItems.length){acBox.hidden=true;return;}
+  acBox.textContent="";
+  acItems.forEach((item,i)=>{const b=document.createElement("button");b.textContent=item.split("\n")[0];
+    if(i===acSel)b.className="sel";b.addEventListener("mousedown",ev=>{ev.preventDefault();acceptAc(i);});acBox.appendChild(b);});
+  const line=before.split("\n").length,col=before.length-before.lastIndexOf("\n");
+  acBox.style.top=Math.min(editor.clientHeight-250,line*prefs.font*1.55+14-editor.scrollTop)+"px";
+  acBox.style.left=Math.min(editor.clientWidth-230,col*prefs.font*0.6+8-editor.scrollLeft)+"px";
+  acBox.hidden=false;
+}
+function showAutocomplete(){
+  const before=editor.value.slice(0,editor.selectionStart);
+  const m=before.match(/[\p{L}_][\p{L}\p{N}_]*$/u);
+  if(!m){acBox.hidden=true;return;}
+  acStart=editor.selectionStart-m[0].length;
+  acItems=acCandidates(m[0]);acSel=0;
+  renderAutocomplete(before);
+  // Merge real LSP completions (yevc lsp) when they arrive;
+  // the local list above keeps typing instant and is the
+  // fallback if the server is unreachable.
+  const seq=++acSeq;
+  const line=before.split("\n").length-1;
+  const character=before.length-(before.lastIndexOf("\n")+1);
+  fetch("/api/lsp",{method:"POST",headers:authHeaders(),
+    body:JSON.stringify({source:editor.value,action:"completion",line,character})})
+    .then(r=>r.json()).then(data=>{
+      if(seq!==acSeq||acBox.hidden)return;
+      const items=(data.result&&data.result.items)||[];
+      const labels=items.map(it=>it.label).filter(l=>l&&l!==m[0]);
+      const merged=[...new Set([...labels,...acItems])].slice(0,14);
+      if(merged.length){acItems=merged;acSel=0;renderAutocomplete(before);}
+    }).catch(()=>{});
+}
+function acceptAc(i){
+  const item=acItems[i];if(item===undefined)return;
+  editor.setRangeText(item,acStart,editor.selectionStart,"end");
+  acBox.hidden=true;refreshEditor();saveDraft();saveProject();editor.focus();
+}
+editor.addEventListener("input",()=>{if(/[\p{L}_]$/u.test(editor.value.slice(0,editor.selectionStart)))showAutocomplete();else acBox.hidden=true;});
+editor.addEventListener("keydown",e=>{
+  if(!acBox.hidden){
+    if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();acSel=(acSel+(e.key==="ArrowDown"?1:-1)+acItems.length)%acItems.length;
+      [...acBox.children].forEach((b,i)=>b.className=i===acSel?"sel":"");return;}
+    if(e.key==="Enter"||e.key==="Tab"){e.preventDefault();acceptAc(acSel);return;}
+    if(e.key==="Escape"){acBox.hidden=true;return;}
+  }
+  if(e.ctrlKey&&e.code==="Space"){e.preventDefault();showAutocomplete();}
+});
+document.addEventListener("keydown",e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="f"){e.preventDefault();findBar.hidden=false;document.getElementById("find-q").focus();}
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="h"){e.preventDefault();findBar.hidden=false;document.getElementById("replace-q").focus();}
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="b"){e.preventDefault();sidebar.hidden=!sidebar.hidden;renderTree();}
+  if(e.key==="F5"){e.preventDefault();run();}
+  if(e.key==="Escape"){findBar.hidden=true;settings.hidden=true;sidebar.hidden=true;acBox.hidden=true;}
+});
+/* live diagnostics via LSP (debounced, silent) */
+let diagTimer=null,diagSeq=0;
+editor.addEventListener("input",()=>{
+  if(!prefs.autoCheck)return;
+  clearTimeout(diagTimer);
+  diagTimer=setTimeout(async()=>{
+    if(!/\bfn\b/.test(editor.value))return;
+    const seq=++diagSeq;
+    try{
+      // Live diagnostics from the real language server
+      // (yevc lsp publishDiagnostics + pull diagnostic).
+      const r=await fetch("/api/lsp",{method:"POST",headers:authHeaders(),
+        body:JSON.stringify({source:editor.value,action:"diagnostics",line:0,character:0})});
+      const data=await r.json();if(seq!==diagSeq)return;
+      showDiagnostics(data.diagnostics||[]);
+      if(data.ok&&!(data.diagnostics||[]).length)
+        setStatus(t("diagOk")+" (LSP) · "+t("saved"),"ok");
+    }catch(e){/* offline: keep editing */}
+  },1400);
+});
+/* ---- apply language everywhere ---- */
+const TEXT_MAP={".sub":"subtitle","#btn-open":"open","#btn-download":"download","#btn-format":"format","#btn-check":"check","#btn-build":"build","#btn-test":"test","#btn-designer":"designer","#btn-preview":"preview","#btn-packages":"packages","#btn-debug":"debug","#btn-profile":"profile","#btn-run":"run","#btn-stop":"stop","#btn-build-plan":"buildPlan","#bp-decide":"decide","#designer-delete":"deleteSel","#designer-duplicate":"duplicate","#designer-align-left":"alignLeft","#designer-align-right":"alignRight","#designer-align-top":"alignTop","#designer-align-bottom":"alignBottom","#designer-align-center-x":"centerX","#designer-align-center-y":"centerY","#designer-distribute-x":"distX","#designer-distribute-y":"distY","#designer-group":"group","#designer-ungroup":"ungroup","#designer-match-size":"matchSize","#designer-undo":"undo","#designer-redo":"redo","#designer-save":"saveDesign","#designer-load":"loadDesign","#designer-generate":"generate","#find-next":"findNext","#replace-one":"replace","#replace-all":"replaceAll","#find-close":"close","#settings-close":"close","#btn-shortcuts":"shortcuts"};
+function labelFor(inputId,key){
+  const input=document.getElementById(inputId);if(!input)return;
+  const lab=input.closest("label");if(!lab)return;
+  for(const node of lab.childNodes)if(node.nodeType===3&&node.textContent.trim()){node.textContent=t(key)+" ";return;}
+}
+function applyLang(code){
+  curLang=LANGS[code]?code:"ar";prefs.lang=curLang;
+  document.documentElement.lang=curLang;
+  document.documentElement.dir=LANGS[curLang].dir;
+  langSel.value=curLang;const ls2=document.getElementById("lang-select-2");if(ls2)ls2.value=curLang;
+  for(const [sel,key] of Object.entries(TEXT_MAP)){const el=document.querySelector(sel);if(el)el.textContent=t(key);}
+  document.querySelectorAll("[data-i18n]").forEach(el=>el.textContent=t(el.dataset.i18n));
+  const ex=document.getElementById("examples");
+  const exKeys=["examples","exHello","exFib","exClass","exLists","exSpawn"];
+  [...ex.options].forEach((o,i)=>o.textContent=t(exKeys[i]));
+  ex.title=t("examples");ex.setAttribute("aria-label",t("examples"));
+  document.querySelectorAll("[data-add]").forEach(b=>b.textContent=t(b.dataset.add));
+  const bp=document.getElementById("build-plan");
+  bp.querySelector("strong").textContent=t("buildPlan");
+  labelFor("bp-platform","platform");labelFor("bp-profile","profileLbl");labelFor("bp-artifact","artifact");
+  document.querySelector('#bp-artifact option[value=""]').textContent=t("auto");
+  document.querySelector('#bp-platform option[value="desktop"]').textContent=t("desktop");
+  for(const id of ["bp-sdk","bp-ndk","bp-bundletool","bp-xcode","bp-keystore","bp-alias","bp-team","bp-cert","bp-prov"]){
+    const lab=document.getElementById(id).closest("label");
+    const base=lab.textContent.replace(/ موجود| present| présent| presente| vorhanden| var| موجود ہے| tersedia/g,"").trim();
+    lab.childNodes[lab.childNodes.length-1].textContent=" "+base+" "+t("present");
+  }
+  bp.querySelector("span:last-child").textContent=t("noSecrets");
+  const dbar=document.getElementById("designer-bar");
+  dbar.querySelector("strong").textContent=t("designerTitle");
+  dbar.querySelector("span").textContent=t("designerHint");
+  labelFor("dp-name","name");labelFor("dp-text","text");labelFor("dp-w","width");
+  labelFor("dp-h","height");labelFor("dp-value","value");labelFor("dp-parent","parent");
+  document.getElementById("dp-parent").placeholder=t("parentPh");
+  const checkedLab=document.getElementById("dp-checked").closest("label");
+  checkedLab.childNodes[checkedLab.childNodes.length-1].textContent=" "+t("checked");
+  labelFor("stdin","stdin");labelFor("expected","expected");
+  labelFor("breakpoints","breakpoints");labelFor("debug-commands","debugCmds");
+  document.getElementById("stdin").placeholder=t("stdinPh");
+  document.getElementById("expected").placeholder=t("expectedPh");
+  editor.setAttribute("aria-label",t("editorLabel"));
+  diagnosticsBox.setAttribute("aria-label",t("diagLabel"));
+  document.getElementById("file-tabs").setAttribute("aria-label",t("files"));
+  document.getElementById("find-q").placeholder=t("find");
+  document.getElementById("replace-q").placeholder=t("replace");
+  const themeSel=document.getElementById("set-theme");
+  themeSel.options[0].textContent=t("dark");themeSel.options[1].textContent=t("light");
+  const hint=document.querySelector("#io-wrap span");
+  if(hint)hint.innerHTML="<kbd>Ctrl</kbd>+<kbd>Enter</kbd> "+t("runHint")+" · <kbd>Ctrl</kbd>+<kbd>S</kbd> "+t("checkHint")+" · <kbd>Ctrl</kbd>+<kbd>F</kbd> "+t("find");
+  renderTabs();renderTree();savePrefs();
+}
+langSel.addEventListener("change",()=>applyLang(langSel.value));
+applyPrefs();applyLang(prefs.lang);
+if(qs.get("designer")==="1"){document.getElementById("btn-designer").click();
+  (async()=>{const wait=ms=>new Promise(r=>setTimeout(r,ms));await wait(700);
+    for(const k of ["label","button","textfield","checkbox"]){
+      const b=document.querySelector('[data-add="'+k+'"]');if(b)b.click();await wait(550);}})();}
+if(qs.get("sidebar")==="1"){sidebar.hidden=false;renderTree();}
+if(qs.get("settings")==="1")settings.hidden=false;
+</script>
+<style>
+  /* Global-editor layout: code always left, live preview always right,
+     regardless of UI language direction; each pane keeps its own dir. */
+  #shell{flex:1;display:flex;direction:ltr;min-height:0}
+  #shell main{flex:1;min-width:0}
+  #activity-bar{flex:none;width:86px;display:flex;flex-direction:column;gap:4px;
+    padding:10px 6px;background:#111828;border-right:1px solid #2e3d6e;overflow-y:auto}
+  .rail-btn{display:flex;flex-direction:column;align-items:center;gap:3px;
+    padding:9px 2px;font-size:12px;background:transparent;border-color:transparent;
+    color:#aebdd8;line-height:1.25}
+  .rail-btn:hover{background:#22315a;color:#fff}
+  .rail-icon{font-size:19px;line-height:1}
+  html[data-theme="light"] #activity-bar{background:#e8edf7;border-color:#cfd9ec}
+  html[data-theme="light"] .rail-btn{color:#41557d}
+  #workbench{flex:5;display:flex;min-height:0;direction:ltr}
+  #output-wrap{flex:1.15}
+  #io-wrap{padding:4px 16px}
+  #workbench #editor-wrap{flex:1;min-width:0}
+  #live-splitter{flex:none;width:7px;cursor:col-resize;background:#2e3d6e}
+  #live-splitter:hover{background:#27a367}
+  #live-pane{flex:none;width:400px;display:flex;flex-direction:column;min-height:0;
+    background:#0a0f26;border-left:1px solid #2e3d6e}
+  #live-head{display:flex;align-items:center;gap:8px;padding:8px 12px;
+    border-bottom:1px solid #2e3d6e;font-size:13px;color:#93a4c4}
+  #live-head strong{color:#e6ebf5;font-size:14px}
+  #live-status{margin-inline-start:auto;font-size:12px}
+  #live-status.err{color:#f87171} #live-status.ok{color:#4ade80}
+  #live-screens{display:flex;gap:6px;flex-wrap:wrap;padding:8px 12px 0}
+  #live-screens button{padding:4px 12px;font-size:12.5px;border-radius:999px}
+  #live-screens button.active{background:#1d7a4f;border-color:#27a367;color:#fff}
+  #live-stage{flex:1;overflow:auto;padding:14px 10px;position:relative}
+  /* Shared design tokens with the phone renderer
+     (studio/scripts/build_apk.py adapter): navy gradient
+     #04061a/#0d0b38/#2b0f54, card white 7% + border
+     rgba(148,184,255,.28), text #eef2fb, muted #9fb4d8,
+     primary gradient #7c3aed->#d946ef, nav #08071f with
+     active #e879f9. What the developer sees in this
+     preview is what the APK draws on the phone. */
+  #live-phone{position:relative;margin:0 auto;border-radius:30px;overflow:hidden;
+    background:radial-gradient(circle at 88% 0%,rgba(217,70,239,.38),transparent 44%),radial-gradient(circle at 2% 100%,rgba(124,58,237,.34),transparent 46%),linear-gradient(165deg,#04061a 0%,#0d0b38 55%,#2b0f54 100%);
+    border:3px solid #4c3a8f;box-shadow:0 18px 44px rgba(0,0,0,.5)}
+  #live-canvas{position:absolute;top:0;left:0;width:360px;height:640px;
+    transform-origin:top left}
+  .lw{position:absolute;box-sizing:border-box;overflow:hidden;color:#faf8ff;
+    font-family:system-ui,"Segoe UI",Tahoma,sans-serif}
+  .lw.panel{background:rgba(32,29,79,.74);border:1px solid rgba(167,139,250,.44);
+    border-radius:18px;padding:10px 14px;font-size:13px;color:#cdc5ff}
+  .lw.label{display:flex;align-items:center;font-size:16px;font-weight:600;padding:0 2px}
+  .lw.button{display:flex;align-items:center;justify-content:center;border-radius:14px;
+    background:rgba(43,39,96,.78);border:1px solid rgba(167,139,250,.42);
+    font-size:14.5px;font-weight:600;cursor:pointer;text-align:center}
+  .lw.button.primary{background:linear-gradient(120deg,#7c3aed,#d946ef);
+    border:0;color:#fff;font-size:16px}
+  .lw.button.nav{background:rgba(8,7,31,.95);border:0;border-top:1px solid rgba(167,139,250,.34);
+    border-radius:0;font-size:13px;color:#cdc5ff}
+  .lw.button.nav.active{color:#e879f9}
+  .lw.textfield{display:flex;align-items:center;background:rgba(20,18,51,.82);
+    border:1px solid rgba(167,139,250,.48);border-radius:14px;padding:0 14px;
+    color:#b5ace8;font-size:14.5px}
+  .lw.checkbox{display:flex;align-items:center;gap:10px;background:rgba(27,25,66,.78);
+    border:1px solid rgba(167,139,250,.36);border-radius:14px;padding:0 14px;font-size:14.5px}
+  .lw.checkbox .box{flex:none;width:22px;height:22px;border-radius:7px;
+    border:2px solid #c084fc;display:flex;align-items:center;justify-content:center;
+    color:#fff;font-size:14px}
+  .lw.checkbox.on .box{background:#7c3aed;border-color:#c084fc}
+  .lw.checkbox.on .txt{color:#b5ace8;text-decoration:line-through}
+  .lw.image,.lw.video{border-radius:16px;border:1px solid rgba(167,139,250,.5);
+    background:#0d0b38}
+  .lw.image img,.lw.video video{width:100%;height:100%;object-fit:cover;display:block}
+  .lw.bar{display:flex;flex-direction:column;justify-content:center;gap:5px;font-size:12.5px;color:#cdc5ff}
+  .lw.bar .track{height:9px;border-radius:99px;background:rgba(255,255,255,.12);overflow:hidden}
+  .lw.bar .fill{height:100%;border-radius:99px;
+    background:linear-gradient(90deg,#7c3aed,#d946ef,#38bdf8)}
+  #live-diag{display:none;margin:0 12px 12px;padding:10px 12px;border-radius:12px;
+    background:#2a1220;border:1px solid #7f1d3a;color:#fca5a5;font-size:12.5px;
+    white-space:pre-wrap;direction:ltr;text-align:left;
+    font-family:ui-monospace,Consolas,monospace;max-height:130px;overflow:auto}
+  #live-empty{color:#8fa3c7;font-size:13.5px;text-align:center;padding:26px 18px;line-height:1.9}
+  html[data-theme="light"] #live-pane{background:#eef2f9;border-color:#cfd9ec}
+  html[data-theme="light"] #live-head{border-color:#cfd9ec;color:#5a6c92}
+  html[data-theme="light"] #live-head strong{color:#14213d}
+  html[data-theme="light"] #live-splitter{background:#cfd9ec}
+  @media(max-width:900px){#live-pane{width:300px}}
+</style>
+<script>
+"use strict";
+/* ===== Live preview beside the code + bundled demo app ===== */
+Object.assign(I18N,{
+demoApp:["تطبيق نبض","Nabdh app","App Nabdh","App Nabdh","Nabdh-App","Nabdh uygulaması","نبض ایپ","Aplikasi Nabdh"],
+liveOn:["المعاينة الحية ظاهرة جنب الكود — عدّل وشوف النتيجة فورًا","Live preview is beside the code — edit and see it instantly","Aperçu en direct à côté du code — modifiez et voyez aussitôt","Vista previa en vivo junto al código: edita y míralo al instante","Live-Vorschau neben dem Code — bearbeiten und sofort sehen","Canlı önizleme kodun yanında — düzenleyin ve anında görün","لائیو پیش نظارہ کوڈ کے ساتھ ہے — بدلیں اور فوراً دیکھیں","Pratinjau langsung di samping kode — edit dan lihat seketika"],
+liveEmpty:["لا عناصر واجهة في الكود بعد. افتح «تطبيق نبض» أو أضف عناصر ui_add_* وستظهر هنا فورًا.","No UI widgets in the code yet. Open the Nabdh app or add ui_add_* widgets and they appear here instantly.","Aucun élément d'interface pour l'instant. Ouvrez l'app Nabdh ou ajoutez des ui_add_*.","Aún no hay widgets. Abre la app Nabdh o añade ui_add_*.","Noch keine UI-Elemente. Nabdh-App öffnen oder ui_add_* hinzufügen.","Henüz arayüz öğesi yok. Nabdh uygulamasını açın veya ui_add_* ekleyin.","ابھی انٹرفیس عناصر نہیں۔ نبض ایپ کھولیں یا ui_add_* شامل کریں۔","Belum ada widget UI. Buka aplikasi Nabdh atau tambah ui_add_*."],
+liveWidgets:["عنصر واجهة","widgets","éléments","widgets","Elemente","öğe","عناصر","widget"],
+demoLoaded:["تم فتح تطبيق «نبض» — الكود قدامك والمعاينة جنبه، اضغط تشغيل لتجربته","Nabdh app opened — code in front of you, preview beside it; press Run to try it","App Nabdh ouverte — code devant vous, aperçu à côté ; Exécuter pour essayer","App Nabdh abierta: código delante, vista previa al lado; pulsa Ejecutar","Nabdh-App geöffnet — Code vor Ihnen, Vorschau daneben; Ausführen zum Testen","Nabdh uygulaması açıldı — kod önünüzde, önizleme yanında; denemek için Çalıştır","نبض ایپ کھل گئی — کوڈ سامنے، پیش نظارہ ساتھ؛ آزمانے کے لیے چلائیں","Aplikasi Nabdh terbuka — kode di depan, pratinjau di samping; tekan Jalankan"],
+demoApp2:["تطبيق سوقنا","Souqna app","App Souqna","App Souqna","Souqna-App","Souqna uygulaması","سوقنا ایپ","Aplikasi Souqna"],
+demoLoaded2:["تم فتح تطبيق «سوقنا» — الكود قدامك والمعاينة جنبه، اضغط تشغيل لتجربته","Souqna app opened — code in front of you, preview beside it; press Run to try it","App Souqna ouverte — code devant vous, aperçu à côté ; Exécuter pour essayer","App Souqna abierta: código delante, vista previa al lado; pulsa Ejecutar","Souqna-App geöffnet — Code vor Ihnen, Vorschau daneben; Ausführen zum Testen","Souqna uygulaması açıldı — kod önünüzde, önizleme yanında; denemek için Çalıştır","سوقنا ایپ کھل گئی — کوڈ سامنے، پیش نظارہ ساتھ؛ آزمانے کے لیے چلائیں","Aplikasi Souqna terbuka — kode di depan, pratinjau di samping; tekan Jalankan"]
+});
+const editorWrap=document.getElementById("editor-wrap");
+const workbench=document.createElement("div");workbench.id="workbench";
+editorWrap.parentNode.insertBefore(workbench,editorWrap);
+workbench.appendChild(editorWrap);
+const splitter=document.createElement("div");splitter.id="live-splitter";
+splitter.title="↔";workbench.appendChild(splitter);
+const livePane=document.createElement("aside");livePane.id="live-pane";
+livePane.innerHTML='<div id="live-head"><strong data-i18n="livePreview"></strong>'+
+ '<span id="live-status"></span></div>'+
+ '<div id="live-screens"></div>'+
+ '<div id="live-stage"><div id="live-phone" dir="rtl"><div id="live-canvas"></div></div>'+
+ '<div id="live-empty" hidden></div></div>'+
+ '<div id="live-diag"></div>';
+workbench.appendChild(livePane);
+/* preview pane text follows UI language direction, position stays right */
+const syncLiveDir=()=>{livePane.dir=document.documentElement.dir||"ltr";};
+syncLiveDir();
+new MutationObserver(syncLiveDir).observe(document.documentElement,{attributes:true,attributeFilter:["dir"]});
+const liveCanvas=document.getElementById("live-canvas");
+const livePhone=document.getElementById("live-phone");
+const liveScreens=document.getElementById("live-screens");
+const liveStatus=document.getElementById("live-status");
+const liveDiag=document.getElementById("live-diag");
+const liveEmpty=document.getElementById("live-empty");
+let liveData={widgets:[],screens:[]},liveScreen="",liveVisible=true;
+if(!localStorage.getItem('yev-live-width'))livePane.style.width='440px';
+try{const w=+localStorage.getItem("yev-live-width");if(w>=260&&w<=760)livePane.style.width=w+"px";
+  if(localStorage.getItem("yev-live-visible")==="0")liveVisible=false;}catch(e){}
+function applyLiveVisible(){
+  livePane.hidden=!liveVisible;splitter.hidden=!liveVisible;
+  try{localStorage.setItem("yev-live-visible",liveVisible?"1":"0");}catch(e){}
+  if(liveVisible)renderLive();
+}
+window.__toggleLive=function(){liveVisible=!liveVisible;applyLiveVisible();
+  if(liveVisible)setStatus(t("liveOn"),"ok");};
+splitter.addEventListener("pointerdown",e=>{
+  e.preventDefault();
+  const startX=e.clientX,startW=livePane.getBoundingClientRect().width;
+  /* preview is fixed on the right: dragging splitter left widens it */
+  const move=ev=>{let w=startW-(ev.clientX-startX);
+    w=Math.max(260,Math.min(760,w));livePane.style.width=w+"px";renderLive();};
+  const up=()=>{removeEventListener("pointermove",move);removeEventListener("pointerup",up);
+    try{localStorage.setItem("yev-live-width",String(Math.round(livePane.getBoundingClientRect().width)));}catch(err){}};
+  addEventListener("pointermove",move);addEventListener("pointerup",up);
+});
+function renderLive(){
+  const stage=document.getElementById("live-stage");
+  const avail=Math.max(240,stage.clientWidth-24);
+  const scale=Math.min(1,avail/360,Math.max(.4,(stage.clientHeight-30)/640));
+  livePhone.style.width=(360*scale)+"px";
+  livePhone.style.height=(640*scale)+"px";
+  liveCanvas.style.transform="scale("+scale+")";
+  const screens=liveData.screens&&liveData.screens.length?liveData.screens:[""];
+  if(!screens.includes(liveScreen))liveScreen=screens[0];
+  liveScreens.textContent="";
+  if(screens.length>1||screens[0])for(const name of screens){
+    const b=document.createElement("button");b.textContent=name||t("livePreview");
+    if(name===liveScreen)b.className="active";
+    b.addEventListener("click",()=>{liveScreen=name;renderLive();});
+    liveScreens.appendChild(b);
+  }
+  liveCanvas.textContent="";
+  const widgets=(liveData.widgets||[]).filter(w=>(w.screen||"")===liveScreen);
+  liveEmpty.hidden=widgets.length>0;
+  livePhone.hidden=widgets.length===0;
+  if(!widgets.length){liveEmpty.textContent=t("liveEmpty");return;}
+  for(const w of widgets){
+    const el=document.createElement("div");
+    el.className="lw "+w.kind;
+    el.style.left=(w.x==null?16:w.x)+"px";el.style.top=(w.y==null?16:w.y)+"px";
+    el.style.width=(w.w==null?160:w.w)+"px";el.style.height=(w.h==null?36:w.h)+"px";
+    el.title=w.kind+" — line "+w.line;
+    const text=w.text||"";
+    if(w.kind==="checkbox"){
+      if(w.value)el.classList.add("on");
+      el.innerHTML='<span class="box">'+(w.value?"✓":"")+'</span><span class="txt"></span>';
+      el.querySelector(".txt").textContent=text;
+    }else if(w.kind==="slider"||w.kind==="progress"){
+      el.classList.add("bar");
+      const v=w.value==null?50:Math.max(0,Math.min(100,w.value));
+      el.innerHTML='<span class="txt"></span><div class="track"><div class="fill" style="width:'+v+'%"></div></div>';
+      el.querySelector(".txt").textContent=text;
+    }else if(w.kind==="image"||w.kind==="video"){
+      /* Real media inside the one phone preview: remote
+         sources load directly, local project files come
+         through the Studio media route with auth. */
+      const media=document.createElement(w.kind==="video"?"video":"img");
+      if(w.kind==="video"){media.autoplay=true;media.muted=true;
+        media.loop=true;media.playsInline=true;media.controls=true;
+        media.preload="auto";
+        media.addEventListener("timeupdate",()=>{
+          el.dataset.videoTime=media.currentTime.toFixed(2);
+          el.dataset.videoPaused=String(media.paused);
+        });
+        media.addEventListener("loadedmetadata",()=>{
+          try{if(media.currentTime<0.9)media.currentTime=0.9;}catch(e){}
+          media.play().catch(()=>{});
+        });
+        /* Sibling poster (name-poster.jpg) shows the real
+           first frame while the video itself loads/plays. */
+        if(!/^https?:\/\//.test(text)){
+          const poster=text.replace(/\.[^.]+$/,"-poster.jpg");
+          const cache=window.__mediaCache||(window.__mediaCache={});
+          if(cache[poster])media.poster=cache[poster];
+          else fetch("/api/media/"+poster.split("/").map(encodeURIComponent).join("/"),
+            {headers:authHeaders()})
+            .then(r=>{if(!r.ok)throw new Error(r.status);return r.blob();})
+            .then(b=>{cache[poster]=URL.createObjectURL(b);media.poster=cache[poster];})
+            .catch(()=>{});
+        }
+      }
+      media.alt=text;
+      el.appendChild(media);
+      if(/^https?:\/\//.test(text)){media.src=text;}
+      else{
+        const cache=window.__mediaCache||(window.__mediaCache={});
+        if(cache[text]){media.src=cache[text];}
+        else{
+          fetch("/api/media/"+text.split("/").map(encodeURIComponent).join("/"),
+            {headers:authHeaders()})
+            .then(r=>{if(!r.ok)throw new Error(r.status);return r.blob();})
+            .then(b=>{cache[text]=URL.createObjectURL(b);media.src=cache[text];
+              if(w.kind==="video")media.play().catch(()=>{});})
+            .catch(()=>{el.textContent="⚠ "+text;});
+        }
+      }
+    }else if(w.kind==="panel"){
+      el.title=text+" — line "+w.line;
+    }else{
+      el.textContent=text;
+      if(w.kind==="button"){
+        if((w.y||0)>=560){el.classList.add("nav");
+          if(text===liveScreen)el.classList.add("active");
+          el.addEventListener("click",()=>{if(screens.includes(text)){liveScreen=text;renderLive();}});}
+        else if(text.startsWith("+")||text.includes("حفظ"))el.classList.add("primary");
+      }
+    }
+    liveCanvas.appendChild(el);
+  }
+}
+let liveTimer=null,liveSeq=0;
+async function updateLive(){
+  if(!liveVisible)return;
+  const seq=++liveSeq;
+  try{
+    const r=await fetch("/api/preview",{method:"POST",headers:authHeaders(),
+      body:JSON.stringify({source:editor.value})});
+    const data=await r.json();if(seq!==liveSeq)return;
+    liveData=data;renderLive();
+    liveStatus.textContent=(data.widgets||[]).length+" "+t("liveWidgets");
+    liveStatus.className="ok";
+  }catch(e){liveStatus.textContent=t("previewError");liveStatus.className="err";}
+}
+function queueLive(){clearTimeout(liveTimer);liveTimer=setTimeout(updateLive,320);}
+editor.addEventListener("input",queueLive);
+document.getElementById("file-tabs").addEventListener("click",()=>setTimeout(queueLive,60));
+document.getElementById("examples").addEventListener("change",()=>setTimeout(queueLive,60));
+addEventListener("resize",renderLive);
+/* diagnostics also appear inside the preview pane */
+const _showDiagnostics=showDiagnostics;
+showDiagnostics=function(diagnostics){
+  _showDiagnostics(diagnostics);
+  const errs=(diagnostics||[]).filter(d=>d.severity!=="warning");
+  if(errs.length){
+    liveDiag.style.display="block";
+    liveDiag.textContent=errs.slice(0,4).map(d=>
+      "line "+(d.line||"?")+": "+(d.message||d.code||"error")).join("\n");
+    liveCanvas.style.opacity=".45";
+  }else{
+    liveDiag.style.display="none";liveCanvas.style.opacity="1";
+  }
+};
+/* bundled professional demo app buttons */
+const demoBtn=document.createElement("button");
+demoBtn.id="btn-demo-app";demoBtn.dataset.i18n="demoApp";
+demoBtn.textContent=t("demoApp");
+const demoBtn2=document.createElement("button");
+demoBtn2.id="btn-demo-app-2";demoBtn2.dataset.i18n="demoApp2";
+demoBtn2.textContent=t("demoApp2");
+const runBtn=document.getElementById("btn-run");
+runBtn.parentNode.insertBefore(demoBtn,runBtn);
+runBtn.parentNode.insertBefore(demoBtn2,runBtn);
+async function openDemoApp(which){
+  try{
+    const r=await fetch(which===2?"/api/demo-app-2":"/api/demo-app",
+      {headers:authHeaders()});
+    const data=await r.json();
+    projectFiles["main.yev"]=data.source;
+    delete projectFiles["nabdh.yev"];
+    delete projectFiles["souqna.yev"];
+    currentFile="main.yev";
+    editor.value=data.source;
+    refreshEditor();saveProject();saveDraft();
+    liveVisible=true;applyLiveVisible();
+    liveScreen="";
+    await updateLive();
+    setStatus(t(which===2?"demoLoaded2":"demoLoaded"),"ok");
+  }catch(e){setStatus(t("connError"),"err");}
+}
+demoBtn.addEventListener("click",()=>openDemoApp(1));
+demoBtn2.addEventListener("click",()=>openDemoApp(2));
+applyLang(prefs.lang);
+applyLiveVisible();
+updateLive();
+if(qs.get("media")==="1"){
+  fetch("/api/demo-media",{headers:authHeaders()})
+    .then(r=>r.json()).then(async data=>{
+      projectFiles["main.yev"]=data.source;
+      currentFile="main.yev";
+      editor.value=data.source;
+      refreshEditor();saveProject();saveDraft();
+      liveVisible=true;applyLiveVisible();
+      liveScreen="";
+      await updateLive();
+      editor.scrollTop=editor.scrollHeight;
+      setStatus("صورة وفيديو حقيقيان داخل المعاينة","ok");
+    }).catch(()=>setStatus(t("connError"),"err"));
+}
+if(qs.get("demo")==="1"||qs.get("demo")==="2"){
+  openDemoApp(qs.get("demo")==="2"?2:1).then(async()=>{
+    const s=qs.get("screen");
+    if(s){const names=liveData.screens||[];
+      const found=names.find(n=>n===s)||names[+s];
+      if(found!==undefined){liveScreen=found;renderLive();}}
+    /* Screenshot/test hook: ?edit=1 changes a welcome text in
+       the code so the live preview update is visible. */
+    if(qs.get("edit")==="1"){
+      editor.value=editor.value.replace(
+        "أهلًا بك في سوقنا","أهلًا بك في متجرنا الجديد");
+      editor.dispatchEvent(new Event("input"));
+      await new Promise(res=>setTimeout(res,900));
+      await updateLive();
+    }
+    /* Screenshot/test hook: ?run=1 presses the real Run
+       button after any designerAdd hook has fired. */
+    if(qs.get("run")==="1"){
+      setTimeout(()=>document.getElementById("btn-run").click(),
+        qs.get("designerAdd")?2600:400);
+    }
+  });
+}
+</script>
+
+<style>
+  /* ---- Bottom tools: every tool visible at the same time ----
+     No tabs, no collapse control, and no hidden bottom tool. */
+  #bottom-panel{flex:none;background:#111828;border-top:1px solid #2e3d6e;
+    padding:8px 14px 7px}
+  #bottom-tools{display:grid;grid-template-columns:repeat(5,minmax(180px,1fr));
+    gap:14px;align-items:start;direction:ltr}
+  .bottom-field{display:flex;flex-direction:column;gap:5px;min-width:0;
+    font-size:13px;color:#93a4c4}
+  .bottom-field>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .bottom-field textarea{width:100%;height:58px;min-height:58px;resize:vertical;
+    background:#0b101c;color:#e6ebf5;border:1px solid #2e3d6e;border-radius:7px;
+    padding:6px 8px;direction:ltr;font:13px ui-monospace,Consolas,monospace}
+  #bottom-output-box{height:58px;min-height:58px;overflow:auto;background:#0b101c;
+    border:1px solid #2e3d6e;border-radius:7px;padding:6px 8px}
+  #bottom-output-box #diagnostics{max-height:none;background:transparent;
+    padding:0;margin:0 0 4px}
+  #bottom-output-box #diagnostics button{padding:1px 2px;font-size:12px}
+  #bottom-no-problems{color:#4ade80;font-size:12.5px;margin-bottom:3px}
+  #bottom-output-box #output{padding:0;overflow:visible;font-size:12.5px}
+  #bottom-shortcuts{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+    margin-top:7px;font-size:12.5px;color:#93a4c4;min-height:20px}
+  #bottom-shortcuts strong{color:#c7d3ea;font-weight:600}
+  #status{flex:none;border-top:1px solid #2e3d6e}
+  html[data-theme="light"] #bottom-panel{background:#e9eef7;border-color:#cfd9ec}
+  html[data-theme="light"] .bottom-field{color:#43557a}
+  html[data-theme="light"] .bottom-field textarea,
+  html[data-theme="light"] #bottom-output-box{background:#fff;color:#16233c;
+    border-color:#b9c9e8}
+  html[data-theme="light"] #bottom-shortcuts{color:#5a6c92}
+  html[data-theme="light"] #bottom-shortcuts strong{color:#24365c}
+  @media(max-width:1100px){
+    #bottom-tools{grid-template-columns:repeat(2,minmax(180px,1fr))}
+  }
+</style>
+<script>
+"use strict";
+/* ===== Bottom tools: all visible together, exactly as requested =====
+   Program input, expected test output, breakpoints, debugger
+   commands, output/problems, and shortcuts stay on screen at once.
+   There are deliberately no bottom tabs and no collapse control. */
+Object.assign(I18N,{
+outputProblems:["الخرج والمشاكل:","Output and problems:","Sortie et problèmes :","Salida y problemas:","Ausgabe und Probleme:","Çıktı ve sorunlar:","آؤٹ پٹ اور مسائل:","Keluaran dan masalah:"],
+bottomTools:["أدوات الجزء السفلي","Bottom tools","Outils du bas","Herramientas inferiores","Werkzeuge unten","Alt araçlar","نیچے والے اوزار","Alat bawah"]
+});
+(function(){
+  const main=document.querySelector("main");
+  const ioWrap=document.getElementById("io-wrap");
+  const outWrap=document.getElementById("output-wrap");
+  const status=document.getElementById("status");
+  const diagnostics=document.getElementById("diagnostics");
+  const outputEl=document.getElementById("output");
+  const oldPreview=document.getElementById("preview");
+  const labelOf=id=>document.getElementById(id).closest("label");
+
+  const panel=document.createElement("section");
+  panel.id="bottom-panel";
+  const tools=document.createElement("div");
+  tools.id="bottom-tools";
+  panel.appendChild(tools);
+
+  /* The four original bottom fields, in the screenshot's order. */
+  for(const id of ["stdin","expected","breakpoints","debug-commands"]){
+    const label=labelOf(id);
+    label.classList.add("bottom-field");
+    tools.appendChild(label);
+  }
+
+  /* Output/problems is a fifth always-visible column, not a tab. */
+  const outputField=document.createElement("div");
+  outputField.className="bottom-field";
+  const outputTitle=document.createElement("span");
+  outputTitle.dataset.i18n="outputProblems";
+  const outputBox=document.createElement("div");
+  outputBox.id="bottom-output-box";
+  const noProblems=document.createElement("div");
+  noProblems.id="bottom-no-problems";
+  noProblems.dataset.i18n="diagOk";
+  outputBox.appendChild(noProblems);
+  outputBox.appendChild(diagnostics);
+  outputBox.appendChild(outputEl);
+  outputField.appendChild(outputTitle);
+  outputField.appendChild(outputBox);
+  tools.appendChild(outputField);
+
+  /* Shortcuts are always visible in their own row under the fields. */
+  const shortcuts=document.createElement("div");
+  shortcuts.id="bottom-shortcuts";
+  panel.appendChild(shortcuts);
+
+  main.insertBefore(panel,ioWrap);
+  main.appendChild(status);
+  if(oldPreview)oldPreview.remove();
+  ioWrap.remove();
+  outWrap.remove();
+
+  const prevShowDiagnostics=showDiagnostics;
+  showDiagnostics=function(diagnosticsList){
+    prevShowDiagnostics(diagnosticsList);
+    const list=diagnosticsList||[];
+    noProblems.hidden=list.length>0;
+    diagnostics.style.display=list.length?"flex":"none";
+  };
+
+  function refreshBottomI18n(){
+    panel.setAttribute("aria-label",t("bottomTools"));
+    const dir=document.documentElement.dir||"ltr";
+    panel.querySelectorAll(".bottom-field").forEach(el=>{el.dir=dir;});
+    shortcuts.dir=dir;
+    outputTitle.textContent=t("outputProblems");
+    noProblems.textContent=t("diagOk");
+    shortcuts.innerHTML="<strong>"+t("shortcuts")+":</strong>"+
+      "<span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> "+t("runHint")+"</span>"+
+      "<span>·</span><span><kbd>Ctrl</kbd>+<kbd>S</kbd> "+t("checkHint")+"</span>"+
+      "<span>·</span><span><kbd>Ctrl</kbd>+<kbd>F</kbd> "+t("find")+"</span>"+
+      "<span>·</span><span><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> "+t("format")+"</span>";
+  }
+  const prevApplyLang=applyLang;
+  applyLang=function(code){prevApplyLang(code);refreshBottomI18n();};
+  applyLang(prefs.lang);
+  showDiagnostics([]);
+  if(!outputEl.textContent.trim())showOutput("","");
+})();
+</script>
+<style>
+  /* ---- Designer tools: permanently visible beside the preview ----
+     Every designer tool and every element property stays on screen:
+     no hidden section, no menu, no tab. Layout order is
+     code (left) | designer dock | live preview (right). */
+  #designer.designer-dock{flex:none;width:318px;min-height:0;overflow-y:auto;
+    border-bottom:0;border-left:1px solid #2e3d6e;background:#111828;
+    padding:9px 10px;scrollbar-width:thin}
+  #designer.designer-dock #designer-bar{display:grid;
+    grid-template-columns:repeat(3,1fr);gap:5px;margin-bottom:8px}
+  #designer.designer-dock #designer-bar strong{grid-column:1/-1;font-size:14px}
+  #designer.designer-dock #designer-bar span{grid-column:1/-1;font-size:11.5px;
+    color:#93a4c4;line-height:1.5}
+  #designer.designer-dock #designer-bar button{padding:5px 3px;font-size:11.5px;
+    border-radius:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #designer.designer-dock #designer-generate{grid-column:span 2}
+  #designer.designer-dock #designer-body{display:flex;flex-direction:column;gap:8px}
+  #designer.designer-dock #designer-props{display:grid;
+    grid-template-columns:1fr 1fr;gap:6px 8px;font-size:12px}
+  #designer.designer-dock #designer-props label{display:flex;align-items:center;
+    gap:5px;min-width:0}
+  #designer.designer-dock #designer-props input{min-width:0;width:100%;
+    padding:4px 6px;font-size:12px}
+  #designer.designer-dock #designer-props input[type=checkbox]{width:auto}
+  html[data-theme="light"] #designer.designer-dock{background:#e9eef7;
+    border-color:#cfd9ec}
+  @media(max-width:1250px){#designer.designer-dock{width:272px}}
+</style>
+<script>
+"use strict";
+/* ===== Designer dock: tools always visible, wired to code+preview =====
+   The designer section used to be a hidden panel above the editor, so
+   its tools "disappeared" in the new layout. It now lives permanently
+   between the code and the phone preview. Adding a widget inserts a
+   real ui_add_* line into the current app code (marked with a
+   // designer:<name> comment), so the element appears in the live
+   phone preview immediately and its code is in the editor. Editing
+   the property fields rewrites that line; deleting removes it. */
+(function(){
+  const designer=document.getElementById("designer");
+  const workbench=document.getElementById("workbench");
+  const splitter=document.getElementById("live-splitter");
+  designer.classList.add("designer-dock");
+  designer.hidden=false;
+  workbench.insertBefore(designer,splitter);
+
+  /* The المصمم buttons focus the dock; they never hide it. */
+  document.addEventListener("click",e=>{
+    if(e.target.closest&&e.target.closest("#btn-designer")){
+      e.preventDefault();e.stopPropagation();
+      designer.hidden=false;
+      designer.scrollIntoView({block:"nearest"});
+      const first=designer.querySelector("[data-add]");
+      if(first)first.focus();
+      setStatus("أدوات المصمم ظاهرة جنب المعاينة — أضف عنصرًا وهيظهر في الهاتف ويتولد كوده","ok");
+    }
+  },true);
+
+  const KIND_TEXT={panel:"لوحة جديدة",label:"نص جديد",button:"زر جديد",
+    checkbox:"خيار جديد",slider:"منزلق جديد",progress:"تقدم جديد",
+    textfield:"حقل نص جديد"};
+  function esc(s){return String(s).replace(/\\/g,"\\\\").replace(/"/g,'\\"');}
+  function codeLine(kind,name,text,x,y,w,h,value,checked){
+    let line="    ui_add_"+kind+"(app, "+x+", "+y+", "+w+", "+h+
+      ', &"'+esc(text)+'"';
+    if(kind==="checkbox")line+=", "+(checked?1:0);
+    if(kind==="slider"||kind==="progress")line+=", "+value;
+    return line+"); // designer:"+name;
+  }
+  /* Free phone slot: full-width rows stacked upward from just above
+     the bottom nav (nav zone starts ~y=580), never overlapping an
+     existing first-screen element and never under the nav. */
+  function freePhoneY(src,h){
+    const screenCalls=[...src.matchAll(/^\s*ui_screen\(/gm)];
+    const end=screenCalls.length>1?screenCalls[1].index:src.length;
+    const rects=[...src.slice(0,end).matchAll(/ui_add_\w+\(app,\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)/g)]
+      .map(m=>({x:+m[1],y:+m[2],w:+m[3],h:+m[4]}));
+    for(let y=526;y>=72;y-=48){
+      if(!rects.some(r=>16<r.x+r.w+4&&344+4>r.x&&y<r.y+r.h+4&&y+h+4>r.y))return y;
+    }
+    /* Crowded screen: stack designer elements upward above the nav,
+       avoiding each other even if they overlay app content. */
+    const marked=[...src.slice(0,end).matchAll(/ui_add_\w+\(app,\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),[^\n]*\/\/ designer:/g)]
+      .map(m=>({x:+m[1],y:+m[2],w:+m[3],h:+m[4]}));
+    for(let y=526;y>=72;y-=48){
+      if(!marked.some(r=>y<r.y+r.h+4&&y+h+4>r.y))return y;
+    }
+    return 526;
+  }
+  async function insertDesignerCode(kind,name){
+    const text=KIND_TEXT[kind]||kind;
+    const src0=editor.value;
+    const y=freePhoneY(src0,40);
+    const line=codeLine(kind,name,text,16,y,328,40,50,false);
+    const src=src0;
+    /* Insert at the end of the first screen (before the second
+       ui_screen call) so it renders on the home screen preview. */
+    const screenCalls=[...src.matchAll(/^\s*ui_screen\(/gm)];
+    let at=src.length;
+    if(screenCalls.length>1)at=screenCalls[1].index;
+    else if(screenCalls.length===1){
+      const nav=src.indexOf("ui_add_button",screenCalls[0].index);
+      at=nav>0?src.lastIndexOf("\n",nav)+1:src.length;
+    }
+    editor.value=src.slice(0,at)+line+"\n"+src.slice(at);
+    editor.dispatchEvent(new Event("input"));
+    /* Keep the designer property fields in sync with the code. */
+    const set=(id,v)=>{document.getElementById(id).value=v;};
+    set("dp-name",name);set("dp-text",text);set("dp-x",16);set("dp-y",y);
+    set("dp-w",328);set("dp-h",40);set("dp-value",50);set("dp-parent","");
+    document.getElementById("dp-checked").checked=false;
+    /* Session coords = phone coords, so align/distribute/props and
+       the code line can never diverge. */
+    try{await designOp({op:"set",name,props:{name,text,x:16,y,w:328,h:40,
+      value:50,checked:false}});}catch(err){}
+    setStatus("اتضاف «"+text+"» — ظهر في معاينة الهاتف وكوده اتولد في المحرر","ok");
+  }
+  /* Mirror the whole designer session into marked code lines:
+     update moved/resized widgets, insert duplicated/grouped ones,
+     drop lines for undone/deleted/ungrouped ones. */
+  function flattenWidgets(widgets,out){
+    for(const w of widgets||[]){out.push(w);flattenWidgets(w.children,out);}
+    return out;
+  }
+  function syncSessionToCode(){
+    const widgets=flattenWidgets(designWidgets,[]);
+    if(!widgets.length&&!editor.value.includes("// designer:"))return;
+    const names=new Set(widgets.map(w=>w.name));
+    let lines=editor.value.split("\n").filter(l=>{
+      const m=l.match(/\/\/ designer:(\S+)/);
+      return !m||names.has(m[1]);
+    });
+    for(const w of widgets){
+      const x=Math.max(0,Math.min(w.x,344)),y=Math.max(0,Math.min(w.y,600));
+      const ww=Math.max(1,Math.min(w.w,360-x)),hh=Math.max(1,w.h);
+      const line=codeLine(w.kind,w.name,w.text||w.kind,x,y,ww,hh,
+        w.value||0,!!w.checked);
+      const i=lines.findIndex(l=>l.includes("// designer:"+w.name));
+      if(i>=0)lines[i]=line;
+      else{
+        const src=lines.join("\n");
+        const calls=[...src.matchAll(/^\s*ui_screen\(/gm)];
+        let at=lines.length;
+        if(calls.length>1)at=src.slice(0,calls[1].index).split("\n").length-1;
+        lines.splice(at,0,line);
+      }
+    }
+    const next=lines.join("\n");
+    if(next!==editor.value){
+      editor.value=next;
+      editor.dispatchEvent(new Event("input"));
+    }
+    syncDesignProps();
+  }
+  for(const id of ["designer-align-left","designer-align-right",
+      "designer-align-top","designer-align-bottom",
+      "designer-align-center-x","designer-align-center-y",
+      "designer-distribute-x","designer-distribute-y",
+      "designer-match-size","designer-group","designer-ungroup",
+      "designer-undo","designer-redo","designer-duplicate"]){
+    document.getElementById(id).addEventListener("click",
+      ()=>setTimeout(syncSessionToCode,850));
+  }
+  /* Wrap the existing add handlers: after the designer session adds
+     the widget, mirror it into the app code + phone preview. */
+  document.querySelectorAll("[data-add]").forEach(btn=>{
+    btn.addEventListener("click",()=>{
+      const kind=btn.getAttribute("data-add");
+      setTimeout(()=>{if(designSelected)insertDesignerCode(kind,designSelected);},650);
+    });
+  });
+  /* Property edits rewrite the marked code line live. */
+  let propSyncTimer=null;
+  function syncPropsToCode(){
+    clearTimeout(propSyncTimer);
+    propSyncTimer=setTimeout(()=>{
+      const name=document.getElementById("dp-name").value.trim();
+      if(!name)return;
+      const lines=editor.value.split("\n");
+      let i=lines.findIndex(l=>l.includes("// designer:"+name));
+      if(i<0&&typeof designSelected!=="undefined"&&designSelected)
+        i=lines.findIndex(l=>l.includes("// designer:"+designSelected));
+      if(i<0)return;
+      const m=lines[i].match(/ui_add_(\w+)\(/);
+      if(!m)return;
+      const num=id=>parseInt(document.getElementById(id).value,10)||0;
+      lines[i]=codeLine(m[1],name,document.getElementById("dp-text").value,
+        num("dp-x"),num("dp-y"),Math.max(1,num("dp-w")),Math.max(1,num("dp-h")),
+        num("dp-value"),document.getElementById("dp-checked").checked);
+      editor.value=lines.join("\n");
+      editor.dispatchEvent(new Event("input"));
+    },450);
+  }
+  for(const id of ["dp-text","dp-x","dp-y","dp-w","dp-h","dp-value"])
+    document.getElementById(id).addEventListener("input",syncPropsToCode);
+  document.getElementById("dp-checked").addEventListener("change",syncPropsToCode);
+  /* Deleting the selected widget removes its code line too. */
+  document.getElementById("designer-delete").addEventListener("click",()=>{
+    const name=document.getElementById("dp-name").value.trim();
+    if(!name)return;
+    setTimeout(()=>{
+      const marker="// designer:"+name;
+      if(!editor.value.includes(marker))return;
+      editor.value=editor.value.split("\n")
+        .filter(l=>!l.includes(marker)).join("\n");
+      editor.dispatchEvent(new Event("input"));
+    },650);
+  });
+  /* Screenshot/test hook: ?demo=1&designerAdd=button opens Nabdh,
+     then adds that widget through the real designer button. */
+  const addKind=new URLSearchParams(location.search).get("designerAdd");
+  if(addKind){
+    setTimeout(()=>{
+      const b=document.querySelector('[data-add="'+addKind+'"]');
+      if(b)b.click();
+    },2200);
+  }
+})();
+</script>
+<style>
+  /* ---- Visual debugger + registry + symbol navigation ----
+     All controls stay visible: no tabs, no menus, no second
+     preview. The phone preview remains the only preview. */
+  #debug-bar,#registry-bar{flex:none;display:flex;gap:8px;align-items:flex-start;
+    flex-wrap:wrap;padding:7px 14px;background:#101a2e;
+    border-top:1px solid #2e3d6e;font-size:13px;color:#93a4c4}
+  #debug-bar strong,#registry-bar strong{color:#e6ebf5}
+  #debug-bar button,#registry-bar button{padding:5px 12px;font-size:12.5px}
+  #debug-vars,#debug-stack{min-width:230px;flex:1;max-height:86px;overflow:auto;
+    background:#0b101c;border:1px solid #2e3d6e;border-radius:7px;
+    padding:6px 9px;direction:ltr;text-align:left;white-space:pre-wrap;
+    font:12.5px ui-monospace,Consolas,monospace;color:#c7d3ea}
+  #debug-state{font-weight:600;color:#4ade80}
+  #registry-q,#apk-name,#reg-name,#reg-version,#debug-eval{background:#0b101c;color:#e6ebf5;border:1px solid #2e3d6e;
+    border-radius:7px;padding:6px 9px;font-size:13px}
+  #registry-results{display:flex;gap:6px;flex-wrap:wrap;flex:1;min-width:260px;
+    max-height:86px;overflow:auto}
+  .reg-item{display:flex;gap:6px;align-items:center;background:#16223c;
+    border:1px solid #2b3f73;border-radius:8px;padding:4px 8px;font-size:12.5px}
+  .reg-item small{color:#8fa3c7;max-width:300px;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap}
+  #lines{cursor:pointer}
+  #lines .bp{color:#f87171;font-weight:700}
+  #lines .cur{color:#fbbf24;font-weight:700;background:rgba(251,191,36,.18)}
+  #hover-tip{position:fixed;z-index:60;pointer-events:none;background:#16223c;
+    border:1px solid #38508f;border-radius:8px;padding:6px 10px;font-size:12.5px;
+    color:#e6ebf5;direction:ltr;max-width:420px;white-space:pre-wrap}
+  html[data-theme="light"] #debug-bar,html[data-theme="light"] #registry-bar{
+    background:#e9eef7;border-color:#cfd9ec;color:#43557a}
+  html[data-theme="light"] #debug-bar strong,html[data-theme="light"] #registry-bar strong{color:#14213d}
+  html[data-theme="light"] #debug-vars,html[data-theme="light"] #debug-stack,
+  html[data-theme="light"] #registry-q,html[data-theme="light"] #apk-name,html[data-theme="light"] #reg-name,html[data-theme="light"] #reg-version,html[data-theme="light"] #debug-eval{
+    background:#fff;color:#16233c;border-color:#b9c9e8}
+</style>
+<script>
+"use strict";
+/* ===== Visual debugger, computed preview badge, local registry,
+   APK build button, and symbol navigation (definition /
+   references / rename / hover) ===== */
+Object.assign(I18N,{
+dbgTitle:["التنقيح البصري","Visual debugger","Débogage visuel","Depuración visual","Visueller Debugger","Görsel hata ayıklama","بصری ڈیبگ","Debugger visual"],
+dbgStart:["بدء التنقيح","Start debugging","Démarrer","Iniciar","Debug starten","Ayıklamayı başlat","ڈیبگ شروع کریں","Mulai debug"],
+dbgContinue:["متابعة","Continue","Continuer","Continuar","Weiter","Devam","جاری رکھیں","Lanjutkan"],
+dbgStep:["خطوة داخل","Step into","Pas entrant","Entrar","Hinein","İçine adım","اندر قدم","Masuk"],
+dbgNext:["خطوة فوق","Step over","Pas par-dessus","Pasar por encima","Darüber","Üzerinden adım","اوپر قدم","Lewati"],
+dbgFinish:["خروج من الدالة","Step out","Sortir","Salir","Heraus","Dışarı adım","باہر قدم","Keluar"],
+dbgStop:["إيقاف التنقيح","Stop debugging","Arrêter","Detener","Debug stoppen","Ayıklamayı durdur","ڈیبگ روکیں","Hentikan debug"],
+dbgVars:["المتغيرات","Variables","Variables","Variables","Variablen","Değişkenler","متغیرات","Variabel"],
+dbgStack:["مكدس الاستدعاءات","Call stack","Pile d'appels","Pila de llamadas","Aufrufstapel","Çağrı yığını","کال اسٹیک","Tumpukan panggilan"],
+dbgHint:["اضغط رقم السطر لوضع نقطة توقف حمراء","Click a line number to set a red breakpoint","Cliquez un numéro de ligne pour un point d'arrêt rouge","Haz clic en un número de línea para un punto rojo","Zeilennummer klicken für roten Haltepunkt","Kırmızı kesme noktası için satır numarasına tıklayın","سرخ بریک پوائنٹ کے لیے سطر نمبر دبائیں","Klik nomor baris untuk breakpoint merah"],
+regTitle:["سجل الحزم المحلي","Local package registry","Registre local","Registro local","Lokales Register","Yerel kayıt","مقامی رجسٹری","Registri lokal"],
+regSearch:["ابحث في حزم std المحلية…","Search local std packages…","Chercher dans std local…","Buscar en std local…","Lokale std-Pakete suchen…","Yerel std paketleri ara…","مقامی std پیکجز تلاش کریں…","Cari paket std lokal…"],
+regInstall:["تثبيت","Install","Installer","Instalar","Installieren","Kur","انسٹال","Pasang"],
+regRemove:["إزالة","Remove","Retirer","Quitar","Entfernen","Kaldır","ہٹائیں","Hapus"],
+apkBuild:["بناء APK للهاتف","Build phone APK","Construire l'APK","Crear APK","APK bauen","APK oluştur","APK بنائیں","Buat APK"],
+symDef:["تعريف F12","Definition F12","Définition F12","Definición F12","Definition F12","Tanım F12","تعریف F12","Definisi F12"],
+symRefs:["مراجع ⇧F12","References ⇧F12","Références ⇧F12","Referencias ⇧F12","Referenzen ⇧F12","Başvurular ⇧F12","حوالے ⇧F12","Referensi ⇧F12"],
+symRename:["إعادة تسمية F2","Rename F2","Renommer F2","Renombrar F2","Umbenennen F2","Yeniden adlandır F2","نام بدلیں F2","Ganti nama F2"],
+computedBadge:["قيم محسوبة من التشغيل الحقيقي","computed from the real run","calculé par l'exécution réelle","calculado de la ejecución real","aus echtem Lauf berechnet","gerçek çalıştırmadan hesaplandı","اصل چلانے سے حسابی","dihitung dari jalannya nyata"],
+dbgEval:["تقييم DAP","Evaluate (DAP)","Évaluer (DAP)","Evaluar (DAP)","Auswerten (DAP)","Değerlendir (DAP)","جائزہ (DAP)","Evaluasi (DAP)"],
+regPublish:["نشر الحزمة","Publish package","Publier","Publicar","Veröffentlichen","Yayınla","شائع کریں","Terbitkan"],
+regAudit:["تدقيق السجل","Audit registry","Auditer","Auditar","Prüfen","Denetle","آڈٹ","Audit"],
+regTls:["TLS محلي","Local TLS","TLS local","TLS local","Lokales TLS","Yerel TLS","مقامی TLS","TLS lokal"],
+regTlsStop:["إيقاف TLS","Stop TLS","Arrêter TLS","Detener TLS","TLS stoppen","TLS durdur","TLS روکیں","Stop TLS"],
+regYank:["سحب","Yank","Retirer","Retirar","Zurückziehen","Geri çek","واپس لیں","Tarik"],
+regUnyank:["إلغاء السحب","Unyank","Rétablir","Restaurar","Wiederherstellen","Geri al","بحال کریں","Pulihkan"]
+});
+(function(){
+  const main=document.querySelector("main");
+  const bottom=document.getElementById("bottom-panel");
+  const bar=document.createElement("section");bar.id="debug-bar";
+  bar.innerHTML='<strong data-i18n="dbgTitle"></strong>'+
+    '<button id="dbg-start" class="primary" data-i18n="dbgStart"></button>'+
+    '<button id="dbg-continue" data-i18n="dbgContinue"></button>'+
+    '<button id="dbg-step" data-i18n="dbgStep"></button>'+
+    '<button id="dbg-next" data-i18n="dbgNext"></button>'+
+    '<button id="dbg-finish" data-i18n="dbgFinish"></button>'+
+    '<button id="dbg-stop" data-i18n="dbgStop"></button>'+
+    '<span id="debug-state"></span><span data-i18n="dbgHint"></span>'+
+    '<input id="debug-eval" dir="ltr" size="18" placeholder="a + b" aria-label="DAP evaluate">'+
+    '<button id="dbg-eval" data-i18n="dbgEval"></button>'+
+    '<div id="debug-vars"></div><div id="debug-stack"></div>';
+  main.insertBefore(bar,bottom);
+  const reg=document.createElement("section");reg.id="registry-bar";
+  reg.innerHTML='<strong data-i18n="regTitle"></strong>'+
+    '<input id="registry-q" type="search">'+
+    '<div id="registry-results"></div>'+
+    '<input id="reg-name" dir="ltr" size="12" placeholder="package-name" aria-label="Package name">'+
+    '<input id="reg-version" dir="ltr" size="8" placeholder="1.0.0" aria-label="Package version">'+
+    '<button id="reg-publish" data-i18n="regPublish"></button>'+
+    '<button id="reg-audit" data-i18n="regAudit"></button>'+
+    '<button id="reg-tls" data-i18n="regTls"></button>'+
+    '<span id="reg-tls-state" dir="ltr"></span>'+
+    '<input id="apk-name" value="yev-app" dir="ltr" size="12" aria-label="APK name">'+
+    '<button id="btn-build-apk" class="primary" data-i18n="apkBuild"></button>'+
+    '<button id="sym-def" data-i18n="symDef"></button>'+
+    '<button id="sym-refs" data-i18n="symRefs"></button>'+
+    '<button id="sym-rename" data-i18n="symRename"></button>';
+  main.insertBefore(reg,bottom);
+  const applyNew=()=>{document.querySelectorAll("#debug-bar [data-i18n],#registry-bar [data-i18n]")
+      .forEach(el=>el.textContent=t(el.dataset.i18n));
+    document.getElementById("registry-q").placeholder=t("regSearch");
+    bar.dir=document.documentElement.dir||"ltr";reg.dir=bar.dir;};
+  const prevLang=applyLang;applyLang=function(c){prevLang(c);applyNew();};
+  applyNew();
+
+  /* ---- gutter breakpoints + current-line marker ---- */
+  const bpSet=new Set();let dbgLine=0;
+  const linesEl=document.getElementById("lines");
+  function renderGutter(){
+    const count=editor.value.split("\n").length;
+    let html="";
+    for(let i=1;i<=count;i++){
+      const mark=i===dbgLine?"▶":(bpSet.has(i)?"●":"");
+      const cls=i===dbgLine?"cur":(bpSet.has(i)?"bp":"");
+      html+='<span class="'+cls+'">'+mark+i+"</span>\n";
+    }
+    linesEl.innerHTML=html;
+    linesEl.scrollTop=editor.scrollTop;
+  }
+  const prevRefresh=refreshEditor;
+  refreshEditor=function(){prevRefresh();renderGutter();};
+  editor.addEventListener("scroll",()=>{linesEl.scrollTop=editor.scrollTop;});
+  linesEl.addEventListener("click",e=>{
+    const rect=linesEl.getBoundingClientRect();
+    const lh=(typeof prefs!=="undefined"?prefs.font:14)*1.55;
+    const line=Math.floor((e.clientY-rect.top-12+editor.scrollTop)/lh)+1;
+    if(line<1||line>editor.value.split("\n").length)return;
+    if(bpSet.has(line))bpSet.delete(line);else bpSet.add(line);
+    document.getElementById("breakpoints").value=[...bpSet].sort((a,b)=>a-b).join(", ");
+    renderGutter();
+  });
+  renderGutter();
+
+  /* ---- visual debug session: persistent real DAP ----
+     Start launches `yevc dap` on the server and the debuggee
+     stays paused at the breakpoint between clicks; continue /
+     step / next / finish release that same live program and
+     wait for its next stop. Variables and stack come from DAP
+     stackTrace/scopes/variables — no replay, no re-running. */
+  let dbgActive=false;
+  const stateEl=document.getElementById("debug-state");
+  const varsEl=document.getElementById("debug-vars");
+  const stackEl=document.getElementById("debug-stack");
+  varsEl.textContent=t("dbgVars")+": —";stackEl.textContent=t("dbgStack")+": —";
+  function renderDap(session){
+    if(!session)return;
+    const frames=session.stack_frames||[];
+    if(session.state==="paused"&&frames.length){
+      dbgLine=frames[0].line;dbgActive=true;
+      stateEl.textContent="⏸ "+frames[0].name+" :"+dbgLine+
+        (session.stop_reason?" ("+session.stop_reason+")":"");
+      jumpTo(dbgLine,frames[0].column||1);
+    }else if(session.state==="exited"||session.state==="terminated"){
+      dbgLine=0;dbgActive=false;
+      stateEl.textContent="✔ "+session.state+
+        (session.exit_code!==null&&session.exit_code!==undefined?
+          " ("+session.exit_code+")":"");
+    }else{
+      dbgActive=session.state==="running";
+      stateEl.textContent=session.state||"—";
+    }
+    const vars=session.variables||[];
+    varsEl.textContent=t("dbgVars")+":\n"+(vars.length?
+      vars.map(v=>v.name+" = "+v.value).join("\n"):"—");
+    stackEl.textContent=t("dbgStack")+":\n"+(frames.length?
+      frames.map((f,i)=>"#"+i+" "+f.name+" (main.yev:"+f.line+")").join("\n"):"—");
+    if(session.output!==undefined)showOutput(session.output,"");
+    renderGutter();
+  }
+  async function dapCall(payload){
+    stateEl.textContent="…";
+    try{
+      const data=await callApi("/api/dap",payload);
+      renderDap(data.session);
+      return data;
+    }catch(err){stateEl.textContent="✗ "+err;return null;}
+  }
+  document.getElementById("dbg-start").addEventListener("click",async()=>{
+    const bps=[...bpSet].sort((a,b)=>a-b);
+    const typed=document.getElementById("breakpoints").value.split(/[,\\s]+/).filter(Boolean);
+    const functions=[];
+    for(const b of typed){
+      if(/^\\d+$/.test(b)){const n=+b;if(!bps.includes(n))bps.push(n);}
+      else functions.push(b);
+    }
+    await dapCall({action:"start",source:editor.value,
+      breakpoints:bps,functionBreakpoints:functions});
+  });
+  for(const [id,action] of [["dbg-continue","continue"],["dbg-step","stepIn"],
+      ["dbg-next","next"],["dbg-finish","stepOut"]]){
+    document.getElementById(id).addEventListener("click",async()=>{
+      await dapCall({action});});
+  }
+  document.getElementById("dbg-stop").addEventListener("click",async()=>{
+    await dapCall({action:"stop"});
+    dbgActive=false;dbgLine=0;stateEl.textContent="■";
+    varsEl.textContent=t("dbgVars")+": —";stackEl.textContent=t("dbgStack")+": —";
+    renderGutter();});
+  document.getElementById("dbg-eval").addEventListener("click",async()=>{
+    const expression=document.getElementById("debug-eval").value.trim();
+    if(!expression)return;
+    const data=await dapCall({action:"evaluate",expression});
+    if(data&&data.evaluation)
+      setStatus(expression+" = "+(data.evaluation.result??""),"ok");
+  });
+  /* Screenshot/test hook: ?demo=1&debugLine=266 sets a breakpoint
+     there and starts the visual DAP session. */
+  const dbgHook=new URLSearchParams(location.search).get("debugLine");
+  if(dbgHook){setTimeout(async()=>{bpSet.add(+dbgHook);
+    document.getElementById("breakpoints").value=dbgHook;renderGutter();
+    document.getElementById("dbg-start").click();},2600);}
+
+  /* ---- computed preview badge ---- */
+  const prevUpdateLive=updateLive;
+  updateLive=async function(){
+    await prevUpdateLive();
+    if(liveData&&liveData.computed&&Object.keys(liveData.computed).length){
+      liveStatus.textContent+=" · "+t("computedBadge")+" ("+
+        Object.entries(liveData.computed).map(([k,v])=>k+"="+v).join(", ")+")";
+    }else if(liveData&&liveData.computed_error){
+      liveStatus.textContent+=" · ⚠ "+liveData.computed_error;
+      liveStatus.className="err";
+    }
+  };
+
+  /* ---- local registry: search / install / remove / publish /
+     yank / audit / local TLS. Search covers the real local
+     registry directory (via yevc registry search on the server)
+     beside the std catalog, each labelled by source; no public
+     registry is claimed. ---- */
+  let manifestText="[dependencies]\n";
+  const regResults=document.getElementById("registry-results");
+  const tlsState=document.getElementById("reg-tls-state");
+  let tlsRunning=false;
+  function renderTls(tls){
+    tlsRunning=!!(tls&&tls.running);
+    const btn=document.getElementById("reg-tls");
+    btn.textContent=tlsRunning?t("regTlsStop"):t("regTls");
+    tlsState.textContent=tlsRunning?
+      tls.url+" · YEV_REGISTRY_CA_FILE="+tls.ca_file:"";
+    tlsState.title=tlsRunning?(tls.note||""):"";
+  }
+  async function regSearch(){
+    const q=document.getElementById("registry-q").value.trim();
+    try{
+      const data=await callApi("/api/registry",
+        {action:"search",query:q,manifest:manifestText});
+      renderTls(data.tls);
+      regResults.textContent="";
+      for(const p of (data.packages||[]).slice(0,12)){
+        const item=document.createElement("span");item.className="reg-item";
+        const label=document.createElement("b");
+        label.textContent=p.name+" "+p.version+
+          (p.source==="std"?" (std)":"")+
+          (p.yanked?" ⛔ yanked":"")+(p.signed?" 🔏":"");
+        label.title=(p.description||"")+
+          (p.versions&&p.versions.length>1?" · "+p.versions.join(", "):"")+
+          (p.license?" · "+p.license:"");
+        const small=document.createElement("small");small.textContent=p.description||"";
+        const btn=document.createElement("button");
+        btn.textContent=p.installed?t("regRemove"):t("regInstall");
+        btn.addEventListener("click",async()=>{
+          const r=await callApi("/api/registry",
+            {action:p.installed?"remove":"install",name:p.name,
+             version:p.version,manifest:manifestText});
+          if(r.manifest!==undefined){manifestText=r.manifest;
+            showOutput(manifestText,"");
+            setStatus((p.installed?t("regRemove"):t("regInstall"))+": "+p.name,"ok");
+            regSearch();}
+        });
+        item.append(label,small,btn);
+        if(p.source==="local-registry"){
+          const yankBtn=document.createElement("button");
+          yankBtn.textContent=p.yanked?t("regUnyank"):t("regYank");
+          yankBtn.addEventListener("click",async()=>{
+            const r=await callApi("/api/registry",
+              {action:p.yanked?"unyank":"yank",name:p.name,version:p.version});
+            showOutput((r.stdout||"")+(r.stderr||""),"");
+            setStatus(yankBtn.textContent+": "+p.name+" "+p.version,r.ok?"ok":"err");
+            regSearch();
+          });
+          item.appendChild(yankBtn);
+        }
+        regResults.appendChild(item);
+      }
+      if(!(data.packages||[]).length)regResults.textContent="—";
+    }catch(err){regResults.textContent=String(err);}
+  }
+  let regTimer=null;
+  document.getElementById("registry-q").addEventListener("input",()=>{
+    clearTimeout(regTimer);regTimer=setTimeout(regSearch,300);});
+  document.getElementById("reg-publish").addEventListener("click",async()=>{
+    const name=document.getElementById("reg-name").value.trim();
+    const version=document.getElementById("reg-version").value.trim();
+    if(!name||!version){setStatus("package name + version","err");return;}
+    try{
+      const r=await callApi("/api/registry",
+        {action:"publish",name,version,source:editor.value,
+         description:"",license:""});
+      showOutput((r.stdout||"")+(r.stderr||""),"");
+      setStatus(t("regPublish")+": "+name+" "+version,r.ok?"ok":"err");
+      regSearch();
+    }catch(err){setStatus(String(err),"err");}
+  });
+  document.getElementById("reg-audit").addEventListener("click",async()=>{
+    try{
+      const r=await callApi("/api/registry",{action:"audit"});
+      showOutput((r.stdout||"")+(r.stderr||""),"");
+      setStatus(t("regAudit")+(r.ok?" ✔":" ✗"),r.ok?"ok":"err");
+    }catch(err){setStatus(String(err),"err");}
+  });
+  document.getElementById("reg-tls").addEventListener("click",async()=>{
+    try{
+      const r=await callApi("/api/registry",
+        {action:tlsRunning?"tls-stop":"tls-start"});
+      renderTls(r.tls);
+      if(r.tls&&r.tls.running)
+        showOutput(r.tls.client_env+"\n"+(r.tls.note||""),"");
+      setStatus(t("regTls")+(tlsRunning?" ✔":" ■"),"ok");
+    }catch(err){setStatus(String(err),"err");}
+  });
+  regSearch();
+
+  /* ---- APK build from inside the Studio ---- */
+  document.getElementById("btn-build-apk").addEventListener("click",async()=>{
+    const name=document.getElementById("apk-name").value.trim()||"yev-app";
+    setStatus(t("apkBuild")+"…","");
+    try{
+      const data=await callApi("/api/build-apk",{source:editor.value,name});
+      if(data.ok&&data.apk_base64){
+        const bin=atob(data.apk_base64);const bytes=new Uint8Array(bin.length);
+        for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+        const url=URL.createObjectURL(new Blob([bytes],
+          {type:"application/vnd.android.package-archive"}));
+        const a=document.createElement("a");a.href=url;a.download=data.name;a.click();
+        setTimeout(()=>URL.revokeObjectURL(url),4000);
+        showOutput(data.stdout||"","");
+        setStatus("APK ✔ "+data.name+" ("+Math.round(data.size/1024)+" KB)","ok");
+      }else{
+        showOutput(data.stdout||"",data.stderr||data.error||"APK build failed");
+        setStatus("APK ✗","err");
+      }
+    }catch(err){showOutput("",String(err));setStatus("APK ✗","err");}
+  });
+
+  /* ---- symbol navigation via the real LSP server ----
+     Definition / references / rename / hover all go to
+     POST /api/lsp, which talks to the persistent `yevc lsp`
+     session; positions are LSP positions (0-based line,
+     UTF-16 character — the same units as JS string offsets).
+     Rename applies the server's WorkspaceEdit ranges exactly,
+     so strings/comments/other symbols are never touched. */
+  function cursorPosition(offset){
+    const before=editor.value.slice(0,offset);
+    const line=before.split("\n").length-1;
+    const character=offset-(before.lastIndexOf("\n")+1);
+    return {line,character};
+  }
+  function wordAtCursor(){
+    const pos=editor.selectionStart;
+    const before=editor.value.slice(0,pos).match(/[\p{L}_][\p{L}\p{N}_]*$/u);
+    const after=editor.value.slice(pos).match(/^[\p{L}\p{N}_]*/u);
+    if(!before)return null;
+    return {word:before[0]+(after?after[0]:""),start:pos-before[0].length};
+  }
+  async function lspCall(action,offset,extra){
+    const pos=cursorPosition(offset===undefined?editor.selectionStart:offset);
+    const response=await fetch("/api/lsp",{method:"POST",headers:authHeaders(),
+      body:JSON.stringify(Object.assign(
+        {source:editor.value,action,line:pos.line,character:pos.character},
+        extra||{}))});
+    const data=await response.json();
+    if(!response.ok)throw new Error(data.error||("HTTP "+response.status));
+    if(data.diagnostics)showDiagnostics(data.diagnostics);
+    return data;
+  }
+  function rangeText(range){
+    return (range.start.line+1)+":"+(range.start.character+1);
+  }
+  async function goDefinition(){
+    const w=wordAtCursor();if(!w)return;
+    try{
+      const data=await lspCall("definition",w.start+1);
+      const loc=Array.isArray(data.result)?data.result[0]:data.result;
+      if(loc&&loc.range){
+        const file=(loc.uri||"main.yev").split("/").pop();
+        if(file==="main.yev")jumpTo(loc.range.start.line+1,loc.range.start.character+1);
+        setStatus(w.word+" → "+file+":"+rangeText(loc.range)+" (LSP)","ok");
+      }else setStatus(w.word+": — (LSP)","err");
+    }catch(err){setStatus(String(err),"err");}
+  }
+  async function showReferences(){
+    const w=wordAtCursor();if(!w)return;
+    try{
+      const data=await lspCall("references",w.start+1);
+      const locs=Array.isArray(data.result)?data.result:[];
+      const lines=editor.value.split("\n");
+      const hits=locs.map(loc=>{
+        const file=(loc.uri||"main.yev").split("/").pop();
+        const text=file==="main.yev"?(lines[loc.range.start.line]||"").trim():"";
+        return file+":"+rangeText(loc.range)+(text?"  "+text:"");
+      });
+      showOutput(w.word+" ("+locs.length+") — LSP references\n"+hits.join("\n"),"");
+      setStatus(t("symRefs")+": "+w.word+" ("+locs.length+")","ok");
+    }catch(err){setStatus(String(err),"err");}
+  }
+  async function renameSymbol(){
+    const w=wordAtCursor();if(!w)return;
+    try{
+      const prep=await lspCall("prepareRename",w.start+1);
+      if(!prep.result){setStatus(w.word+": — (LSP)","err");return;}
+      const next=prompt(t("symRename")+": "+w.word,w.word);
+      if(!next||next===w.word)return;
+      const data=await lspCall("rename",w.start+1,{newName:next});
+      const changes=(data.result&&data.result.changes)||{};
+      let edits=[];
+      for(const uri of Object.keys(changes)){
+        if(uri.split("/").pop()!=="main.yev"){
+          setStatus("rename touches "+uri.split("/").pop()+" — not applied","err");
+          return;
+        }
+        edits=edits.concat(changes[uri]);
+      }
+      if(!edits.length){setStatus(w.word+": — (LSP)","err");return;}
+      // Apply the server's exact ranges back-to-front so
+      // earlier offsets stay valid.
+      const lines=editor.value.split("\n");
+      const offsetOf=(pos)=>{
+        let off=0;
+        for(let i=0;i<pos.line;i++)off+=lines[i].length+1;
+        return off+pos.character;
+      };
+      edits.sort((a,b)=>offsetOf(b.range.start)-offsetOf(a.range.start));
+      let text=editor.value;
+      for(const edit of edits){
+        const from=offsetOf(edit.range.start),to=offsetOf(edit.range.end);
+        text=text.slice(0,from)+edit.newText+text.slice(to);
+      }
+      editor.value=text;
+      editor.dispatchEvent(new Event("input"));
+      setStatus(w.word+" → "+next+" ("+edits.length+") (LSP)","ok");
+    }catch(err){setStatus(String(err),"err");}
+  }
+  document.getElementById("sym-def").addEventListener("click",goDefinition);
+  document.getElementById("sym-refs").addEventListener("click",showReferences);
+  document.getElementById("sym-rename").addEventListener("click",renameSymbol);
+  editor.addEventListener("keydown",e=>{
+    if(e.key==="F12"&&e.shiftKey){e.preventDefault();showReferences();}
+    else if(e.key==="F12"){e.preventDefault();goDefinition();}
+    else if(e.key==="F2"){e.preventDefault();renameSymbol();}
+  });
+  const tip=document.createElement("div");tip.id="hover-tip";tip.hidden=true;
+  document.body.appendChild(tip);
+  let hoverTimer=null,hoverSeq=0;
+  editor.addEventListener("mousemove",e=>{
+    clearTimeout(hoverTimer);
+    const seq=++hoverSeq;
+    hoverTimer=setTimeout(async()=>{
+      const rect=editor.getBoundingClientRect();
+      const lh=(typeof prefs!=="undefined"?prefs.font:14)*1.55;
+      const lineNo=Math.floor((e.clientY-rect.top-12+editor.scrollTop)/lh);
+      const line=(editor.value.split("\n")[lineNo]||"");
+      const col=Math.floor((e.clientX-rect.left-12+editor.scrollLeft)/
+        ((typeof prefs!=="undefined"?prefs.font:14)*0.6));
+      const m=line.slice(0,col+1).match(/[\p{L}_][\p{L}\p{N}_]*$/u);
+      if(!m){tip.hidden=true;return;}
+      const lines=editor.value.split("\n");
+      let offset=0;
+      for(let i=0;i<lineNo;i++)offset+=(lines[i]||"").length+1;
+      offset+=col;
+      try{
+        const data=await lspCall("hover",offset);
+        if(seq!==hoverSeq)return;
+        const value=data.result&&data.result.contents&&data.result.contents.value;
+        if(value){
+          tip.textContent=value.replace(/```yev\n?/g,"").replace(/```/g,"").trim();
+          tip.style.left=(e.clientX+14)+"px";tip.style.top=(e.clientY+16)+"px";
+          tip.hidden=false;
+        }else tip.hidden=true;
+      }catch(err){tip.hidden=true;}
+    },350);
+  });
+  editor.addEventListener("mouseleave",()=>{tip.hidden=true;});
+})();
 </script>
 </body>
 </html>

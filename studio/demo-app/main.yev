@@ -1,0 +1,291 @@
+// نبض | Nabdh — تطبيق مهام احترافي كامل مكتوب بـYEV
+// مشروع تجريبي داخل YEV Studio: افتحه في المحرر، عدّل
+// أي نص أو عنصر، وستتحدث المعاينة الحية جنب الكود فورًا.
+// شغّله بزر التشغيل: ينفّذ عمليات حقيقية على بياناته
+// (إضافة، بحث، إنجاز، حذف، إحصاءات، حفظ) ويطبع النتيجة.
+
+// ---------- طبقة الواجهة ----------
+// كل شاشة تُبنى بعناصر ui_add_* بإحداثيات هاتف 360×640.
+// الاستوديو يقرأ هذه العناصر نفسها لعرض المعاينة الحية.
+
+struct UiApp {
+    widgets: Int,
+    screens: Int,
+}
+
+fn ui_screen(app: &mut UiApp, name: &String) -> Int {
+    app.screens = app.screens + 1;
+    println("شاشة: " + name);
+    return app.screens;
+}
+fn ui_add_panel(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_label(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_button(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_textfield(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_checkbox(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String, checked: Int) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_slider(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String, value: Int) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+fn ui_add_progress(app: &mut UiApp, x: Int, y: Int, w: Int, h: Int, text: &String, value: Int) -> Int {
+    app.widgets = app.widgets + 1;
+    return app.widgets;
+}
+
+// ---------- نموذج البيانات ----------
+
+struct NabdhTask {
+    title: String,
+    category: String,
+    minutes: Int,
+    done: Bool,
+}
+
+fn add_task(tasks: &mut List<NabdhTask>, title: String, category: String, minutes: Int) -> Int {
+    tasks.push(NabdhTask { title: title, category: category, minutes: minutes, done: false });
+    return tasks.len();
+}
+
+fn complete_task(tasks: &mut List<NabdhTask>, index: Int) -> Bool {
+    if index < 0 || index >= tasks.len() {
+        return false;
+    }
+    var t = tasks[index];
+    t.done = true;
+    tasks[index] = t;
+    return true;
+}
+
+fn delete_task(tasks: &mut List<NabdhTask>, index: Int) -> Bool {
+    if index < 0 || index >= tasks.len() {
+        return false;
+    }
+    var kept: List<NabdhTask> = [];
+    var i = 0;
+    while i < tasks.len() {
+        if i != index {
+            kept.push(tasks[i]);
+        }
+        i = i + 1;
+    }
+    tasks.clear();
+    var j = 0;
+    while j < kept.len() {
+        tasks.push(kept[j]);
+        j = j + 1;
+    }
+    return true;
+}
+
+fn search_tasks(tasks: &List<NabdhTask>, word: &String) -> Int {
+    var found = 0;
+    var i = 0;
+    while i < tasks.len() {
+        if tasks[i].title == word || tasks[i].category == word {
+            found = found + 1;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn done_count(tasks: &List<NabdhTask>) -> Int {
+    var n = 0;
+    var i = 0;
+    while i < tasks.len() {
+        if tasks[i].done {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn focus_minutes(tasks: &List<NabdhTask>) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < tasks.len() {
+        if tasks[i].done {
+            total = total + tasks[i].minutes;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// حفظ محلي: تسلسل نصي بسيط قابل للاسترجاع
+fn serialize(tasks: &List<NabdhTask>) -> String {
+    var out = "nabdh-v1\n";
+    var i = 0;
+    while i < tasks.len() {
+        let t = tasks[i];
+        out = out + t.title + "|" + t.category + "|"
+            + to_string(t.minutes) + "|"
+            + to_string(t.done) + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- الشاشات ----------
+
+fn screen_home(app: &mut UiApp) -> Int {
+    ui_screen(app, &"الرئيسية");
+    ui_add_panel(app, 16, 16, 328, 120, &"نبض — يومك في لمحة");
+    ui_add_label(app, 32, 32, 296, 28, &"صباح الإنجاز 👋");
+    ui_add_label(app, 32, 64, 296, 24, &"أنجزت {done} من {total} مهام اليوم");
+    ui_add_progress(app, 32, 94, 296, 30, &"تقدم اليوم", 60);
+    ui_add_panel(app, 16, 152, 156, 96, &"تركيز اليوم");
+    ui_add_label(app, 32, 168, 124, 28, &"{focus} دقيقة");
+    ui_add_label(app, 32, 200, 124, 22, &"أفضل من أمس");
+    ui_add_panel(app, 188, 152, 156, 96, &"سلسلة الإنجاز");
+    ui_add_label(app, 204, 168, 124, 28, &"7 أيام 🔥");
+    ui_add_label(app, 204, 200, 124, 22, &"واصل التقدم");
+    ui_add_label(app, 16, 268, 328, 26, &"مهام اليوم");
+    ui_add_checkbox(app, 16, 302, 328, 44, &"مراجعة خطة الأسبوع", 1);
+    ui_add_checkbox(app, 16, 354, 328, 44, &"تمرين صباحي 30 دقيقة", 1);
+    ui_add_checkbox(app, 16, 406, 328, 44, &"قراءة 20 صفحة", 0);
+    ui_add_button(app, 16, 470, 328, 52, &"+ مهمة جديدة");
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"مهامي");
+    ui_add_button(app, 184, 578, 76, 46, &"إحصاءات");
+    ui_add_button(app, 268, 578, 76, 46, &"الإعدادات");
+    return app.widgets;
+}
+
+fn screen_tasks(app: &mut UiApp) -> Int {
+    ui_screen(app, &"مهامي");
+    ui_add_label(app, 16, 16, 328, 32, &"مهامي");
+    ui_add_textfield(app, 16, 58, 328, 48, &"ابحث عن مهمة…");
+    ui_add_button(app, 16, 118, 100, 38, &"الكل");
+    ui_add_button(app, 126, 118, 100, 38, &"عمل");
+    ui_add_button(app, 236, 118, 108, 38, &"شخصي");
+    ui_add_checkbox(app, 16, 172, 328, 52, &"اجتماع فريق المنتج — عمل", 0);
+    ui_add_checkbox(app, 16, 232, 328, 52, &"شراء مستلزمات الأسبوع — شخصي", 0);
+    ui_add_checkbox(app, 16, 292, 328, 52, &"مراجعة خطة الأسبوع — عمل", 1);
+    ui_add_checkbox(app, 16, 352, 328, 52, &"قراءة 20 صفحة — شخصي", 0);
+    ui_add_label(app, 16, 420, 328, 24, &"اضغط مطولًا على مهمة لحذفها");
+    ui_add_button(app, 16, 470, 328, 52, &"+ إضافة مهمة");
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"مهامي");
+    ui_add_button(app, 184, 578, 76, 46, &"إحصاءات");
+    ui_add_button(app, 268, 578, 76, 46, &"الإعدادات");
+    return app.widgets;
+}
+
+fn screen_add(app: &mut UiApp) -> Int {
+    ui_screen(app, &"مهمة جديدة");
+    ui_add_label(app, 16, 16, 328, 32, &"مهمة جديدة");
+    ui_add_label(app, 16, 62, 328, 22, &"عنوان المهمة");
+    ui_add_textfield(app, 16, 90, 328, 50, &"مثال: مراجعة التقرير");
+    ui_add_label(app, 16, 156, 328, 22, &"التصنيف");
+    ui_add_button(app, 16, 184, 100, 40, &"عمل");
+    ui_add_button(app, 126, 184, 100, 40, &"شخصي");
+    ui_add_button(app, 236, 184, 108, 40, &"صحة");
+    ui_add_label(app, 16, 244, 328, 22, &"المدة المتوقعة بالدقائق");
+    ui_add_slider(app, 16, 274, 328, 36, &"45 دقيقة", 45);
+    ui_add_checkbox(app, 16, 330, 328, 44, &"تذكير قبل الموعد بساعة", 1);
+    ui_add_button(app, 16, 470, 200, 54, &"حفظ المهمة");
+    ui_add_button(app, 228, 470, 116, 54, &"إلغاء");
+    return app.widgets;
+}
+
+fn screen_stats(app: &mut UiApp) -> Int {
+    ui_screen(app, &"إحصاءات");
+    ui_add_label(app, 16, 16, 328, 32, &"إحصاءات الأسبوع");
+    ui_add_panel(app, 16, 58, 328, 172, &"مهام منجزة كل يوم");
+    ui_add_progress(app, 32, 86, 296, 28, &"السبت — 4", 80);
+    ui_add_progress(app, 32, 118, 296, 28, &"الأحد — 5", 100);
+    ui_add_progress(app, 32, 150, 296, 28, &"الاثنين — 3", 60);
+    ui_add_progress(app, 32, 182, 296, 28, &"الثلاثاء — 4", 80);
+    ui_add_panel(app, 16, 244, 156, 92, &"نسبة الإنجاز");
+    ui_add_label(app, 32, 260, 124, 30, &"82٪ 🏆");
+    ui_add_label(app, 32, 296, 124, 22, &"هذا الأسبوع");
+    ui_add_panel(app, 188, 244, 156, 92, &"دقائق التركيز");
+    ui_add_label(app, 204, 260, 124, 30, &"640");
+    ui_add_label(app, 204, 296, 124, 22, &"دقيقة مركزة");
+    ui_add_label(app, 16, 356, 328, 24, &"أقوى تصنيف: عمل");
+    ui_add_progress(app, 16, 388, 328, 30, &"عمل — 12 مهمة", 75);
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"مهامي");
+    ui_add_button(app, 184, 578, 76, 46, &"إحصاءات");
+    ui_add_button(app, 268, 578, 76, 46, &"الإعدادات");
+    return app.widgets;
+}
+
+fn screen_settings(app: &mut UiApp) -> Int {
+    ui_screen(app, &"الإعدادات");
+    ui_add_label(app, 16, 16, 328, 32, &"الإعدادات ⚙️");
+    ui_add_checkbox(app, 16, 64, 328, 50, &"الوضع الداكن", 1);
+    ui_add_checkbox(app, 16, 124, 328, 50, &"إشعارات التذكير", 1);
+    ui_add_checkbox(app, 16, 184, 328, 50, &"اهتزاز عند الإنجاز", 0);
+    ui_add_label(app, 16, 254, 328, 22, &"هدف التركيز اليومي");
+    ui_add_slider(app, 16, 284, 328, 36, &"120 دقيقة", 60);
+    ui_add_button(app, 16, 344, 328, 50, &"تصدير بياناتي");
+    ui_add_button(app, 16, 406, 328, 50, &"استيراد نسخة محفوظة");
+    ui_add_label(app, 16, 478, 328, 24, &"نبض 1.2.1 — مكتوب بالكامل بـYEV");
+    ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
+    ui_add_button(app, 100, 578, 76, 46, &"مهامي");
+    ui_add_button(app, 184, 578, 76, 46, &"إحصاءات");
+    ui_add_button(app, 268, 578, 76, 46, &"الإعدادات");
+    return app.widgets;
+}
+
+fn build_ui(app: &mut UiApp) -> Int {
+    screen_home(app);
+    screen_tasks(app);
+    screen_add(app);
+    screen_stats(app);
+    screen_settings(app);
+    return app.widgets;
+}
+
+// ---------- التشغيل ----------
+
+fn main() -> Int {
+    var tasks: List<NabdhTask> = [];
+    add_task(&mut tasks, "مراجعة خطة الأسبوع", "عمل", 45);
+    add_task(&mut tasks, "تمرين صباحي", "صحة", 30);
+    add_task(&mut tasks, "قراءة 20 صفحة", "شخصي", 25);
+    add_task(&mut tasks, "اجتماع فريق المنتج", "عمل", 60);
+    println("مهام بعد الإضافة: " + to_string(tasks.len()));
+
+    complete_task(&mut tasks, 0);
+    complete_task(&mut tasks, 1);
+    println("منجزة: " + to_string(done_count(&tasks))
+        + " من " + to_string(tasks.len()));
+    println("دقائق تركيز: " + to_string(focus_minutes(&tasks)));
+    println("نتائج بحث «عمل»: "
+        + to_string(search_tasks(&tasks, &"عمل")));
+
+    delete_task(&mut tasks, 3);
+    println("مهام بعد الحذف: " + to_string(tasks.len()));
+
+    let saved = serialize(&tasks);
+    println("حجم الحفظ المحلي: " + to_string(saved.len()) + " بايت");
+
+    var app = UiApp { widgets: 0, screens: 0 };
+    build_ui(&mut app);
+    println("شاشات التطبيق: " + to_string(app.screens));
+    println("عناصر الواجهة: " + to_string(app.widgets));
+    println("preview:done=" + to_string(done_count(&tasks)));
+    println("preview:total=" + to_string(tasks.len()));
+    println("preview:focus=" + to_string(focus_minutes(&tasks)));
+    println("نبض جاهز ✅");
+    return 0;
+}

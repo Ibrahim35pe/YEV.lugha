@@ -1,0 +1,308 @@
+// YEV standard library: cat1_money (written in YEV).
+// Money for commerce / finance / booking / delivery apps.
+// Amounts are integer minor units (e.g. piasters/cents) so
+// arithmetic is exact; percentages round half-up on magnitude.
+// Added by category-sweep group1: no money/cart/loan helpers
+// existed in std before this unit (see category-sweep/group1).
+
+fn cat1_abs_int(x: Int) -> Int {
+    if x < 0 { return 0 - x; }
+    return x;
+}
+
+// "12345" minor + "EGP" -> "123.45 EGP"; negative keeps sign.
+fn cat1_money_format(minor: Int, code: &String) -> String {
+    var sign = "";
+    var v = minor;
+    if v < 0 {
+        sign = "-";
+        v = 0 - v;
+    }
+    let whole = v / 100;
+    let frac = v % 100;
+    var frac_text = to_string(frac);
+    if frac < 10 {
+        frac_text = "0" + frac_text;
+    }
+    return sign + to_string(whole) + "." + frac_text + " " + code.slice(0, code.len());
+}
+
+// pct percent of amount, rounded half-up (on magnitude).
+fn cat1_percent_of(amount: Int, pct: Int) -> Int {
+    let raw = amount * pct;
+    if raw >= 0 {
+        return (raw + 50) / 100;
+    }
+    return 0 - ((0 - raw + 50) / 100);
+}
+
+// Discount amount for pct% off, capped at cap (cap <= 0 = no cap).
+fn cat1_discount_amount(amount: Int, pct: Int, cap: Int) -> Int {
+    var d = cat1_percent_of(amount, pct);
+    if cap > 0 && d > cap {
+        d = cap;
+    }
+    if d > amount {
+        d = amount;
+    }
+    if d < 0 {
+        d = 0;
+    }
+    return d;
+}
+
+fn cat1_tax_amount(amount: Int, pct: Int) -> Int {
+    return cat1_percent_of(amount, pct);
+}
+
+fn cat1_tip_amount(amount: Int, pct: Int) -> Int {
+    return cat1_percent_of(amount, pct);
+}
+
+// Split amount among people; remainder minor units go to the
+// first people, so the parts always sum back to amount.
+fn cat1_split(amount: Int, people: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if people <= 0 {
+        return [];
+    }
+    let base = amount / people;
+    var rem = amount - base * people;
+    var i = 0;
+    while i < people {
+        var part = base;
+        if rem > 0 {
+            part = part + 1;
+            rem = rem - 1;
+        }
+        out.push(part);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Change due, or None when paid < due.
+fn cat1_change(paid: Int, due: Int) -> Option<Int> {
+    if paid < due {
+        return Option::None;
+    }
+    return Option::Some(paid - due);
+}
+
+fn cat1_cart_line(unit_minor: Int, qty: Int) -> Int {
+    if qty <= 0 {
+        return 0;
+    }
+    return unit_minor * qty;
+}
+
+// Shipping fee, free at/above free_threshold (threshold<=0: never free).
+fn cat1_shipping_fee(subtotal: Int, free_threshold: Int, fee: Int) -> Int {
+    if free_threshold > 0 && subtotal >= free_threshold {
+        return 0;
+    }
+    return fee;
+}
+
+fn cat1_pow_float(base: Float, exp: Int) -> Float {
+    var r = 1.0;
+    var i = 0;
+    while i < exp {
+        r = r * base;
+        i = i + 1;
+    }
+    return r;
+}
+
+fn cat1_round_float_to_int(x: Float) -> Int {
+    if x >= 0.0 {
+        return toInt(x + 0.5);
+    }
+    return 0 - toInt(0.0 - x + 0.5);
+}
+
+// Fixed monthly payment (minor units) for an amortizing loan.
+fn cat1_loan_payment(principal_minor: Int, annual_rate_pct: Float, months: Int) -> Int {
+    if months <= 0 || principal_minor <= 0 {
+        return 0;
+    }
+    if annual_rate_pct <= 0.0 {
+        return cat1_round_float_to_int(toFloat(principal_minor) / toFloat(months));
+    }
+    let r = annual_rate_pct / 100.0 / 12.0;
+    let factor = cat1_pow_float(1.0 + r, months);
+    let payment = toFloat(principal_minor) * r * factor / (factor - 1.0);
+    return cat1_round_float_to_int(payment);
+}
+
+// Total interest over the loan life (minor units).
+fn cat1_loan_total_interest(principal_minor: Int, annual_rate_pct: Float, months: Int) -> Int {
+    let payment = cat1_loan_payment(principal_minor, annual_rate_pct, months);
+    let total = payment * months - principal_minor;
+    if total < 0 {
+        return 0;
+    }
+    return total;
+}
+
+// Compound growth: principal compounded per_year times a year.
+fn cat1_compound(principal_minor: Int, annual_rate_pct: Float, years: Int, per_year: Int) -> Int {
+    if principal_minor <= 0 || years <= 0 || per_year <= 0 {
+        return principal_minor;
+    }
+    let r = annual_rate_pct / 100.0 / toFloat(per_year);
+    let periods = years * per_year;
+    let grown = toFloat(principal_minor) * cat1_pow_float(1.0 + r, periods);
+    return cat1_round_float_to_int(grown);
+}
+
+fn cat1_simple_interest(principal_minor: Int, annual_rate_pct: Float, years: Int) -> Int {
+    let interest = toFloat(principal_minor) * annual_rate_pct / 100.0 * toFloat(years);
+    return cat1_round_float_to_int(interest);
+}
+
+// Budget usage percent (0..100+), 0 when budget is not positive.
+fn cat1_budget_used_pct(spent: Int, budget: Int) -> Int {
+    if budget <= 0 {
+        return 0;
+    }
+    return cat1_round_float_to_int(toFloat(spent) * 100.0 / toFloat(budget));
+}
+
+// ---------- ecosystem-parity additions (group1) ----------
+// Capabilities large ecosystems ship as money/commerce libraries
+// (FX conversion, VAT-inclusive pricing, bulk tiers, loyalty,
+// proration, installment/amortization schedules, inventory
+// reorder/EOQ, late fees, cash rounding), written here in YEV.
+
+// Convert minor units at a rational rate rate_num/rate_den.
+fn cat1_fx_convert(amount_minor: Int, rate_num: Int, rate_den: Int) -> Int {
+    if rate_den <= 0 {
+        return 0;
+    }
+    let raw = amount_minor * rate_num;
+    if raw >= 0 {
+        return (raw + rate_den / 2) / rate_den;
+    }
+    return 0 - ((0 - raw + rate_den / 2) / rate_den);
+}
+
+// Net part of a VAT-inclusive gross amount.
+fn cat1_vat_extract_net(gross_minor: Int, pct: Int) -> Int {
+    if pct <= 0 {
+        return gross_minor;
+    }
+    return cat1_round_float_to_int(toFloat(gross_minor) * 100.0 / toFloat(100 + pct));
+}
+
+fn cat1_vat_part(gross_minor: Int, pct: Int) -> Int {
+    return gross_minor - cat1_vat_extract_net(gross_minor, pct);
+}
+
+// Bulk tier: pct off the unit price once qty reaches tier_qty.
+fn cat1_bulk_unit_price(unit_minor: Int, qty: Int, tier_qty: Int, tier_pct: Int) -> Int {
+    if qty >= tier_qty && tier_qty > 0 {
+        return unit_minor - cat1_percent_of(unit_minor, tier_pct);
+    }
+    return unit_minor;
+}
+
+fn cat1_loyalty_points(amount_minor: Int, minor_per_point: Int) -> Int {
+    if minor_per_point <= 0 || amount_minor <= 0 {
+        return 0;
+    }
+    return amount_minor / minor_per_point;
+}
+
+// Subscription proration for used_days of a period.
+fn cat1_prorate(amount_minor: Int, used_days: Int, period_days: Int) -> Int {
+    if period_days <= 0 {
+        return 0;
+    }
+    var used = used_days;
+    if used > period_days {
+        used = period_days;
+    }
+    if used < 0 {
+        used = 0;
+    }
+    return cat1_round_float_to_int(toFloat(amount_minor) * toFloat(used) / toFloat(period_days));
+}
+
+// Equal installments; remainder goes to the first payments so
+// the schedule sums exactly to total.
+fn cat1_installment_schedule(total_minor: Int, months: Int) -> List<Int> {
+    return cat1_split(total_minor, months);
+}
+
+// Balance after each monthly payment of an amortizing loan;
+// the final balance is exactly 0.
+fn cat1_amortization_balances(principal_minor: Int, annual_rate_pct: Float, months: Int) -> List<Int> {
+    var out: List<Int> = [];
+    if months <= 0 || principal_minor <= 0 {
+        return [];
+    }
+    let payment = cat1_loan_payment(principal_minor, annual_rate_pct, months);
+    let r = annual_rate_pct / 100.0 / 12.0;
+    var balance = toFloat(principal_minor);
+    var i = 0;
+    while i < months {
+        balance = balance + balance * r - toFloat(payment);
+        if i == months - 1 || balance < 0.0 {
+            balance = 0.0;
+        }
+        out.push(cat1_round_float_to_int(balance));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Inventory reorder point: lead-time demand + safety stock.
+fn cat1_reorder_point(daily_sales: Int, lead_days: Int, safety_stock: Int) -> Int {
+    return daily_sales * lead_days + safety_stock;
+}
+
+fn cat1_sqrt_float(x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var guess = x / 2.0;
+    if guess < 1.0 {
+        guess = 1.0;
+    }
+    var i = 0;
+    while i < 60 {
+        guess = (guess + x / guess) / 2.0;
+        i = i + 1;
+    }
+    return guess;
+}
+
+// Economic order quantity (units).
+fn cat1_eoq(annual_demand: Int, order_cost_minor: Int, holding_cost_minor: Int) -> Int {
+    if annual_demand <= 0 || holding_cost_minor <= 0 {
+        return 0;
+    }
+    let value = 2.0 * toFloat(annual_demand) * toFloat(order_cost_minor) / toFloat(holding_cost_minor);
+    return cat1_round_float_to_int(cat1_sqrt_float(value));
+}
+
+// Late fee: monthly_pct per 30 days overdue, pro-rated by day.
+fn cat1_late_fee(amount_minor: Int, days_overdue: Int, monthly_pct: Int) -> Int {
+    if days_overdue <= 0 || amount_minor <= 0 {
+        return 0;
+    }
+    let fee = toFloat(amount_minor) * toFloat(monthly_pct) / 100.0 * toFloat(days_overdue) / 30.0;
+    return cat1_round_float_to_int(fee);
+}
+
+// Round to the nearest cash step (e.g. 50 minor = 0.50).
+fn cat1_cash_round(amount_minor: Int, step_minor: Int) -> Int {
+    if step_minor <= 0 {
+        return amount_minor;
+    }
+    if amount_minor >= 0 {
+        return ((amount_minor + step_minor / 2) / step_minor) * step_minor;
+    }
+    return 0 - (((0 - amount_minor + step_minor / 2) / step_minor) * step_minor);
+}

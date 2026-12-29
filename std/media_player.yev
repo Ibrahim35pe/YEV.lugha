@@ -1,0 +1,241 @@
+// YEV embedded media player (written in YEV): the
+// developer-facing API for putting real video, audio and
+// images inside an app screen, the way other languages'
+// VideoView / AVPlayer / <video> widgets do.
+//
+//   import "media_player.yev";
+//   var player = media_video(1, &"https://…/clip.mp4");
+//   media_set_rect(&mut player, 16, 100, 328, 205);
+//   return media_play(&mut player);   // flag word
+//
+// Sources: http(s) URL, absolute file path, content://
+// URI, or asset:<name> from the app assets. Rects are in
+// the 360x640 design space every Studio app draws in;
+// fullscreen expands over the whole screen.
+//
+// How it works, honestly: this unit owns the player
+// state, the command queue and the control logic in YEV.
+// Decoding is the phone's own codec (Android MediaPlayer
+// / MediaCodec) reached through the bridge overlay view,
+// exactly as Flutter's video_player reaches ExoPlayer /
+// AVPlayer: no language ships an H.264 decoder in its
+// standard library. The app must expose two one-line
+// contract functions so the bridge can pull commands and
+// push state:
+//
+//   fn yev_android_media_command(app: &mut App) -> String {
+//       return media_take_command(&mut app.player);
+//   }
+//   fn yev_android_media_event(app: &mut App, id: Int,
+//       state: Int, position_ms: Int,
+//       duration_ms: Int) -> Int {
+//       return media_apply_event(&mut app.player, id,
+//           state, position_ms, duration_ms);
+//   }
+//
+// Every control returns the flag word the app returns
+// from its touch handler. Several players (different
+// ids) can live in one app at once.
+
+const MEDIA_FLAG: Int = 65536;
+const MEDIA_REDRAW: Int = 1;
+
+const MEDIA_KIND_VIDEO: Int = 1;
+const MEDIA_KIND_AUDIO: Int = 2;
+const MEDIA_KIND_IMAGE: Int = 3;
+
+const MEDIA_STATE_IDLE: Int = 0;
+const MEDIA_STATE_LOADING: Int = 1;
+const MEDIA_STATE_READY: Int = 2;
+const MEDIA_STATE_PLAYING: Int = 3;
+const MEDIA_STATE_PAUSED: Int = 4;
+const MEDIA_STATE_ENDED: Int = 5;
+const MEDIA_STATE_ERROR: Int = 6;
+
+struct MediaPlayer {
+    id: Int,
+    kind: Int,
+    source: String,
+    x: Int, y: Int, w: Int, h: Int,
+    state: Int,
+    position_ms: Int,
+    duration_ms: Int,
+    volume: Int,
+    fullscreen: Bool,
+    looping: Bool,
+    queue: String
+}
+
+fn media_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn media_new(id: Int, kind: Int,
+             source: &String) -> MediaPlayer {
+    return MediaPlayer {
+        id: id, kind: kind, source: media_copy(source),
+        x: 16, y: 100, w: 328, h: 205,
+        state: MEDIA_STATE_IDLE,
+        position_ms: 0, duration_ms: 0,
+        volume: 800, fullscreen: false, looping: false,
+        queue: ""
+    };
+}
+fn media_video(id: Int, source: &String) -> MediaPlayer {
+    return media_new(id, MEDIA_KIND_VIDEO, source);
+}
+fn media_audio(id: Int, source: &String) -> MediaPlayer {
+    return media_new(id, MEDIA_KIND_AUDIO, source);
+}
+fn media_image(id: Int, source: &String) -> MediaPlayer {
+    return media_new(id, MEDIA_KIND_IMAGE, source);
+}
+fn media_set_rect(player: &mut MediaPlayer, x: Int,
+                  y: Int, w: Int, h: Int) -> Unit {
+    player.x = x;
+    player.y = y;
+    player.w = w;
+    player.h = h;
+}
+fn media_command(player: &mut MediaPlayer,
+                 action: &String, arg: Int) -> Int {
+    // One command per line, tab separated; the bridge
+    // shim parses it. Source rides last so URLs with
+    // any punctuation survive intact.
+    player.queue = player.queue
+        + to_string(player.id) + "\t"
+        + to_string(player.kind) + "\t"
+        + media_copy(action) + "\t"
+        + to_string(arg) + "\t"
+        + to_string(player.x) + "\t"
+        + to_string(player.y) + "\t"
+        + to_string(player.w) + "\t"
+        + to_string(player.h) + "\t"
+        + to_string(player.volume) + "\t"
+        + media_copy(&player.source) + "\n";
+    return MEDIA_FLAG | MEDIA_REDRAW;
+}
+// Load (or reload) the source into its rect. Images show
+// immediately; video/audio prepare and report READY.
+fn media_open(player: &mut MediaPlayer) -> Int {
+    player.state = MEDIA_STATE_LOADING;
+    player.position_ms = 0;
+    return media_command(player, &"open", 0);
+}
+fn media_play(player: &mut MediaPlayer) -> Int {
+    if player.state == MEDIA_STATE_IDLE
+        || player.state == MEDIA_STATE_ERROR
+        || player.state == MEDIA_STATE_ENDED {
+        let _opened = media_open(player);
+    }
+    player.state = MEDIA_STATE_PLAYING;
+    return media_command(player, &"play", 0);
+}
+fn media_pause(player: &mut MediaPlayer) -> Int {
+    player.state = MEDIA_STATE_PAUSED;
+    return media_command(player, &"pause", 0);
+}
+fn media_toggle(player: &mut MediaPlayer) -> Int {
+    if player.state == MEDIA_STATE_PLAYING {
+        return media_pause(player);
+    }
+    return media_play(player);
+}
+fn media_seek(player: &mut MediaPlayer,
+              position_ms: Int) -> Int {
+    var at = position_ms;
+    if at < 0 { at = 0; }
+    if player.duration_ms > 0
+        && at > player.duration_ms {
+        at = player.duration_ms;
+    }
+    player.position_ms = at;
+    return media_command(player, &"seek", at);
+}
+fn media_seek_ratio(player: &mut MediaPlayer,
+                    ratio_mille: Int) -> Int {
+    var ratio = ratio_mille;
+    if ratio < 0 { ratio = 0; }
+    if ratio > 1000 { ratio = 1000; }
+    return media_seek(player,
+                      player.duration_ms * ratio / 1000);
+}
+fn media_forward(player: &mut MediaPlayer,
+                 delta_ms: Int) -> Int {
+    return media_seek(player,
+                      player.position_ms + delta_ms);
+}
+fn media_set_volume(player: &mut MediaPlayer,
+                    volume_mille: Int) -> Int {
+    var v = volume_mille;
+    if v < 0 { v = 0; }
+    if v > 1000 { v = 1000; }
+    player.volume = v;
+    return media_command(player, &"volume", v);
+}
+fn media_set_speed(player: &mut MediaPlayer,
+                   speed_mille: Int) -> Int {
+    var v = speed_mille;
+    if v < 250 { v = 250; }
+    if v > 3000 { v = 3000; }
+    return media_command(player, &"speed", v);
+}
+fn media_set_loop(player: &mut MediaPlayer,
+                  on: Bool) -> Int {
+    player.looping = on;
+    return media_command(player, &"loop",
+                         if on { 1 } else { 0 });
+}
+fn media_fullscreen(player: &mut MediaPlayer,
+                    on: Bool) -> Int {
+    player.fullscreen = on;
+    return media_command(player, &"fullscreen",
+                         if on { 1 } else { 0 });
+}
+fn media_close(player: &mut MediaPlayer) -> Int {
+    player.state = MEDIA_STATE_IDLE;
+    player.fullscreen = false;
+    return media_command(player, &"close", 0);
+}
+fn media_is_playing(player: &MediaPlayer) -> Bool {
+    return player.state == MEDIA_STATE_PLAYING;
+}
+fn media_progress_mille(player: &MediaPlayer) -> Int {
+    if player.duration_ms <= 0 { return 0; }
+    var p = player.position_ms * 1000
+        / player.duration_ms;
+    if p < 0 { p = 0; }
+    if p > 1000 { p = 1000; }
+    return p;
+}
+// "1:23 / 4:05" for the control bar.
+fn media_time_label(player: &MediaPlayer) -> String {
+    return media_clock(player.position_ms) + " / "
+        + media_clock(player.duration_ms);
+}
+fn media_clock(ms: Int) -> String {
+    var total = ms / 1000;
+    if total < 0 { total = 0; }
+    let minutes = total / 60;
+    let seconds = total % 60;
+    var sec = to_string(seconds);
+    if seconds < 10 { sec = "0" + sec; }
+    return to_string(minutes) + ":" + sec;
+}
+// Bridge plumbing: drain queued commands, apply state
+// events pushed from the platform player.
+fn media_take_command(player: &mut MediaPlayer) -> String {
+    let out = media_copy(&player.queue);
+    player.queue = "";
+    return out;
+}
+fn media_apply_event(player: &mut MediaPlayer, id: Int,
+                     state: Int, position_ms: Int,
+                     duration_ms: Int) -> Int {
+    if id != player.id { return 0; }
+    player.state = state;
+    player.position_ms = position_ms;
+    if duration_ms > 0 {
+        player.duration_ms = duration_ms;
+    }
+    return MEDIA_REDRAW;
+}

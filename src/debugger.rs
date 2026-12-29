@@ -136,7 +136,7 @@ struct Ctx {
     prefix: String,
     mode: Mode,
     line_offset: usize,
-    fns: HashMap<String, (Vec<TypeExpr>, TypeExpr, bool, bool)>, // params, ret, generic, async
+    fns: HashMap<String, (Vec<TypeExpr>, TypeExpr, bool)>, // params, ret, generic
     structs: HashMap<String, Vec<(String, TypeExpr)>>,
     /// Generic structs and enums (closure16): type
     /// parameters plus fields/variants, so a match pattern
@@ -144,6 +144,13 @@ struct Ctx {
     /// type (snapshot rendering and `set` on the binding).
     generic_structs: HashMap<String, (Vec<String>, Vec<(String, TypeExpr)>)>,
     enums: HashMap<String, (Vec<String>, Vec<(String, Vec<TypeExpr>)>)>,
+    /// Class names (including plain classes desugared to
+    /// struct + impl): heap handles, never Copy, even though
+    /// their fields join `structs` for rendering.
+    classes: HashSet<String>,
+    /// Method names declared with an owned `self` somewhere:
+    /// calling one moves the receiver binding.
+    owned_self_methods: HashSet<String>,
     lines: Vec<(usize, String, usize)>,
     settable: HashMap<(usize, String, usize), Vec<(String, String)>>,
     /// Type parameters of the function/method currently
@@ -151,10 +158,6 @@ struct Ctx {
     /// type mentions one renders through `debug_render`,
     /// which monomorphization resolves concretely.
     generic_params: HashSet<String>,
-    /// Closure68-a: (owner, method) -> owned-self, so a
-    /// method call that consumes its receiver marks the
-    /// receiver binding moved for later snapshots.
-    methods: HashMap<(String, String), bool>,
 }
 
 #[derive(Clone)]
@@ -165,14 +168,14 @@ struct VarInfo {
     /// Assignment/render place when it differs from the
     /// display name (owned `self` shadow, closure27-e).
     place: Option<String>,
-    /// Closure68-a: the value was moved out of this
-    /// binding by an earlier statement (or by the match /
-    /// loop scrutinee whose arm/body is being
-    /// instrumented), so a snapshot must not render it:
-    /// rendering borrows the binding, and borrowing a
-    /// moved value is E201 in the instrumented program
-    /// even though the original program checks. Such a
-    /// variable renders as `<moved>`.
+    /// The original program has moved this binding at the
+    /// current instrumentation point (tracked conservatively
+    /// by `scan_moves_*` below). A moved binding must not be
+    /// rendered in a line snapshot or offered to `set`: the
+    /// snapshot's borrow/use would itself be a use of a moved
+    /// value, so the instrumented program would not check
+    /// even though the original does. Moved bindings are
+    /// simply absent from `locals` until reassigned.
     moved: bool,
 }
 
@@ -404,6 +407,42 @@ fn concat(span: Span, parts: Vec<Expr>) -> Expr {
         );
     }
     acc
+}
+
+/// Initializer for a mutable shadow copy of a parameter or
+/// match binding. The renamed original may be a reference
+/// (`name: &String` becomes `__param_name: &String` while the
+/// shadow is `var name: String`), and YEV does not implicitly
+/// clone a `&String` into a `String`, so a plain
+/// `var name: String = __param_name;` is a type error in the
+/// instrumented program. The settable scalar/String types
+/// therefore copy through an identity operation, which the
+/// checker accepts for both the owned and the referenced
+/// form (`"" + x`, `x + 0`, `x + 0.0`, `x && true`); every
+/// other type keeps the plain move of the renamed original.
+fn shadow_copy_expr(span: Span, value: Expr, ty: &Option<TypeExpr>) -> Expr {
+    let identity = |value: Expr, op: BinOp, other: Expr, flip: bool| {
+        if flip {
+            expr(span, ExprKind::Binary(op, Box::new(other), Box::new(value)))
+        } else {
+            expr(span, ExprKind::Binary(op, Box::new(value), Box::new(other)))
+        }
+    };
+    match ty {
+        Some(TypeExpr::Named(n, _)) if n == "String" => {
+            identity(value, BinOp::Add, str_expr(span, String::new()), true)
+        }
+        Some(TypeExpr::Named(n, _)) if n == "Int" => {
+            identity(value, BinOp::Add, expr(span, ExprKind::Int(0)), false)
+        }
+        Some(TypeExpr::Named(n, _)) if n == "Float" => {
+            identity(value, BinOp::Add, expr(span, ExprKind::Float(0.0)), false)
+        }
+        Some(TypeExpr::Named(n, _)) if n == "Bool" => {
+            identity(value, BinOp::And, expr(span, ExprKind::Bool(true)), false)
+        }
+        _ => value,
+    }
 }
 
 /// Give every synthetic expression node a distinct
@@ -742,17 +781,14 @@ impl Ctx {
         // known at monomorphization), escaped like every
         // other rendered value so tabs/newlines inside a
         // String field cannot break the marker protocol.
-        let by_ref = |e: Expr| if base_is_ref { e } else { ref_expr(span, e) };
         if mentions_param(ty, &self.generic_params) {
             return call(
                 span,
                 &format!("{p}esc"),
-                vec![ref_expr(
-                    span,
-                    call(span, "debug_render", vec![by_ref(base)]),
-                )],
+                vec![ref_expr(span, call(span, "debug_render", vec![base]))],
             );
         }
+        let by_ref = |e: Expr| if base_is_ref { e } else { ref_expr(span, e) };
         match ty {
             TypeExpr::Ref(_, inner, _) => self.render(span, base, inner, true),
             TypeExpr::Named(n, _) if is_scalar(ty) => {
@@ -793,10 +829,7 @@ impl Ctx {
                 None => call(
                     span,
                     &format!("{p}esc"),
-                    vec![ref_expr(
-                        span,
-                        call(span, "debug_render", vec![by_ref(base)]),
-                    )],
+                    vec![ref_expr(span, call(span, "debug_render", vec![base]))],
                 ),
             },
             TypeExpr::List(elem, _) => {
@@ -812,10 +845,7 @@ impl Ctx {
                     None => call(
                         span,
                         &format!("{p}esc"),
-                        vec![ref_expr(
-                            span,
-                            call(span, "debug_render", vec![by_ref(base)]),
-                        )],
+                        vec![ref_expr(span, call(span, "debug_render", vec![base]))],
                     ),
                 }
             }
@@ -832,10 +862,7 @@ impl Ctx {
                     None => call(
                         span,
                         &format!("{p}esc"),
-                        vec![ref_expr(
-                            span,
-                            call(span, "debug_render", vec![by_ref(base)]),
-                        )],
+                        vec![ref_expr(span, call(span, "debug_render", vec![base]))],
                     ),
                 }
             }
@@ -858,10 +885,7 @@ impl Ctx {
             _ => call(
                 span,
                 &format!("{p}esc"),
-                vec![ref_expr(
-                    span,
-                    call(span, "debug_render", vec![by_ref(base)]),
-                )],
+                vec![ref_expr(span, call(span, "debug_render", vec![base]))],
             ),
         }
     }
@@ -875,9 +899,6 @@ impl Ctx {
     }
 
     fn render_var(&self, span: Span, var: &VarInfo) -> Expr {
-        if var.moved {
-            return str_expr(span, "<moved>".into());
-        }
         match &var.ty {
             Some(ty) => self.render(
                 span,
@@ -1139,22 +1160,9 @@ impl Ctx {
             },
             ExprKind::Call(callee, args) => match &callee.kind {
                 ExprKind::Name(n) => {
-                    if let Some((_, ret, generic, is_async)) = self.fns.get(n) {
+                    if let Some((_, ret, generic)) = self.fns.get(n) {
                         if *generic {
                             return None;
-                        }
-                        // Closure68-a: calling an async fn
-                        // yields Task<ret>, not ret; typing
-                        // the local as ret made the snapshot
-                        // render to_string(task) (E102 type
-                        // mismatch in the instrumented
-                        // program).
-                        if *is_async {
-                            return Some(TypeExpr::Generic(
-                                "Task".to_string(),
-                                vec![ret.clone()],
-                                span,
-                            ));
                         }
                         return Some(ret.clone());
                     }
@@ -1184,12 +1192,7 @@ impl Ctx {
                 _ => None,
             },
             ExprKind::GenericCall(n, _, _) => match self.fns.get(n) {
-                Some((_, ret, false, false)) => Some(ret.clone()),
-                Some((_, ret, false, true)) => Some(TypeExpr::Generic(
-                    "Task".to_string(),
-                    vec![ret.clone()],
-                    span,
-                )),
+                Some((_, ret, false)) => Some(ret.clone()),
                 _ => None,
             },
             ExprKind::Field(base, field) => {
@@ -1447,364 +1450,6 @@ impl Ctx {
 
 // ---------- statement instrumentation ----------
 
-// ---------- closure68-a: moved-binding tracking ----------
-// A line snapshot renders every visible binding, and
-// rendering borrows the binding. If an earlier statement
-// moved the value out (let/assignment/call argument/
-// return/match scrutinee/...), the instrumented program
-// fails E201 (borrow of moved value) although the
-// original checks -- the "debugger instrumentation type
-// mismatch on a big app" defect: any app that moves a
-// heap local and then executes another statement could
-// not be debugged. The instrumentation therefore tracks
-// moves conservatively and renders a moved binding as
-// `<moved>` instead of borrowing it. Over-marking only
-// hides a value in later snapshots; under-marking
-// reintroduces the E201, so unknown call arguments are
-// treated as moves and known borrow positions (field /
-// index base, reference operand, binary operand, method
-// receiver, `&param` argument) are not.
-
-fn is_copy_ty(ty: &Option<TypeExpr>) -> bool {
-    matches!(ty, Some(TypeExpr::Named(n, _)) if matches!(
-        n.as_str(),
-        "Int" | "Int8" | "Int16" | "Int32" | "Int64" | "Byte" | "UInt8"
-            | "UInt16" | "UInt32" | "UInt64" | "Int128" | "UInt128"
-            | "Float" | "Float16" | "Float32" | "Float64" | "Bool"
-            | "Char" | "Unit"
-    )) || matches!(ty, Some(TypeExpr::Ref(..)))
-}
-
-impl Ctx {
-    /// Names whose value `e` moves out of their binding
-    /// when evaluated in a move position (the whole
-    /// expression's value is consumed).
-    fn collect_moves_expr(&self, e: &Expr, scope: &[Vec<VarInfo>], out: &mut Vec<String>) {
-        match &e.kind {
-            ExprKind::Name(n) => out.push(n.clone()),
-            ExprKind::Call(callee, args) => {
-                match &callee.kind {
-                    ExprKind::Name(n) => {
-                        // Known free function: an argument
-                        // moves only into an owned parameter.
-                        // Builtins borrow. Anything else
-                        // (closure value, unknown) is
-                        // treated as owning.
-                        let params = self.fns.get(n).map(|(p, _, _, _)| p.clone());
-                        for (i, arg) in args.iter().enumerate() {
-                            let borrows = match &params {
-                                Some(params) => matches!(params.get(i), Some(TypeExpr::Ref(..))),
-                                None => matches!(
-                                    n.as_str(),
-                                    "println"
-                                        | "print"
-                                        | "eprintln"
-                                        | "eprint"
-                                        | "to_string"
-                                        | "debug_render"
-                                        | "panic"
-                                        | "exit"
-                                        | "sleep_ms"
-                                ),
-                            };
-                            if borrows {
-                                self.collect_moves_borrow(arg, scope, out);
-                            } else {
-                                self.collect_moves_expr(arg, scope, out);
-                            }
-                        }
-                    }
-                    ExprKind::Field(base, method) => {
-                        // Method receiver: borrowed unless
-                        // the method takes owned self (or
-                        // is Task::join, which consumes
-                        // the task handle).
-                        let receiver_ty = self.infer(base, scope);
-                        let owner = match &receiver_ty {
-                            Some(TypeExpr::Named(n, _)) => Some(owner_base(n)),
-                            Some(TypeExpr::Generic(n, _, _)) => Some(owner_base(n)),
-                            Some(TypeExpr::Ref(_, inner, _)) => match &**inner {
-                                TypeExpr::Named(n, _) => Some(owner_base(n)),
-                                TypeExpr::Generic(n, _, _) => Some(owner_base(n)),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        let consumes = method == "join" && owner.as_deref() == Some("Task")
-                            || owner.as_ref().is_some_and(|owner| {
-                                self.methods
-                                    .get(&(owner.clone(), method.clone()))
-                                    .copied()
-                                    .unwrap_or(false)
-                            });
-                        if consumes {
-                            self.collect_moves_expr(base, scope, out);
-                        } else {
-                            self.collect_moves_borrow(base, scope, out);
-                        }
-                        for arg in args {
-                            self.collect_moves_expr(arg, scope, out);
-                        }
-                    }
-                    _ => {
-                        self.collect_moves_borrow(callee, scope, out);
-                        for arg in args {
-                            self.collect_moves_expr(arg, scope, out);
-                        }
-                    }
-                }
-            }
-            ExprKind::GenericCall(n, _, args) => {
-                let params = self.fns.get(n).map(|(p, _, _, _)| p.clone());
-                for (i, arg) in args.iter().enumerate() {
-                    let borrows = match &params {
-                        Some(params) => {
-                            matches!(params.get(i), Some(TypeExpr::Ref(..)))
-                        }
-                        None => false,
-                    };
-                    if borrows {
-                        self.collect_moves_borrow(arg, scope, out);
-                    } else {
-                        self.collect_moves_expr(arg, scope, out);
-                    }
-                }
-            }
-            ExprKind::StructLit(_, fields) => {
-                for (_, value, _) in fields {
-                    self.collect_moves_expr(value, scope, out);
-                }
-            }
-            ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
-                for item in items {
-                    self.collect_moves_expr(item, scope, out);
-                }
-            }
-            ExprKind::Match(scrut, arms) => {
-                self.collect_moves_expr(scrut, scope, out);
-                for arm in arms {
-                    if let Some(guard) = &arm.guard {
-                        self.collect_moves_borrow(guard, scope, out);
-                    }
-                    match &arm.body {
-                        ArmBody::Expr(body) => self.collect_moves_expr(body, scope, out),
-                        ArmBody::Block(block) => self.collect_moves_block(block, scope, out),
-                    }
-                }
-            }
-            ExprKind::Block(block) => self.collect_moves_block(block, scope, out),
-            ExprKind::If(cond, then, els) => {
-                self.collect_moves_borrow(cond, scope, out);
-                self.collect_moves_block(then, scope, out);
-                self.collect_moves_block(els, scope, out);
-            }
-            ExprKind::Try(inner) | ExprKind::Await(inner) => {
-                self.collect_moves_expr(inner, scope, out)
-            }
-            ExprKind::Unary(UnOp::Ref | UnOp::RefMut, inner) => {
-                self.collect_moves_borrow(inner, scope, out)
-            }
-            ExprKind::Binary(_, a, b) => {
-                self.collect_moves_borrow(a, scope, out);
-                self.collect_moves_borrow(b, scope, out);
-            }
-            ExprKind::Field(base, _) => self.collect_moves_borrow(base, scope, out),
-            ExprKind::Index(base, index) => {
-                self.collect_moves_borrow(base, scope, out);
-                self.collect_moves_borrow(index, scope, out);
-            }
-            // Closures capture by reference for snapshot
-            // purposes; their bodies run later (or never),
-            // so moves inside them do not move the outer
-            // binding at creation.
-            _ => {}
-        }
-    }
-
-    /// Moves inside an expression evaluated in a borrow
-    /// position: the value itself is not consumed, but
-    /// nested calls/blocks can still move other bindings.
-    fn collect_moves_borrow(&self, e: &Expr, scope: &[Vec<VarInfo>], out: &mut Vec<String>) {
-        match &e.kind {
-            ExprKind::Name(_) => {}
-            ExprKind::Call(..)
-            | ExprKind::GenericCall(..)
-            | ExprKind::Match(..)
-            | ExprKind::Block(_)
-            | ExprKind::If(..)
-            | ExprKind::Try(_)
-            | ExprKind::Await(_) => self.collect_moves_expr(e, scope, out),
-            ExprKind::Binary(_, a, b) => {
-                self.collect_moves_borrow(a, scope, out);
-                self.collect_moves_borrow(b, scope, out);
-            }
-            ExprKind::Unary(_, inner) => self.collect_moves_borrow(inner, scope, out),
-            ExprKind::Field(base, _) => self.collect_moves_borrow(base, scope, out),
-            ExprKind::Index(base, index) => {
-                self.collect_moves_borrow(base, scope, out);
-                self.collect_moves_borrow(index, scope, out);
-            }
-            ExprKind::StructLit(_, fields) => {
-                for (_, value, _) in fields {
-                    self.collect_moves_expr(value, scope, out);
-                }
-            }
-            ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
-                for item in items {
-                    self.collect_moves_expr(item, scope, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_moves_block(&self, block: &Block, scope: &[Vec<VarInfo>], out: &mut Vec<String>) {
-        for stmt in &block.stmts {
-            self.collect_moves_stmt(stmt, scope, out);
-        }
-        if let Some(tail) = &block.tail {
-            self.collect_moves_expr(tail, scope, out);
-        }
-    }
-
-    fn collect_moves_stmt(&self, stmt: &Stmt, scope: &[Vec<VarInfo>], out: &mut Vec<String>) {
-        match stmt {
-            Stmt::Let { value, .. }
-            | Stmt::LetTuple { value, .. }
-            | Stmt::LetPattern { value, .. } => self.collect_moves_expr(value, scope, out),
-            Stmt::Assign { place, value, .. } => {
-                self.collect_moves_borrow(place, scope, out);
-                self.collect_moves_expr(value, scope, out);
-            }
-            Stmt::Return(Some(value), _) => {
-                self.collect_moves_expr(value, scope, out);
-            }
-            Stmt::Return(None, _) => {}
-            Stmt::Expr(e) => self.collect_moves_borrow(e, scope, out),
-            Stmt::If {
-                cond, then, els, ..
-            } => {
-                self.collect_moves_borrow(cond, scope, out);
-                self.collect_moves_block(then, scope, out);
-                if let Some(els) = els {
-                    match &**els {
-                        StmtOrBlock::Block(block) => self.collect_moves_block(block, scope, out),
-                        StmtOrBlock::If(inner) => self.collect_moves_stmt(inner, scope, out),
-                    }
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                self.collect_moves_borrow(cond, scope, out);
-                self.collect_moves_block(body, scope, out);
-            }
-            Stmt::For { from, to, body, .. } => {
-                self.collect_moves_borrow(from, scope, out);
-                self.collect_moves_borrow(to, scope, out);
-                self.collect_moves_block(body, scope, out);
-            }
-            Stmt::ForEach { iter, body, .. } => {
-                self.collect_moves_expr(iter, scope, out);
-                self.collect_moves_block(body, scope, out);
-            }
-            Stmt::GuardLet { value, els, .. } => {
-                self.collect_moves_expr(value, scope, out);
-                self.collect_moves_block(els, scope, out);
-            }
-            Stmt::IfLet {
-                segs, then, els, ..
-            } => {
-                for segment in segs {
-                    if let LetChainSeg::Pattern(_, value, _) = segment {
-                        self.collect_moves_expr(value, scope, out);
-                    }
-                }
-                self.collect_moves_block(then, scope, out);
-                if let Some(els) = els {
-                    match &**els {
-                        StmtOrBlock::Block(block) => self.collect_moves_block(block, scope, out),
-                        StmtOrBlock::If(inner) => self.collect_moves_stmt(inner, scope, out),
-                    }
-                }
-            }
-            Stmt::WhileLet { segs, body, .. } => {
-                for segment in segs {
-                    if let LetChainSeg::Pattern(_, value, _) = segment {
-                        self.collect_moves_expr(value, scope, out);
-                    }
-                }
-                self.collect_moves_block(body, scope, out);
-            }
-            _ => {}
-        }
-    }
-
-    /// Mark every binding `stmt` moves out of as moved
-    /// (innermost binding of each name, Copy types
-    /// exempt). An assignment to a plain name
-    /// re-initializes it, clearing the mark.
-    fn apply_stmt_moves(&self, stmt: &Stmt, scope: &mut [Vec<VarInfo>]) {
-        let mut moved = Vec::new();
-        self.collect_moves_stmt(stmt, scope, &mut moved);
-        for name in &moved {
-            for frame in scope.iter_mut().rev() {
-                if let Some(var) = frame.iter_mut().rev().find(|v| &v.name == name) {
-                    if !is_copy_ty(&var.ty) {
-                        var.moved = true;
-                    }
-                    break;
-                }
-            }
-        }
-        if let Stmt::Assign {
-            place,
-            compound: None,
-            ..
-        } = stmt
-        {
-            if let ExprKind::Name(name) = &place.kind {
-                for frame in scope.iter_mut().rev() {
-                    if let Some(var) = frame.iter_mut().rev().find(|v| &v.name == name) {
-                        var.moved = false;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Mark bindings moved by evaluating `e` (a match
-    /// scrutinee, loop iterable/condition) for the
-    /// duration of an arm/body instrumentation; returns
-    /// the saved flags for `restore_moved`.
-    fn mark_expr_moves(&self, e: &Expr, scope: &mut [Vec<VarInfo>]) -> Vec<Vec<bool>> {
-        let saved: Vec<Vec<bool>> = scope
-            .iter()
-            .map(|frame| frame.iter().map(|v| v.moved).collect())
-            .collect();
-        let mut moved = Vec::new();
-        self.collect_moves_expr(e, scope, &mut moved);
-        for name in &moved {
-            for frame in scope.iter_mut().rev() {
-                if let Some(var) = frame.iter_mut().rev().find(|v| &v.name == name) {
-                    if !is_copy_ty(&var.ty) {
-                        var.moved = true;
-                    }
-                    break;
-                }
-            }
-        }
-        saved
-    }
-
-    fn restore_moved(scope: &mut [Vec<VarInfo>], saved: Vec<Vec<bool>>) {
-        for (frame, flags) in scope.iter_mut().zip(saved.iter()) {
-            for (var, moved) in frame.iter_mut().zip(flags.iter()) {
-                var.moved = *moved;
-            }
-        }
-    }
-}
-
 fn visible_vars(scope: &[Vec<VarInfo>]) -> Vec<VarInfo> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<VarInfo> = Vec::new();
@@ -1820,7 +1465,13 @@ fn visible_vars(scope: &[Vec<VarInfo>]) -> Vec<VarInfo> {
         for var in frame {
             if seen.insert(var.name.clone()) {
                 if let Some(w) = winners.get(&var.name) {
-                    out.push(w.clone());
+                    // A moved binding is gone: rendering it
+                    // (or assigning through `set`) would be a
+                    // use of a moved value in the instrumented
+                    // program. It reappears if reassigned.
+                    if !w.moved {
+                        out.push(w.clone());
+                    }
                 }
             }
         }
@@ -1833,7 +1484,612 @@ fn is_settable_ty(ty: &Option<TypeExpr>) -> bool {
         if matches!(n.as_str(), "Int" | "Float" | "Bool" | "String"))
 }
 
+// ---------- moved-binding tracking ----------
+//
+// The line snapshot renders every visible binding, so it
+// must know which bindings the original program has already
+// moved at that point: rendering one is a use/borrow of a
+// moved value and the whole instrumented program fails to
+// check (this is what broke `yevc debug` on any program that
+// moves a String/struct into a container and then executes
+// another statement). The scan below mirrors the checker's
+// ownership rules conservatively: a binding it cannot prove
+// alive is treated as moved and omitted from the snapshot
+// (and from `set`) until reassigned. Over-marking only hides
+// a local; under-marking would break compilation, so every
+// doubtful position counts as a move. This changes nothing
+// in the checker: ordinary code keeps full ownership checks.
+
+fn snapshot_moved(scope: &[Vec<VarInfo>]) -> Vec<Vec<bool>> {
+    scope
+        .iter()
+        .map(|frame| frame.iter().map(|v| v.moved).collect())
+        .collect()
+}
+
+fn restore_moved(scope: &mut [Vec<VarInfo>], snap: &[Vec<bool>]) {
+    for (frame, saved) in scope.iter_mut().zip(snap.iter()) {
+        for (var, moved) in frame.iter_mut().zip(saved.iter()) {
+            var.moved = *moved;
+        }
+    }
+}
+
+/// Merge two branch-end states into `scope`: moved on either
+/// path counts as moved, matching the checker's branch merge.
+fn merge_moved(scope: &mut [Vec<VarInfo>], a: &[Vec<bool>], b: &[Vec<bool>]) {
+    for (i, frame) in scope.iter_mut().enumerate() {
+        for (j, var) in frame.iter_mut().enumerate() {
+            let ma = a.get(i).and_then(|f| f.get(j)).copied().unwrap_or(var.moved);
+            let mb = b.get(i).and_then(|f| f.get(j)).copied().unwrap_or(var.moved);
+            var.moved = ma || mb;
+        }
+    }
+}
+
+/// Root binding name of a place expression (`a.b[0].c` -> `a`).
+fn place_root(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Name(n) => Some(n),
+        ExprKind::Field(base, _) | ExprKind::Index(base, _) => place_root(base),
+        _ => None,
+    }
+}
+
+/// Every name read in `e` (for closure captures), plus every
+/// name bound inside it, so captures can be told apart from
+/// closure-local bindings.
+fn collect_names_expr(e: &Expr, reads: &mut Vec<String>, bound: &mut Vec<String>) {
+    match &e.kind {
+        ExprKind::Name(n) => reads.push(n.clone()),
+        ExprKind::Unary(_, inner)
+        | ExprKind::Field(inner, _)
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Yield(inner)
+        | ExprKind::YieldFrom(inner)
+        | ExprKind::DeferExpr(inner)
+        | ExprKind::NamedArg(_, inner)
+        | ExprKind::Spread(inner) => collect_names_expr(inner, reads, bound),
+        ExprKind::Binary(_, a, b)
+        | ExprKind::Index(a, b)
+        | ExprKind::Coalesce(a, b)
+        | ExprKind::Pipeline(a, b) => {
+            collect_names_expr(a, reads, bound);
+            collect_names_expr(b, reads, bound);
+        }
+        ExprKind::Call(callee, args) => {
+            collect_names_expr(callee, reads, bound);
+            for arg in args {
+                collect_names_expr(arg, reads, bound);
+            }
+        }
+        ExprKind::GenericCall(_, _, args) | ExprKind::MacroCall(_, args) => {
+            for arg in args {
+                collect_names_expr(arg, reads, bound);
+            }
+        }
+        ExprKind::StructLit(_, fields) => {
+            for (_, value, _) in fields {
+                collect_names_expr(value, reads, bound);
+            }
+        }
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) | ExprKind::SpreadList(items) => {
+            for item in items {
+                collect_names_expr(item, reads, bound);
+            }
+        }
+        ExprKind::Lambda { params, body, .. } | ExprKind::AsyncLambda { params, body, .. } => {
+            for (name, _, _) in params {
+                bound.push(name.clone());
+            }
+            collect_names_expr(body, reads, bound);
+        }
+        ExprKind::Defer(block) | ExprKind::Block(block) => {
+            collect_names_block(block, reads, bound)
+        }
+        ExprKind::Guard { cond, els } => {
+            collect_names_expr(cond, reads, bound);
+            collect_names_block(els, reads, bound);
+        }
+        ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
+            collect_names_expr(scrut, reads, bound);
+            for arm in arms {
+                bound.extend(arm.pattern.binding_names());
+                if let Some(guard) = &arm.guard {
+                    collect_names_expr(guard, reads, bound);
+                }
+                match &arm.body {
+                    ArmBody::Expr(body) => collect_names_expr(body, reads, bound),
+                    ArmBody::Block(block) => collect_names_block(block, reads, bound),
+                }
+            }
+        }
+        ExprKind::If(cond, then, els) => {
+            collect_names_expr(cond, reads, bound);
+            collect_names_block(then, reads, bound);
+            collect_names_block(els, reads, bound);
+        }
+        ExprKind::SafeNav(inner, _, args) => {
+            collect_names_expr(inner, reads, bound);
+            if let Some(args) = args {
+                for arg in args {
+                    collect_names_expr(arg, reads, bound);
+                }
+            }
+        }
+        ExprKind::Interp(segs) => {
+            for seg in segs {
+                if let InterpSeg::Expr(inner) = seg {
+                    collect_names_expr(inner, reads, bound);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_names_block(block: &Block, reads: &mut Vec<String>, bound: &mut Vec<String>) {
+    for stmt in &block.stmts {
+        collect_names_stmt(stmt, reads, bound);
+    }
+    if let Some(tail) = &block.tail {
+        collect_names_expr(tail, reads, bound);
+    }
+}
+
+fn collect_names_stmt(stmt: &Stmt, reads: &mut Vec<String>, bound: &mut Vec<String>) {
+    match stmt {
+        Stmt::Let { name, value, .. } => {
+            bound.push(name.clone());
+            collect_names_expr(value, reads, bound);
+        }
+        Stmt::LetTuple { names, value, .. } => {
+            bound.extend(names.iter().cloned());
+            collect_names_expr(value, reads, bound);
+        }
+        Stmt::Assign { place, value, .. } => {
+            collect_names_expr(place, reads, bound);
+            collect_names_expr(value, reads, bound);
+        }
+        Stmt::Return(value, _) => {
+            if let Some(value) = value {
+                collect_names_expr(value, reads, bound);
+            }
+        }
+        Stmt::If { cond, then, els, .. } => {
+            collect_names_expr(cond, reads, bound);
+            collect_names_block(then, reads, bound);
+            if let Some(els) = els {
+                match &**els {
+                    StmtOrBlock::Block(block) => collect_names_block(block, reads, bound),
+                    StmtOrBlock::If(inner) => collect_names_stmt(inner, reads, bound),
+                }
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_names_expr(cond, reads, bound);
+            collect_names_block(body, reads, bound);
+        }
+        Stmt::For {
+            name, from, to, body, ..
+        } => {
+            bound.push(name.clone());
+            collect_names_expr(from, reads, bound);
+            collect_names_expr(to, reads, bound);
+            collect_names_block(body, reads, bound);
+        }
+        Stmt::ForEach {
+            name,
+            pattern,
+            iter,
+            body,
+            ..
+        } => {
+            bound.push(name.clone());
+            if let Some(pattern) = pattern {
+                bound.extend(pattern.binding_names());
+            }
+            collect_names_expr(iter, reads, bound);
+            collect_names_block(body, reads, bound);
+        }
+        Stmt::Expr(e) => collect_names_expr(e, reads, bound),
+        _ => {}
+    }
+}
+
 impl Ctx {
+    /// Copy types, mirroring the checker: scalars, shared
+    /// references, and aggregates of Copy fields/payloads.
+    /// Anything unprovable (String, List, class, generic,
+    /// unknown named) is non-Copy.
+    fn is_copy_ty(&self, ty: &TypeExpr, seen: &mut HashSet<String>) -> bool {
+        match ty {
+            TypeExpr::Named(n, _) => {
+                if is_scalar(ty) || matches!(n.as_str(), "Unit" | "Float16") {
+                    return true;
+                }
+                // Classes are heap handles; a recursive type
+                // is treated as non-Copy (conservative).
+                if self.classes.contains(n) || !seen.insert(n.clone()) {
+                    return false;
+                }
+                if let Some(fields) = self.structs.get(n) {
+                    return fields.iter().all(|(_, t)| self.is_copy_ty(t, seen));
+                }
+                if let Some((_, variants)) = self.enums.get(n) {
+                    return variants
+                        .iter()
+                        .all(|(_, ts)| ts.iter().all(|t| self.is_copy_ty(t, seen)));
+                }
+                false
+            }
+            TypeExpr::Ref(false, _, _) => true,
+            TypeExpr::Ref(true, _, _) => false,
+            TypeExpr::Option(inner, _) => self.is_copy_ty(inner, seen),
+            TypeExpr::Result(a, b, _) => {
+                self.is_copy_ty(a, seen) && self.is_copy_ty(b, seen)
+            }
+            TypeExpr::Tuple(elems, _) => elems.iter().all(|t| self.is_copy_ty(t, seen)),
+            _ => false,
+        }
+    }
+
+    /// Mark the innermost binding `name` moved if its type is
+    /// known non-Copy. Unknown-typed bindings render as `?`
+    /// without touching the value, so they need no marking.
+    fn mark_moved(&self, scope: &mut [Vec<VarInfo>], name: &str) {
+        for frame in scope.iter_mut().rev() {
+            for var in frame.iter_mut().rev() {
+                if var.name == name {
+                    if let Some(ty) = &var.ty {
+                        if !self.is_copy_ty(ty, &mut HashSet::new()) {
+                            var.moved = true;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn mark_revived(&self, scope: &mut [Vec<VarInfo>], name: &str) {
+        for frame in scope.iter_mut().rev() {
+            for var in frame.iter_mut().rev() {
+                if var.name == name {
+                    var.moved = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Scan an expression evaluated in a by-value position:
+    /// non-Copy bindings it consumes are marked moved.
+    fn scan_moves_expr(&self, e: &Expr, scope: &mut Vec<Vec<VarInfo>>) {
+        match &e.kind {
+            ExprKind::Name(n) => self.mark_moved(scope, n),
+            // Borrows and borrowed operands do not move their
+            // root; subexpressions that are not places still
+            // evaluate (and can move) normally.
+            ExprKind::Unary(_, inner) => self.scan_moves_borrowed(inner, scope),
+            ExprKind::Binary(_, a, b) => {
+                self.scan_moves_borrowed(a, scope);
+                self.scan_moves_borrowed(b, scope);
+            }
+            ExprKind::Field(base, _) => {
+                // Extracting a non-Copy field by value moves
+                // the root binding; a Copy field does not.
+                let field_ty = self.infer(e, scope);
+                if let (Some(root), Some(ty)) = (place_root(e), field_ty) {
+                    let root_is_ref = self
+                        .lookup(scope, root)
+                        .and_then(|v| v.ty.clone())
+                        .is_some_and(|t| matches!(t, TypeExpr::Ref(_, _, _)));
+                    if !root_is_ref && !self.is_copy_ty(&ty, &mut HashSet::new()) {
+                        let root = root.to_string();
+                        self.mark_moved(scope, &root);
+                    }
+                }
+                self.scan_moves_borrowed(base, scope);
+            }
+            // Indexing clones/copies the element out; the
+            // container binding stays alive.
+            ExprKind::Index(base, index) => {
+                self.scan_moves_borrowed(base, scope);
+                self.scan_moves_expr(index, scope);
+            }
+            ExprKind::Call(callee, args) => self.scan_moves_call(callee, args, scope),
+            ExprKind::GenericCall(name, _, args) => {
+                self.scan_moves_named_call(name, args, scope)
+            }
+            ExprKind::StructLit(_, fields) => {
+                for (_, value, _) in fields {
+                    self.scan_moves_expr(value, scope);
+                }
+            }
+            ExprKind::ListLit(items) | ExprKind::TupleLit(items) | ExprKind::SpreadList(items) => {
+                for item in items {
+                    self.scan_moves_expr(item, scope);
+                }
+            }
+            ExprKind::Try(inner)
+            | ExprKind::Await(inner)
+            | ExprKind::Yield(inner)
+            | ExprKind::YieldFrom(inner)
+            | ExprKind::NamedArg(_, inner)
+            | ExprKind::Spread(inner) => self.scan_moves_expr(inner, scope),
+            ExprKind::Lambda { params, body, .. }
+            | ExprKind::AsyncLambda { params, body, .. } => {
+                // Creating a closure moves its non-Copy
+                // captures out of the enclosing scope.
+                let mut reads = Vec::new();
+                let mut bound: Vec<String> = params.iter().map(|(n, _, _)| n.clone()).collect();
+                collect_names_expr(body, &mut reads, &mut bound);
+                // Mark every read that resolves to an outer
+                // binding, even if the body also binds the
+                // same name later: over-marking only hides a
+                // local, under-marking breaks compilation.
+                for name in reads {
+                    self.mark_moved(scope, &name);
+                }
+            }
+            ExprKind::Match(scrut, arms) | ExprKind::When(scrut, arms) => {
+                self.scan_moves_expr(scrut, scope);
+                let before = snapshot_moved(scope);
+                let mut merged: Option<Vec<Vec<bool>>> = None;
+                for arm in arms {
+                    restore_moved(scope, &before);
+                    if let Some(guard) = &arm.guard {
+                        self.scan_moves_expr(guard, scope);
+                    }
+                    match &arm.body {
+                        ArmBody::Expr(body) => self.scan_moves_expr(body, scope),
+                        ArmBody::Block(block) => self.scan_moves_block(block, scope),
+                    }
+                    let end = snapshot_moved(scope);
+                    merged = Some(match merged {
+                        None => end,
+                        Some(prev) => {
+                            let mut probe = scope.clone();
+                            merge_moved(&mut probe, &prev, &end);
+                            snapshot_moved(&probe)
+                        }
+                    });
+                }
+                if let Some(merged) = merged {
+                    restore_moved(scope, &merged);
+                }
+            }
+            ExprKind::If(cond, then, els) => {
+                self.scan_moves_expr(cond, scope);
+                let before = snapshot_moved(scope);
+                self.scan_moves_block(then, scope);
+                let then_end = snapshot_moved(scope);
+                restore_moved(scope, &before);
+                self.scan_moves_block(els, scope);
+                let else_end = snapshot_moved(scope);
+                merge_moved(scope, &then_end, &else_end);
+            }
+            ExprKind::Block(block) => self.scan_moves_block(block, scope),
+            ExprKind::Guard { cond, els } => {
+                self.scan_moves_expr(cond, scope);
+                // The else block diverges; its moves do not
+                // reach the code after the guard.
+                let before = snapshot_moved(scope);
+                self.scan_moves_block(els, scope);
+                restore_moved(scope, &before);
+            }
+            ExprKind::Coalesce(a, b) => {
+                self.scan_moves_expr(a, scope);
+                self.scan_moves_expr(b, scope);
+            }
+            ExprKind::SafeNav(inner, _, args) => {
+                self.scan_moves_borrowed(inner, scope);
+                if let Some(args) = args {
+                    for arg in args {
+                        self.scan_moves_expr(arg, scope);
+                    }
+                }
+            }
+            ExprKind::Interp(segs) => {
+                for seg in segs {
+                    if let InterpSeg::Expr(inner) = seg {
+                        self.scan_moves_borrowed(inner, scope);
+                    }
+                }
+            }
+            ExprKind::MacroCall(_, args) => {
+                for arg in args {
+                    self.scan_moves_expr(arg, scope);
+                }
+            }
+            // A defer runs at scope exit; its uses do not move
+            // bindings for the statements in between.
+            ExprKind::Defer(_) | ExprKind::DeferExpr(_) => {}
+            _ => {}
+        }
+    }
+
+    /// Scan an expression in a borrowed position (reference,
+    /// field/index/method base, operator operand): its root
+    /// binding is not moved, but nested calls etc. still run.
+    fn scan_moves_borrowed(&self, e: &Expr, scope: &mut Vec<Vec<VarInfo>>) {
+        match &e.kind {
+            ExprKind::Name(_) => {}
+            ExprKind::Field(base, _) => self.scan_moves_borrowed(base, scope),
+            ExprKind::Index(base, index) => {
+                self.scan_moves_borrowed(base, scope);
+                self.scan_moves_expr(index, scope);
+            }
+            ExprKind::Unary(UnOp::Ref | UnOp::RefMut, inner) => {
+                self.scan_moves_borrowed(inner, scope)
+            }
+            _ => self.scan_moves_expr(e, scope),
+        }
+    }
+
+    fn scan_moves_call(&self, callee: &Expr, args: &[Expr], scope: &mut Vec<Vec<VarInfo>>) {
+        match &callee.kind {
+            ExprKind::Name(name) => self.scan_moves_named_call(name, args, scope),
+            ExprKind::Field(receiver, method) => {
+                if self.owned_self_methods.contains(method) {
+                    self.scan_moves_expr(receiver, scope);
+                } else {
+                    self.scan_moves_borrowed(receiver, scope);
+                }
+                for arg in args {
+                    self.scan_moves_expr(arg, scope);
+                }
+            }
+            _ => {
+                self.scan_moves_borrowed(callee, scope);
+                for arg in args {
+                    self.scan_moves_expr(arg, scope);
+                }
+            }
+        }
+    }
+
+    fn scan_moves_named_call(&self, name: &str, args: &[Expr], scope: &mut Vec<Vec<VarInfo>>) {
+        // Printing/rendering builtins borrow their argument.
+        if matches!(
+            name,
+            "print" | "println" | "eprint" | "eprintln" | "to_string" | "debug_render"
+        ) {
+            for arg in args {
+                self.scan_moves_borrowed(arg, scope);
+            }
+            return;
+        }
+        match self.fns.get(name) {
+            Some((params, _, _)) => {
+                for (i, arg) in args.iter().enumerate() {
+                    match params.get(i) {
+                        // A reference parameter reborrows: the
+                        // caller's binding stays alive.
+                        Some(TypeExpr::Ref(_, _, _)) => self.scan_moves_borrowed(arg, scope),
+                        _ => self.scan_moves_expr(arg, scope),
+                    }
+                }
+            }
+            // Unknown callee (builtin/std): assume by-value.
+            None => {
+                for arg in args {
+                    self.scan_moves_expr(arg, scope);
+                }
+            }
+        }
+    }
+
+    fn scan_moves_block(&self, block: &Block, scope: &mut Vec<Vec<VarInfo>>) {
+        for stmt in &block.stmts {
+            self.scan_moves_stmt(stmt, scope);
+        }
+        if let Some(tail) = &block.tail {
+            self.scan_moves_expr(tail, scope);
+        }
+    }
+
+    fn scan_moves_stmt(&self, stmt: &Stmt, scope: &mut Vec<Vec<VarInfo>>) {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+                self.scan_moves_expr(value, scope)
+            }
+            Stmt::Assign {
+                place,
+                value,
+                compound,
+                ..
+            } => {
+                self.scan_moves_expr(value, scope);
+                // Index/field places borrow their root (the
+                // index expression itself still evaluates).
+                if let ExprKind::Index(base, index) = &place.kind {
+                    self.scan_moves_borrowed(base, scope);
+                    self.scan_moves_expr(index, scope);
+                }
+                if compound.is_none() {
+                    // Plain assignment to a binding revives it.
+                    if let ExprKind::Name(name) = &place.kind {
+                        self.mark_revived(scope, name);
+                    }
+                }
+            }
+            Stmt::Return(value, _) => {
+                if let Some(value) = value {
+                    self.scan_moves_expr(value, scope);
+                }
+            }
+            Stmt::If { cond, then, els, .. } => {
+                self.scan_moves_expr(cond, scope);
+                let before = snapshot_moved(scope);
+                self.scan_moves_block(then, scope);
+                let then_end = snapshot_moved(scope);
+                restore_moved(scope, &before);
+                if let Some(els) = els {
+                    match &**els {
+                        StmtOrBlock::Block(block) => self.scan_moves_block(block, scope),
+                        StmtOrBlock::If(inner) => self.scan_moves_stmt(inner, scope),
+                    }
+                }
+                let else_end = snapshot_moved(scope);
+                merge_moved(scope, &then_end, &else_end);
+            }
+            Stmt::While { cond, body, .. } => {
+                // The body may run zero times or many: merge
+                // the entry state with the body-end state.
+                let before = snapshot_moved(scope);
+                self.scan_moves_expr(cond, scope);
+                self.scan_moves_block(body, scope);
+                let end = snapshot_moved(scope);
+                merge_moved(scope, &before, &end);
+            }
+            Stmt::For { from, to, body, .. } => {
+                self.scan_moves_expr(from, scope);
+                self.scan_moves_expr(to, scope);
+                let before = snapshot_moved(scope);
+                self.scan_moves_block(body, scope);
+                let end = snapshot_moved(scope);
+                merge_moved(scope, &before, &end);
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                self.scan_moves_borrowed(iter, scope);
+                let before = snapshot_moved(scope);
+                self.scan_moves_block(body, scope);
+                let end = snapshot_moved(scope);
+                merge_moved(scope, &before, &end);
+            }
+            Stmt::Expr(e) => self.scan_moves_expr(e, scope),
+            Stmt::LocalFn(decl) => {
+                let mut reads = Vec::new();
+                let mut bound: Vec<String> =
+                    decl.params.iter().map(|(n, _, _)| n.clone()).collect();
+                collect_names_block(&decl.body, &mut reads, &mut bound);
+                for name in reads {
+                    self.mark_moved(scope, &name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Pre-mark bindings a loop body moves, so the snapshot
+    /// at the top of the body is also valid on later
+    /// iterations (the checker checks the body twice).
+    /// Reassignment inside the body revives a binding for the
+    /// statements after it.
+    fn premark_loop_moves(&self, cond: Option<&Expr>, body: &Block, scope: &mut Vec<Vec<VarInfo>>) {
+        let mut probe = scope.clone();
+        if let Some(cond) = cond {
+            self.scan_moves_expr(cond, &mut probe);
+        }
+        self.scan_moves_block(body, &mut probe);
+        let end = snapshot_moved(&probe);
+        let before = snapshot_moved(scope);
+        merge_moved(scope, &before, &end);
+    }
+
     /// Mutable scalar/String locals and parameters, plus
     /// (closure11) scalar/String fields of mutable struct
     /// locals as `name.field` entries, recursing into nested
@@ -1912,7 +2168,7 @@ impl Ctx {
         }
         let mut out: Vec<VarInfo> = Vec::new();
         for var in visible_vars(scope) {
-            if !var.mutable || var.moved {
+            if !var.mutable {
                 continue;
             }
             if is_settable_ty(&var.ty) {
@@ -2037,11 +2293,13 @@ impl Ctx {
             stmts.extend(self.wait_stmts(span, &settable));
             stmts.push(self.unlock_stmt(span));
             stmts.push(self.instrument_stmt(stmt, fn_name, file_idx, scope));
-            // Closure68-a: bindings this statement moved
-            // out of render as `<moved>` from the next
-            // snapshot on (apply before pushing a new
-            // binding of the same name).
-            self.apply_stmt_moves(stmt, scope);
+            // Bindings this statement moves are gone from the
+            // next statement's snapshot (and `set` list);
+            // plain reassignment revives a binding. Scanned
+            // before the `let` binding below is pushed, so an
+            // initializer moving an outer binding marks that
+            // outer binding, not the new one.
+            self.scan_moves_stmt(stmt, scope);
             // The binding a `let` introduces is visible from the
             // next statement on.
             match stmt {
@@ -2123,10 +2381,17 @@ impl Ctx {
                 then,
                 els,
                 span,
-            } => Stmt::If {
-                cond: self.instrument_expr(cond, fn_name, file_idx, scope),
-                then: self.instrument_block(then, fn_name, file_idx, scope),
-                els: els.as_ref().map(|e| {
+            } => {
+                let cond_i = self.instrument_expr(cond, fn_name, file_idx, scope);
+                self.scan_moves_expr(cond, scope);
+                // Each branch starts from the same moved
+                // state; the state after the `if` merges both
+                // branch ends (moved on either path is moved).
+                let before = snapshot_moved(scope);
+                let then = self.instrument_block(then, fn_name, file_idx, scope);
+                let then_end = snapshot_moved(scope);
+                restore_moved(scope, &before);
+                let els = els.as_ref().map(|e| {
                     Box::new(match &**e {
                         StmtOrBlock::Block(b) => {
                             StmtOrBlock::Block(self.instrument_block(b, fn_name, file_idx, scope))
@@ -2147,9 +2412,16 @@ impl Ctx {
                             StmtOrBlock::Block(done)
                         }
                     })
-                }),
-                span: *span,
-            },
+                });
+                let else_end = snapshot_moved(scope);
+                merge_moved(scope, &then_end, &else_end);
+                Stmt::If {
+                    cond: cond_i,
+                    then,
+                    els,
+                    span: *span,
+                }
+            }
             Stmt::While {
                 cond,
                 body,
@@ -2157,16 +2429,22 @@ impl Ctx {
                 label,
                 ..
             } => {
-                // Closure68-a: bindings the condition
-                // moves are `<moved>` in body snapshots.
-                let saved_moved = self.mark_expr_moves(cond, scope);
+                let before = snapshot_moved(scope);
+                let cond_i = self.instrument_expr(cond, fn_name, file_idx, scope);
+                self.scan_moves_expr(cond, scope);
+                // Bindings the body moves are already gone at
+                // the top of later iterations.
+                self.premark_loop_moves(Some(cond), body, scope);
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
-                Self::restore_moved(scope, saved_moved);
+                let end = snapshot_moved(scope);
+                // Zero iterations are possible: merge entry
+                // state with body-end state.
+                merge_moved(scope, &before, &end);
                 Stmt::While {
                     is_loop: false,
                     invariants: Vec::new(),
                     variant: None,
-                    cond: self.instrument_expr(cond, fn_name, file_idx, scope),
+                    cond: cond_i,
                     body,
                     span: *span,
                     label: label.clone(),
@@ -2182,6 +2460,11 @@ impl Ctx {
                 label,
                 ..
             } => {
+                let from_i = self.instrument_expr(from, fn_name, file_idx, scope);
+                self.scan_moves_expr(from, scope);
+                let to_i = self.instrument_expr(to, fn_name, file_idx, scope);
+                self.scan_moves_expr(to, scope);
+                let before = snapshot_moved(scope);
                 scope.push(vec![VarInfo {
                     name: name.clone(),
                     ty: Some(named("Int", *span)),
@@ -2189,15 +2472,18 @@ impl Ctx {
                     place: None,
                     moved: false,
                 }]);
+                self.premark_loop_moves(None, body, scope);
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
                 scope.pop();
+                let end = snapshot_moved(scope);
+                merge_moved(scope, &before, &end);
                 Stmt::For {
                     invariants: Vec::new(),
                     variant: None,
                     name: name.clone(),
                     span: *span,
-                    from: self.instrument_expr(from, fn_name, file_idx, scope),
-                    to: self.instrument_expr(to, fn_name, file_idx, scope),
+                    from: from_i,
+                    to: to_i,
                     inclusive: *inclusive,
                     body,
                     label: label.clone(),
@@ -2220,7 +2506,9 @@ impl Ctx {
                     },
                     _ => None,
                 };
-                let iter = self.instrument_expr(iter, fn_name, file_idx, scope);
+                let iter_i = self.instrument_expr(iter, fn_name, file_idx, scope);
+                self.scan_moves_borrowed(iter, scope);
+                let before = snapshot_moved(scope);
                 // Closure63-a: snapshot the pattern's
                 // bindings, typed from the element type
                 // like a match arm's, not the synthetic
@@ -2245,21 +2533,19 @@ impl Ctx {
                         moved: false,
                     }],
                 };
-                // Closure68-a: the iterable moves into
-                // the loop; body snapshots must not
-                // borrow it.
-                let saved_moved = self.mark_expr_moves(&iter, scope);
                 scope.push(frame);
+                self.premark_loop_moves(None, body, scope);
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
                 scope.pop();
-                Self::restore_moved(scope, saved_moved);
+                let end = snapshot_moved(scope);
+                merge_moved(scope, &before, &end);
                 Stmt::ForEach {
                     invariants: Vec::new(),
                     variant: None,
                     name: name.clone(),
                     pattern: pattern.clone(),
                     span: *span,
-                    iter,
+                    iter: iter_i,
                     body,
                     label: label.clone(),
                 }
@@ -2386,14 +2672,16 @@ impl Ctx {
                 // arm pause affects the body, not the guard
                 // decision already made.
                 let scrut_ty = self.infer(scrut, scope);
-                // Closure68-a: the scrutinee value moves
-                // into the arm bindings, so snapshots
-                // inside an arm must not borrow the
-                // scrutinee binding again.
-                let saved_moved = self.mark_expr_moves(scrut, scope);
-                let scrut = self.instrument_expr(scrut, fn_name, file_idx, scope);
+                let scrut_i = self.instrument_expr(scrut, fn_name, file_idx, scope);
+                // The scrutinee is consumed by the match:
+                // arm snapshots must not render it, and each
+                // arm starts from the same moved state.
+                self.scan_moves_expr(scrut, scope);
+                let before_arms = snapshot_moved(scope);
+                let mut merged_arms: Option<Vec<Vec<bool>>> = None;
                 let mut new_arms = Vec::new();
                 for arm in arms {
+                    restore_moved(scope, &before_arms);
                     let debug = self.mode == Mode::Debug;
                     let mut seen: Vec<String> = Vec::new();
                     let mut frame: Vec<VarInfo> = Vec::new();
@@ -2422,7 +2710,11 @@ impl Ctx {
                             span: arm.span,
                             mutable: true,
                             ty: var.ty.clone(),
-                            value: name_expr(arm.span, &var.name),
+                            value: shadow_copy_expr(
+                                arm.span,
+                                name_expr(arm.span, &var.name),
+                                &var.ty,
+                            ),
                         })
                         .collect();
                     scope.push(frame);
@@ -2430,6 +2722,9 @@ impl Ctx {
                         .guard
                         .as_ref()
                         .map(|g| self.instrument_expr(g, fn_name, file_idx, scope));
+                    if let Some(g) = &arm.guard {
+                        self.scan_moves_expr(g, scope);
+                    }
                     let body = match &arm.body {
                         ArmBody::Block(block) => {
                             let mut inner = self.instrument_block(block, fn_name, file_idx, scope);
@@ -2452,6 +2747,15 @@ impl Ctx {
                         }
                     };
                     scope.pop();
+                    let arm_end = snapshot_moved(scope);
+                    merged_arms = Some(match merged_arms {
+                        None => arm_end,
+                        Some(prev) => {
+                            let mut probe = scope.clone();
+                            merge_moved(&mut probe, &prev, &arm_end);
+                            snapshot_moved(&probe)
+                        }
+                    });
                     new_arms.push(Arm {
                         pattern: arm.pattern.clone(),
                         guard,
@@ -2459,8 +2763,10 @@ impl Ctx {
                         span: arm.span,
                     });
                 }
-                Self::restore_moved(scope, saved_moved);
-                ExprKind::Match(Box::new(scrut), new_arms)
+                if let Some(merged) = merged_arms {
+                    restore_moved(scope, &merged);
+                }
+                ExprKind::Match(Box::new(scrut_i), new_arms)
             }
             ExprKind::Lambda { params, ret, body } => {
                 // Captured outer variables are readable in
@@ -2474,6 +2780,30 @@ impl Ctx {
                 for frame in scope.iter_mut() {
                     for var in frame.iter_mut() {
                         var.mutable = false;
+                    }
+                }
+                // Captures are alive inside the closure; moves
+                // inside its body do not persist outside it
+                // (the capture move at creation is applied by
+                // the enclosing statement's scan).
+                let saved_moved = snapshot_moved(scope);
+                // Only bindings the closure body actually
+                // reads may appear in its snapshots: rendering
+                // any other outer binding inside the closure
+                // would capture (and move) it at creation,
+                // even though the original program never
+                // captures it and may use it afterwards.
+                {
+                    let mut reads = Vec::new();
+                    let mut bound: Vec<String> =
+                        params.iter().map(|(n, _, _)| n.clone()).collect();
+                    collect_names_expr(body, &mut reads, &mut bound);
+                    for frame in scope.iter_mut() {
+                        for var in frame.iter_mut() {
+                            if !reads.contains(&var.name) || bound.contains(&var.name) {
+                                var.moved = true;
+                            }
+                        }
                     }
                 }
                 // Closure12: in debug mode closure parameters
@@ -2513,7 +2843,11 @@ impl Ctx {
                         span,
                         mutable: true,
                         ty: var.ty.clone(),
-                        value: name_expr(span, &format!("{}param_{}", self.prefix, var.name)),
+                        value: shadow_copy_expr(
+                            span,
+                            name_expr(span, &format!("{}param_{}", self.prefix, var.name)),
+                            &var.ty,
+                        ),
                     })
                     .collect();
                 let new_body = match &body.kind {
@@ -2544,6 +2878,7 @@ impl Ctx {
                         var.mutable = *mutable;
                     }
                 }
+                restore_moved(scope, &saved_moved);
                 ExprKind::Lambda {
                     params: params
                         .iter()
@@ -2562,11 +2897,18 @@ impl Ctx {
             ExprKind::Block(block) => {
                 ExprKind::Block(self.instrument_block(block, fn_name, file_idx, scope))
             }
-            ExprKind::If(cond, then, els) => ExprKind::If(
-                Box::new(self.instrument_expr(cond, fn_name, file_idx, scope)),
-                self.instrument_block(then, fn_name, file_idx, scope),
-                self.instrument_block(els, fn_name, file_idx, scope),
-            ),
+            ExprKind::If(cond, then, els) => {
+                let cond_i = self.instrument_expr(cond, fn_name, file_idx, scope);
+                self.scan_moves_expr(cond, scope);
+                let before = snapshot_moved(scope);
+                let then = self.instrument_block(then, fn_name, file_idx, scope);
+                let then_end = snapshot_moved(scope);
+                restore_moved(scope, &before);
+                let els = self.instrument_block(els, fn_name, file_idx, scope);
+                let else_end = snapshot_moved(scope);
+                merge_moved(scope, &then_end, &else_end);
+                ExprKind::If(Box::new(cond_i), then, els)
+            }
             ExprKind::Call(callee, args) => ExprKind::Call(
                 Box::new(self.instrument_expr(callee, fn_name, file_idx, scope)),
                 args.iter()
@@ -3502,11 +3844,13 @@ pub fn instrument(
         prefix = format!("__yev_dbg{n}_");
         n += 1;
     }
-    let mut fns: HashMap<String, (Vec<TypeExpr>, TypeExpr, bool, bool)> = HashMap::new();
+    let mut fns: HashMap<String, (Vec<TypeExpr>, TypeExpr, bool)> = HashMap::new();
     let mut structs: HashMap<String, Vec<(String, TypeExpr)>> = HashMap::new();
     let mut generic_structs: HashMap<String, (Vec<String>, Vec<(String, TypeExpr)>)> =
         HashMap::new();
     let mut enums: HashMap<String, (Vec<String>, Vec<(String, Vec<TypeExpr>)>)> = HashMap::new();
+    let mut classes: HashSet<String> = HashSet::new();
+    let mut owned_self_methods: HashSet<String> = HashSet::new();
     for item in &prog.items {
         match item {
             Item::Fn(f) => {
@@ -3516,7 +3860,6 @@ pub fn instrument(
                         f.params.iter().map(|(_, t, _)| t.clone()).collect(),
                         f.ret.clone(),
                         !f.type_params.is_empty(),
-                        f.is_async,
                     ),
                 );
             }
@@ -3547,6 +3890,14 @@ pub fn instrument(
             // fields are not flattened here; debug_render
             // still renders the whole object concretely).
             Item::Class(c) if c.type_params.is_empty() => {
+                classes.insert(c.name.clone());
+                for method in &c.methods {
+                    if method.decl.params.iter().any(|(name, ty, _)| {
+                        name == "self" && !matches!(ty, TypeExpr::Ref(_, _, _))
+                    }) {
+                        owned_self_methods.insert(method.decl.name.clone());
+                    }
+                }
                 structs.entry(c.name.clone()).or_insert_with(|| {
                     c.fields
                         .iter()
@@ -3556,6 +3907,14 @@ pub fn instrument(
                 });
             }
             Item::Class(c) => {
+                classes.insert(c.name.clone());
+                for method in &c.methods {
+                    if method.decl.params.iter().any(|(name, ty, _)| {
+                        name == "self" && !matches!(ty, TypeExpr::Ref(_, _, _))
+                    }) {
+                        owned_self_methods.insert(method.decl.name.clone());
+                    }
+                }
                 generic_structs.entry(c.name.clone()).or_insert_with(|| {
                     (
                         c.type_params.iter().map(|(n, _)| n.clone()).collect(),
@@ -3566,6 +3925,20 @@ pub fn instrument(
                             .collect(),
                     )
                 });
+            }
+            Item::Impl(impl_decl) => {
+                for method in &impl_decl.methods {
+                    if method.params.iter().any(|(name, ty, _)| {
+                        name == "self" && !matches!(ty, TypeExpr::Ref(_, _, _))
+                    }) {
+                        owned_self_methods.insert(method.name.clone());
+                    }
+                }
+            }
+            // A plain class desugars to struct + impl plus
+            // this marker; it is still a heap handle.
+            Item::Const(decl) if decl.name.starts_with("$class$") => {
+                classes.insert(decl.name["$class$".len()..].to_string());
             }
             Item::Enum(e) => {
                 enums.insert(
@@ -3582,48 +3955,6 @@ pub fn instrument(
             _ => {}
         }
     }
-    let mut methods: HashMap<(String, String), bool> = HashMap::new();
-    for item in &prog.items {
-        let (owner, decls): (
-            Option<String>,
-            Vec<(&String, &Vec<(String, TypeExpr, Span)>)>,
-        ) = match item {
-            Item::Impl(impl_decl) => (
-                Some(impl_decl.type_name.clone()),
-                impl_decl
-                    .methods
-                    .iter()
-                    .map(|m| (&m.name, &m.params))
-                    .collect(),
-            ),
-            Item::Class(class_decl) => (
-                Some(class_decl.name.clone()),
-                class_decl
-                    .methods
-                    .iter()
-                    .map(|m| (&m.decl.name, &m.decl.params))
-                    .collect(),
-            ),
-            Item::Trait(trait_decl) => (
-                Some(trait_decl.name.clone()),
-                trait_decl
-                    .methods
-                    .iter()
-                    .map(|m| (&m.name, &m.params))
-                    .collect(),
-            ),
-            _ => (None, Vec::new()),
-        };
-        if let Some(owner) = owner {
-            let owner = owner_base(&owner);
-            for (name, params) in decls {
-                let owned_self = params.first().is_some_and(|(name, ty, _)| {
-                    name == "self" && !matches!(ty, TypeExpr::Ref(..))
-                });
-                methods.insert((owner.clone(), name.clone()), owned_self);
-            }
-        }
-    }
     let mut ctx = Ctx {
         prefix: prefix.clone(),
         mode,
@@ -3632,10 +3963,11 @@ pub fn instrument(
         structs,
         generic_structs,
         enums,
+        classes,
+        owned_self_methods,
         lines: Vec::new(),
         settable: HashMap::new(),
         generic_params: HashSet::new(),
-        methods,
     };
     let mut items: Vec<Item> = Vec::new();
     let mut traced = Vec::new();
@@ -3900,13 +4232,17 @@ pub fn instrument(
                             span: f.span,
                             mutable: true,
                             ty: var.ty.clone(),
-                            value: name_expr(
+                            value: shadow_copy_expr(
                                 f.span,
-                                &if *shadow == Shadow::SelfCopy {
-                                    "self".to_string()
-                                } else {
-                                    format!("{prefix}param_{}", var.name)
-                                },
+                                name_expr(
+                                    f.span,
+                                    &if *shadow == Shadow::SelfCopy {
+                                        "self".to_string()
+                                    } else {
+                                        format!("{prefix}param_{}", var.name)
+                                    },
+                                ),
+                                &var.ty,
                             ),
                         })
                         .collect();
@@ -4127,7 +4463,11 @@ pub fn instrument(
                         span,
                         mutable: true,
                         ty: var.ty.clone(),
-                        value: name_expr(span, &format!("{prefix}param_{}", var.name)),
+                        value: shadow_copy_expr(
+                            span,
+                            name_expr(span, &format!("{prefix}param_{}", var.name)),
+                            &var.ty,
+                        ),
                     })
                     .collect();
                 stmts.push(ctx.lock_stmt(span));
@@ -4269,7 +4609,11 @@ pub fn instrument(
                     span,
                     mutable: true,
                     ty: var.ty.clone(),
-                    value: name_expr(span, &format!("{prefix}param_{}", var.name)),
+                    value: shadow_copy_expr(
+                        span,
+                        name_expr(span, &format!("{prefix}param_{}", var.name)),
+                        &var.ty,
+                    ),
                 })
                 .collect()
         };
@@ -5974,6 +6318,7 @@ impl DapJson {
 struct DapParser<'a> {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -5982,6 +6327,7 @@ impl DapParser<'_> {
         let mut parser = DapParser {
             chars: text.chars().collect(),
             pos: 0,
+            depth: 0,
             _marker: std::marker::PhantomData,
         };
         let value = parser.value()?;
@@ -5998,6 +6344,15 @@ impl DapParser<'_> {
         }
     }
     fn value(&mut self) -> Option<DapJson> {
+        if self.depth >= 64 {
+            return None;
+        }
+        self.depth += 1;
+        let result = self.value_inner();
+        self.depth -= 1;
+        result
+    }
+    fn value_inner(&mut self) -> Option<DapJson> {
         self.ws();
         match *self.chars.get(self.pos)? {
             '{' => {
@@ -6161,6 +6516,9 @@ fn dap_read_message(reader: &mut impl BufRead) -> Option<String> {
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => return None,
             Ok(_) => {}
+        }
+        if line.len() > 8192 {
+            return None;
         }
         let line = line.trim_end();
         if line.is_empty() {

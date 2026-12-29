@@ -1,0 +1,16 @@
+// Runnable example for std/emoji.yev (see docs/std/emoji.md).
+// Build and run: yevc run examples/std/emoji.yev
+// Expected stdout:
+// fire=true
+// drawn=true
+// stripped-len=6
+import "../../std/emoji.yev";
+
+fn main() -> Int {
+    println("fire=" + to_string(emoji_has(128293)));
+    var canvas = gfx_canvas_new(64, 64, 0);
+    println("drawn=" + to_string(
+        emoji_draw(&mut canvas, 128293, 32, 32, 48)));
+    println("stripped-len=" + to_string(emoji_strip(&"hello 🔥").len()));
+    return 0;
+}

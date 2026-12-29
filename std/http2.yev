@@ -251,7 +251,58 @@ fn http2_read_u32(data: &String, at: Int) -> Int {
         | (data.byte_at(at + 2) << 8) | data.byte_at(at + 3);
 }
 fn http2_clone_string(s: &String) -> String {
-    return s.slice(0, s.len());
+    return http2_byte_slice(&s, 0, s.len());
+}
+
+// Byte-safe slice for wire data. String.slice traps when a
+// bound falls inside a multi-byte UTF-8 sequence, which
+// arbitrary HPACK/frame bytes routinely do (a Huffman-coded
+// header block is not UTF-8); strings here are byte strings,
+// so slicing must be by byte. Fast path when both bounds are
+// character boundaries (bound 0/len, or the byte at the bound
+// is not a UTF-8 continuation byte 128..191); otherwise the
+// non-boundary edge bytes are copied one by one and the
+// boundary-aligned middle is sliced in one piece.
+fn http2_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn http2_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if http2_slice_boundary(data, lo)
+        && http2_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !http2_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !http2_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return http2_join(&pieces);
 }
 
 // ---- header fields ----
@@ -668,10 +719,10 @@ fn http2_hpack_decode_string(data: &String,
             error: "truncated HPACK string"
         };
     }
-    let raw = data.slice(start, start + length.value);
+    let raw = http2_byte_slice(&data, start, start + length.value);
     if !huffman {
         return Http2HpackString {
-            ok: true, data: raw.slice(0, raw.len()),
+            ok: true, data: http2_byte_slice(&raw, 0, raw.len()),
             consumed: length.consumed + length.value,
             error: ""
         };
@@ -1174,7 +1225,7 @@ fn http2_frame_decode(data: &String,
         complete: true, ok: true,
         frame_type: frame_type, flags: flags,
         stream_id: stream_id,
-        payload: data.slice(9, 9 + length),
+        payload: http2_byte_slice(&data, 9, 9 + length),
         consumed: 9 + length, error_code: 0, error: ""
     };
 }
@@ -1252,9 +1303,9 @@ fn http2_ping_payload(data: &String) -> String {
     // Caller guarantees exactly 8 bytes (checked in
     // http2_conn_send_ping); pad/truncate defensively here
     // so a frame built from this is never malformed.
-    var out = data.slice(0, data.len());
+    var out = http2_byte_slice(&data, 0, data.len());
     if out.len() > 8 {
-        out = out.slice(0, 8);
+        out = http2_byte_slice(&out, 0, 8);
     }
     while out.len() < 8 {
         out += byte_string(0);
@@ -1285,7 +1336,7 @@ fn http2_parse_goaway(payload: &String) -> Http2Goaway {
         last_stream_id: http2_read_u32(payload, 0)
             & HTTP2_MAX_WINDOW,
         error_code: http2_read_u32(payload, 4),
-        debug: payload.slice(8, payload.len()),
+        debug: http2_byte_slice(&payload, 8, payload.len()),
         error: ""
     };
 }
@@ -1362,8 +1413,7 @@ fn http2_parse_push_promise(payload: &String,
         ok: true,
         promised_stream_id: http2_read_u32(payload, at)
             & HTTP2_MAX_WINDOW,
-        fragment: payload.slice(at + 4,
-            payload.len() - pad),
+        fragment: http2_byte_slice(&payload, at + 4, payload.len() - pad),
         error: ""
     };
 }
@@ -1734,7 +1784,7 @@ fn http2_parse_priority_field(value: &String)
             && value.byte_at(end) != 44 {
             end = end + 1;
         }
-        let part = value.slice(i, end);
+        let part = http2_byte_slice(&value, i, end);
         // Trim trailing whitespace of the part.
         var plen = part.len();
         while plen > 0
@@ -1742,7 +1792,7 @@ fn http2_parse_priority_field(value: &String)
                 || part.byte_at(plen - 1) == 9) {
             plen = plen - 1;
         }
-        let item = part.slice(0, plen);
+        let item = http2_byte_slice(&part, 0, plen);
         if &item == &"i" {
             incremental = true;
             present = true;
@@ -2106,7 +2156,7 @@ fn http2_conn_fail(conn: &mut Http2Conn, code: Int,
         if !conn.goaway_sent {
             var debug = http2_clone_string(message);
             if debug.len() > 1024 {
-                debug = debug.slice(0, 1024);
+                debug = http2_byte_slice(&debug, 0, 1024);
             }
             http2_conn_send_frame(conn, HTTP2_FRAME_GOAWAY,
                 0, 0,
@@ -2312,7 +2362,7 @@ fn http2_conn_send_header_block(conn: &mut Http2Conn,
             HTTP2_FRAME_CONTINUATION
         };
         if !http2_conn_send_frame(conn, frame_type, flags,
-                stream_id, &block.slice(at, at + take)) {
+                stream_id, &http2_byte_slice(&block, at, at + take)) {
             return false;
         }
         at = at + take;
@@ -2610,7 +2660,7 @@ fn http2_conn_send_data(conn: &mut Http2Conn,
         }
         if !http2_conn_send_frame(conn, HTTP2_FRAME_DATA,
                 flags, stream_id,
-                &data.slice(sent, sent + take)) {
+                &http2_byte_slice(&data, sent, sent + take)) {
             return http2_clone_string(&conn.error);
         }
         conn.conn_send_window = conn.conn_send_window - take;
@@ -3155,8 +3205,7 @@ fn http2_conn_process_data(conn: &mut Http2Conn,
         - payload_len;
     conn.streams[at].recv_window =
         conn.streams[at].recv_window - payload_len;
-    let data = frame.payload.slice(data_start,
-        payload_len - pad);
+    let data = http2_byte_slice(&frame.payload, data_start, payload_len - pad);
     let end_stream = (frame.flags
         & HTTP2_FLAG_END_STREAM) != 0;
     if !conn.streams[at].recv_headers {
@@ -3203,7 +3252,7 @@ fn http2_conn_process_data(conn: &mut Http2Conn,
         }
     }
     var event = http2_event(HTTP2_EVENT_DATA, stream_id);
-    event.data = data.slice(0, data.len());
+    event.data = http2_byte_slice(&data, 0, data.len());
     event.end_stream = end_stream;
     http2_conn_queue_event(conn, event);
     http2_conn_replenish(conn, stream_id, payload_len,
@@ -3331,8 +3380,7 @@ fn http2_conn_process_settings(conn: &mut Http2Conn,
             &problem);
     }
     var event = http2_event(HTTP2_EVENT_SETTINGS, 0);
-    event.data = frame.payload.slice(0,
-        frame.payload.len());
+    event.data = http2_byte_slice(&frame.payload, 0, frame.payload.len());
     http2_conn_queue_event(conn, event);
     return true;
 }
@@ -3403,8 +3451,7 @@ fn http2_conn_pump_mode(conn: &mut Http2Conn,
         frame = http2_frame_decode(&conn.buffer,
             conn.config.max_frame_size);
     }
-    conn.buffer = conn.buffer.slice(frame.consumed,
-        conn.buffer.len());
+    conn.buffer = http2_byte_slice(&conn.buffer, frame.consumed, conn.buffer.len());
     if !frame.ok {
         http2_conn_fail(conn, frame.error_code,
             &frame.error);
@@ -3436,7 +3483,7 @@ fn http2_conn_pump_mode(conn: &mut Http2Conn,
         } else if (frame.flags & HTTP2_FLAG_ACK) != 0 {
             var event = http2_event(
                 HTTP2_EVENT_PING_ACK, 0);
-            event.data = frame.payload.slice(0, 8);
+            event.data = http2_byte_slice(&frame.payload, 0, 8);
             http2_conn_queue_event(conn, event);
         } else {
             http2_conn_send_frame(conn, HTTP2_FRAME_PING,
@@ -3674,8 +3721,7 @@ fn http2_conn_pump_mode(conn: &mut Http2Conn,
         } else {
             let target = http2_read_u32(&frame.payload, 0)
                 & HTTP2_MAX_WINDOW;
-            let field = frame.payload.slice(4,
-                frame.payload.len());
+            let field = http2_byte_slice(&frame.payload, 4, frame.payload.len());
             if target == 0 {
                 alive = http2_conn_fail(conn,
                     HTTP2_PROTOCOL_ERROR,
@@ -3687,7 +3733,7 @@ fn http2_conn_pump_mode(conn: &mut Http2Conn,
                     parsed.urgency, parsed.incremental);
                 var event = http2_event(
                     HTTP2_EVENT_PRIORITY_UPDATE, target);
-                event.data = field.slice(0, field.len());
+                event.data = http2_byte_slice(&field, 0, field.len());
                 http2_conn_queue_event(conn, event);
             }
         }
@@ -3759,7 +3805,7 @@ fn http2_conn_pump_mode(conn: &mut Http2Conn,
                     bad_code = HTTP2_FRAME_SIZE_ERROR;
                 } else {
                     let parsed = http2_parse_priority(
-                        &frame.payload.slice(at, at + 5));
+                        &http2_byte_slice(&frame.payload, at, at + 5));
                     has_priority = true;
                     dep = parsed.dependency;
                     weight = parsed.weight;
@@ -3771,8 +3817,7 @@ fn http2_conn_pump_mode(conn: &mut Http2Conn,
                 alive = http2_conn_fail(conn, bad_code,
                     &bad);
             } else {
-                let fragment = frame.payload.slice(at,
-                    frame.payload.len() - pad);
+                let fragment = http2_byte_slice(&frame.payload, at, frame.payload.len() - pad);
                 let end_stream = (frame.flags
                     & HTTP2_FLAG_END_STREAM) != 0;
                 if (frame.flags
@@ -3813,8 +3858,7 @@ fn http2_conn_pump_mode(conn: &mut Http2Conn,
                 HTTP2_PROTOCOL_ERROR,
                 &"CONTINUATION on the wrong stream");
         } else {
-            conn.frag_data += frame.payload.slice(0,
-                frame.payload.len());
+            conn.frag_data += http2_byte_slice(&frame.payload, 0, frame.payload.len());
             if conn.frag_data.len()
                     > conn.config.max_header_block_size {
                 alive = http2_conn_fail(conn,
@@ -3987,14 +4031,13 @@ fn http2_server_finish_accept(conn: &mut Http2Conn)
         }
         conn.buffer += chunk;
     }
-    if &conn.buffer.slice(0, HTTP2_PREFACE.len())
+    if &http2_byte_slice(&conn.buffer, 0, HTTP2_PREFACE.len())
             != &HTTP2_PREFACE {
         http2_conn_fail(conn, HTTP2_PROTOCOL_ERROR,
             &"invalid HTTP/2 client preface");
         return "invalid HTTP/2 client preface";
     }
-    conn.buffer = conn.buffer.slice(HTTP2_PREFACE.len(),
-        conn.buffer.len());
+    conn.buffer = http2_byte_slice(&conn.buffer, HTTP2_PREFACE.len(), conn.buffer.len());
     return http2_conn_wait_settings(conn);
 }
 // Accept one h2c connection on an accepted socket.
@@ -4246,7 +4289,7 @@ fn http2_client_try_send_body(conn: &mut Http2Conn,
         flags = HTTP2_FLAG_END_STREAM;
     }
     if !http2_conn_send_frame(conn, HTTP2_FRAME_DATA,
-            flags, stream_id, &data.slice(0, take)) {
+            flags, stream_id, &http2_byte_slice(&data, 0, take)) {
         return Result::Err(
             http2_clone_string(&conn.error));
     }
@@ -5656,8 +5699,7 @@ fn http2_conn_send_data_prioritized(conn: &mut Http2Conn,
                         && offsets[i] == 0)) {
                 let failure = http2_conn_send_data(conn,
                     chunks[i].stream_id,
-                    &chunks[i].data.slice(offsets[i],
-                        chunks[i].data.len()),
+                    &http2_byte_slice(&chunks[i].data, offsets[i], chunks[i].data.len()),
                     chunks[i].end_stream);
                 if failure.len() > 0 { return failure; }
                 offsets[i] = chunks[i].data.len();
@@ -5682,8 +5724,7 @@ fn http2_conn_send_data_prioritized(conn: &mut Http2Conn,
                     >= chunks[i].data.len();
                 let failure = http2_conn_send_data(conn,
                     chunks[i].stream_id,
-                    &chunks[i].data.slice(offsets[i],
-                        offsets[i] + take),
+                    &http2_byte_slice(&chunks[i].data, offsets[i], offsets[i] + take),
                     last && chunks[i].end_stream);
                 if failure.len() > 0 { return failure; }
                 offsets[i] = offsets[i] + take;
@@ -5869,11 +5910,11 @@ fn http2_conn_send_push_promise(conn: &mut Http2Conn,
             http2_conn_send_frame(conn,
                 HTTP2_FRAME_PUSH_PROMISE, flags, parent_id,
                 &http2_push_promise_payload(promised_id,
-                    &block.slice(at, at + take)))
+                    &http2_byte_slice(&block, at, at + take)))
         } else {
             http2_conn_send_frame(conn,
                 HTTP2_FRAME_CONTINUATION, flags, parent_id,
-                &block.slice(at, at + take))
+                &http2_byte_slice(&block, at, at + take))
         };
         if !sent_ok {
             return Http2OpenResult {
@@ -6069,7 +6110,7 @@ fn http2_trim(s: &String) -> String {
             || s.byte_at(hi - 1) == 9) {
         hi = hi - 1;
     }
-    return s.slice(lo, hi);
+    return http2_byte_slice(&s, lo, hi);
 }
 fn http2_parse_alt_svc(value: &String) -> Http2AltSvc {
     // Entries are comma-separated; find the first h2/h2c.
@@ -6083,7 +6124,7 @@ fn http2_parse_alt_svc(value: &String) -> Http2AltSvc {
             if b == 44 && !quoted { break; }
             end = end + 1;
         }
-        let entry = http2_trim(&value.slice(start, end));
+        let entry = http2_trim(&http2_byte_slice(&value, start, end));
         let parsed = http2_parse_alt_svc_entry(&entry);
         if parsed.ok
             && (&parsed.protocol == &"h2"
@@ -6117,9 +6158,8 @@ fn http2_parse_alt_svc_entry(entry: &String)
     }
     if eq <= 0 { return http2_alt_svc_bad(); }
     let protocol = http2_lower_ascii(&http2_trim(
-        &entry.slice(0, eq)));
-    var rest = http2_trim(&entry.slice(eq + 1,
-        entry.len()));
+        &http2_byte_slice(&entry, 0, eq)));
+    var rest = http2_trim(&http2_byte_slice(&entry, eq + 1, entry.len()));
     if rest.len() < 2 || rest.byte_at(0) != 34 {
         return http2_alt_svc_bad();
     }
@@ -6129,8 +6169,8 @@ fn http2_parse_alt_svc_entry(entry: &String)
         close = close + 1;
     }
     if close >= rest.len() { return http2_alt_svc_bad(); }
-    let authority = rest.slice(1, close);
-    let params = rest.slice(close + 1, rest.len());
+    let authority = http2_byte_slice(&rest, 1, close);
+    let params = http2_byte_slice(&rest, close + 1, rest.len());
     // authority is host:port or :port (same host).
     var colon = 0 - 1;
     i = authority.len() - 1;
@@ -6139,9 +6179,8 @@ fn http2_parse_alt_svc_entry(entry: &String)
         i = i - 1;
     }
     if colon < 0 { return http2_alt_svc_bad(); }
-    let host = authority.slice(0, colon);
-    let port_text = authority.slice(colon + 1,
-        authority.len());
+    let host = http2_byte_slice(&authority, 0, colon);
+    let port_text = http2_byte_slice(&authority, colon + 1, authority.len());
     if port_text.len() == 0 { return http2_alt_svc_bad(); }
     var port = 0;
     i = 0;
@@ -6163,10 +6202,9 @@ fn http2_parse_alt_svc_entry(entry: &String)
             && params.byte_at(seg_end) != 59 {
             seg_end = seg_end + 1;
         }
-        let segment = http2_trim(&params.slice(at,
-            seg_end));
+        let segment = http2_trim(&http2_byte_slice(&params, at, seg_end));
         if segment.len() > 3
-            && &segment.slice(0, 3) == &"ma=" {
+            && &http2_byte_slice(&segment, 0, 3) == &"ma=" {
             var value = 0;
             var valid = true;
             var j = 3;
@@ -6199,12 +6237,10 @@ fn http2_san_matches(host: &String, san: &String)
     if pattern.len() > 2
         && pattern.byte_at(0) == 42
         && pattern.byte_at(1) == 46 {
-        let suffix = pattern.slice(1, pattern.len());
+        let suffix = http2_byte_slice(&pattern, 1, pattern.len());
         if h.len() > suffix.len()
-            && &h.slice(h.len() - suffix.len(),
-                h.len()) == &suffix {
-            let label = h.slice(0,
-                h.len() - suffix.len());
+            && &http2_byte_slice(&h, h.len() - suffix.len(), h.len()) == &suffix {
+            let label = http2_byte_slice(&h, 0, h.len() - suffix.len());
             var i = 0;
             while i < label.len() {
                 if label.byte_at(i) == 46 {
@@ -6360,22 +6396,22 @@ fn http2_parse_http1_head(data: &String)
             error: "incomplete HTTP/1.1 head"
         };
     }
-    let head = data.slice(0, head_end);
-    let leftover = data.slice(head_end + 4, data.len());
+    let head = http2_byte_slice(&data, 0, head_end);
+    let leftover = http2_byte_slice(&data, head_end + 4, data.len());
     var lines: List<String> = [];
     var start = 0;
     var i = 0;
     while i + 1 < head.len() {
         if head.byte_at(i) == 13
             && head.byte_at(i + 1) == 10 {
-            lines.push(head.slice(start, i));
+            lines.push(http2_byte_slice(&head, start, i));
             i = i + 2;
             start = i;
         } else {
             i = i + 1;
         }
     }
-    lines.push(head.slice(start, head.len()));
+    lines.push(http2_byte_slice(&head, start, head.len()));
     if lines.len() == 0 || lines[0].len() == 0 {
         return Http2Http1Head {
             ok: false, first_line: "", names: [],
@@ -6405,9 +6441,8 @@ fn http2_parse_http1_head(data: &String)
             };
         }
         names.push(http2_lower_ascii(&http2_trim(
-            &line.slice(0, colon))));
-        values.push(http2_trim(&line.slice(colon + 1,
-            line.len())));
+            &http2_byte_slice(&line, 0, colon))));
+        values.push(http2_trim(&http2_byte_slice(&line, colon + 1, line.len())));
         i = i + 1;
     }
     return Http2Http1Head {
@@ -6439,7 +6474,7 @@ fn http2_header_has_token(value: &String,
             && lower.byte_at(end) != 44 {
             end = end + 1;
         }
-        if &http2_trim(&lower.slice(start, end)) == token {
+        if &http2_trim(&http2_byte_slice(&lower, start, end)) == token {
             return true;
         }
         if end >= lower.len() { return false; }
@@ -6514,7 +6549,7 @@ fn http2_client_connect_upgrade(host: &String,
         }
     };
     let status_ok = head.first_line.len() >= 12
-        && &head.first_line.slice(9, 12) == &"101";
+        && &http2_byte_slice(&head.first_line, 9, 12) == &"101";
     if !status_ok
         || !http2_header_has_token(
             &http2_http1_header(&head, &"upgrade"),
@@ -6569,7 +6604,7 @@ fn http2_server_accept_upgrade(fd: Int,
     while i <= head.first_line.len() {
         if i == head.first_line.len()
             || head.first_line.byte_at(i) == 32 {
-            parts.push(head.first_line.slice(start, i));
+            parts.push(http2_byte_slice(&head.first_line, start, i));
             start = i + 1;
         }
         i = i + 1;

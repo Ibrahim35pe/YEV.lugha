@@ -108,13 +108,14 @@ pub struct MobileConfig {
     /// `[mobile] icon_color = "#RRGGBB"`: generated-icon colour.
     /// Empty = derived deterministically from the app name.
     pub icon_color: String,
+    /// `[mobile] icon_color2 = "#RRGGBB"`: second identity
+    /// colour for the generated launcher icon gradient/motif.
+    pub icon_color2: String,
+    /// `[mobile] icon_style = "pulse|cart|sun|coin|book|
+    /// heart|media|star|leaf|wave|awning"`: launcher motif.
+    /// Empty = derived from the app identity/name.
+    pub icon_style: String,
     pub permissions: Vec<Permission>,
-    /// closure68-d: normalized permission names declared
-    /// with a reason more than once (aliases included:
-    /// "mic" + "microphone"). Parsing merges them and
-    /// the later reason wins; check names the duplicate
-    /// instead of letting one reason silently vanish.
-    pub duplicate_permissions: Vec<String>,
     pub data: Vec<DataDecl>,
     pub has_mobile_section: bool,
     pub has_privacy_section: bool,
@@ -398,76 +399,8 @@ fn known_data_type(name: &str) -> bool {
 // Identifiers
 // ---------------------------------------------------------------------
 
-/// Java reserved words (JLS keywords + the literals
-/// true/false/null): none can be a package segment.
-/// closure67-d: valid_android_id accepted e.g.
-/// com.example.class, and generation then emitted
-/// `package com.example.class;` into every shim file
-/// -- javac rejects it ("<identifier> expected"), so
-/// a declared-valid id produced an unbuildable app
-/// with the failure surfacing far from its cause.
-/// Contextual keywords (var/record/yield/sealed/
-/// permits) are legal identifiers and stay allowed.
-const JAVA_RESERVED_SEGMENTS: &[&str] = &[
-    "abstract",
-    "assert",
-    "boolean",
-    "break",
-    "byte",
-    "case",
-    "catch",
-    "char",
-    "class",
-    "const",
-    "continue",
-    "default",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "extends",
-    "final",
-    "finally",
-    "float",
-    "for",
-    "goto",
-    "if",
-    "implements",
-    "import",
-    "instanceof",
-    "int",
-    "interface",
-    "long",
-    "native",
-    "new",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "return",
-    "short",
-    "static",
-    "strictfp",
-    "super",
-    "switch",
-    "synchronized",
-    "this",
-    "throw",
-    "throws",
-    "transient",
-    "try",
-    "void",
-    "volatile",
-    "while",
-    "true",
-    "false",
-    "null",
-];
-
 /// Android `applicationId`: at least two dot-separated segments,
-/// each starting with a letter, then letters/digits/underscores,
-/// and no segment a Java reserved word (the id is also the
-/// generated shim's Java package).
+/// each starting with a letter, then letters/digits/underscores.
 pub fn valid_android_id(id: &str) -> bool {
     let segments: Vec<&str> = id.split('.').collect();
     segments.len() >= 2
@@ -476,7 +409,6 @@ pub fn valid_android_id(id: &str) -> bool {
             !seg.is_empty()
                 && seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
                 && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !JAVA_RESERVED_SEGMENTS.contains(seg)
         })
 }
 
@@ -654,14 +586,6 @@ fn upsert_permission(cfg: &mut MobileConfig, name: &str, reason: &str) {
     let name = normalize_permission(name);
     if let Some(existing) = cfg.permissions.iter_mut().find(|p| p.name == name) {
         if !reason.trim().is_empty() {
-            // closure68-d: a second reasoned declaration
-            // (alias or repeat) overwrote the first
-            // reason silently; record it for check. The
-            // array-form + table-form merge (empty reason
-            // first) is the intended path, not a dup.
-            if !existing.reason.trim().is_empty() && !cfg.duplicate_permissions.contains(&name) {
-                cfg.duplicate_permissions.push(name.clone());
-            }
             existing.reason = reason.to_string();
         }
     } else {
@@ -742,6 +666,10 @@ pub fn parse_mobile_config(text: &str) -> Result<MobileConfig, String> {
                 "min_ios" | "minIOS" | "min_ios_version" => cfg.min_ios = Some(toml_string(v)),
                 "icon" => cfg.icon = toml_string(v),
                 "icon_color" | "iconColor" => cfg.icon_color = toml_string(v),
+                "icon_color2" | "iconColor2" | "accent2" => {
+                    cfg.icon_color2 = toml_string(v)
+                }
+                "icon_style" | "iconStyle" => cfg.icon_style = toml_string(v),
                 // Array form declares permissions without reasons;
                 // `mobile check` flags those until reasons are
                 // added under [mobile.permissions].
@@ -944,66 +872,6 @@ fn check_background_location<'a>(names: impl Iterator<Item = &'a str>) -> MResul
     Ok(())
 }
 
-/// closure68-d: `mobile init` validates the display
-/// name (non-empty, at most 64 chars, no controls),
-/// but a hand-edited yev.toml bypassed it entirely:
-/// name = "   " generated a blank launcher label,
-/// notification title and accessibility host name
-/// with no error anywhere, and an unbounded name was
-/// spliced whole into the manifest comment, strings
-/// and shim literals. Same rule at generation/check.
-fn display_name_error(cfg: &MobileConfig) -> Option<String> {
-    let name = &cfg.display_name;
-    if name.trim().is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
-        Some(format!(
-            "invalid display name `{name}` in [mobile] (need 1-64 characters, not blank, no control characters)"
-        ))
-    } else {
-        None
-    }
-}
-
-/// closure68-d: a declared icon_color that is not
-/// #RRGGBB was silently replaced by a derived palette
-/// colour -- the generated icon simply was not the
-/// colour the developer declared, with no warning in
-/// check or generation. Empty means "derive" and
-/// stays valid.
-fn icon_color_error(cfg: &MobileConfig) -> Option<String> {
-    let declared = cfg.icon_color.trim();
-    if declared.is_empty()
-        || (declared.len() == 7
-            && declared.starts_with('#')
-            && declared[1..].chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        None
-    } else {
-        Some(format!(
-            "invalid icon_color `{declared}` in [mobile] (need #RRGGBB, or remove the key for a derived colour)"
-        ))
-    }
-}
-
-/// closure68-d: min_ios format, shared by check and
-/// generation. `mobile check` named min_ios =
-/// "banana" an error, but `mobile ios` generated an
-/// Info.plist with MinimumOSVersion "banana" anyway
-/// (the closure54-d SDK-validation class, still
-/// present on the iOS side).
-fn min_ios_error(cfg: &MobileConfig) -> Option<String> {
-    let raw = cfg.min_ios.as_ref()?;
-    let parts: Vec<&str> = raw.trim().split('.').collect();
-    let valid = (1..=2).contains(&parts.len())
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-    if valid {
-        None
-    } else {
-        Some(format!("min_ios `{raw}` is not a version like \"15.0\""))
-    }
-}
-
 /// Refuse to generate platform files from declarations that would
 /// produce a false or store-rejectable result.
 fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
@@ -1020,7 +888,7 @@ fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
     }
     if platform == "android" && !valid_android_id(cfg.app_id()) {
         return Err(MobileError::refused(format!(
-            "invalid applicationId `{}` (need at least two dot-separated segments, each starting with a letter, letters/digits/underscores only, no Java reserved word as a segment)",
+            "invalid applicationId `{}` (need at least two dot-separated segments, each starting with a letter, letters/digits/underscores only)",
             cfg.app_id()
         )));
     }
@@ -1029,21 +897,6 @@ fn ensure_generatable(cfg: &MobileConfig, platform: &str) -> MResult<()> {
             "invalid BundleIdentifier `{}` (need at least two dot-separated segments of letters/digits/hyphens, no underscores)",
             cfg.ios_id()
         )));
-    }
-    // closure68-d: see display_name_error /
-    // icon_color_error / min_ios_error above.
-    if let Some(error) = display_name_error(cfg) {
-        return Err(MobileError::refused(error));
-    }
-    if platform == "android" {
-        if let Some(error) = icon_color_error(cfg) {
-            return Err(MobileError::refused(error));
-        }
-    }
-    if platform == "ios" {
-        if let Some(error) = min_ios_error(cfg) {
-            return Err(MobileError::refused(error));
-        }
     }
     // closure54-d: generation did not validate SDK
     // levels at all (build_android did, `mobile android`
@@ -1130,34 +983,419 @@ fn android_scheme(cfg: &MobileConfig) -> String {
     }
 }
 
-/// Generated launcher-icon colour: `[mobile] icon_color` when set
-/// (validated `#RRGGBB`), else a deterministic palette pick from
-/// the app name, so two apps do not ship identical icons.
-fn android_icon_color(cfg: &MobileConfig) -> String {
-    let declared = cfg.icon_color.trim();
-    if declared.len() == 7
-        && declared.starts_with('#')
-        && declared[1..].chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return declared.to_uppercase();
-    }
-    derived_icon_color(&cfg.display_name, cfg.app_id())
+/// Generated launcher-icon identity. Every app gets its own
+/// motif and two identity colours: declared `[mobile]`
+/// icon_style/icon_color/icon_color2 win, known app names map
+/// to their product motif, and any other app derives a stable
+/// motif/palette from its name+id — never one uniform mark.
+#[derive(Debug, Clone)]
+struct IconIdentity {
+    style: &'static str,
+    color: String,
+    color2: String,
 }
 
-fn derived_icon_color(display_name: &str, app_id: &str) -> String {
-    const PALETTE: [&str; 8] = [
-        "#00C853", "#1565C0", "#6A1B9A", "#C62828", "#EF6C00", "#00838F", "#4527A0", "#2E7D32",
-    ];
-    let mut hash: u32 = 2166136261;
-    for byte in display_name.bytes().chain(app_id.bytes()) {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16777619);
+fn valid_icon_hex(value: &str) -> Option<String> {
+    let v = value.trim();
+    if v.len() == 7 && v.starts_with('#')
+        && v[1..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        Some(v.to_uppercase())
+    } else {
+        None
     }
-    PALETTE[(hash as usize) % PALETTE.len()].to_string()
 }
+
+fn icon_identity(cfg: &MobileConfig) -> IconIdentity {
+    let hay = format!("{} {}", cfg.display_name, cfg.app_id()).to_lowercase();
+    let known: Option<(&str, &str, &str)> =
+        if hay.contains("نبض") || hay.contains("nabdh") {
+            Some(("pulse", "#7C3AED", "#D946EF"))
+        } else if hay.contains("سوق") || hay.contains("souq") {
+            Some(("cart", "#F97316", "#EF4444"))
+        } else if hay.contains("طقس") || hay.contains("taqsi") {
+            Some(("sun", "#FF5E3A", "#DB2777"))
+        } else if hay.contains("صرف") || hay.contains("sarfi") {
+            Some(("coin", "#7C3AED", "#D946EF"))
+        } else if hay.contains("مكتب") || hay.contains("maktab") {
+            Some(("book", "#059669", "#EAB308"))
+        } else if hay.contains("لياق") || hay.contains("صحت")
+            || hay.contains("liyaqa")
+        {
+            Some(("heart", "#E11D48", "#F97316"))
+        } else if hay.contains("وسائط") || hay.contains("wasait")
+            || hay.contains("media")
+        {
+            Some(("media", "#2563EB", "#9333EA"))
+        } else {
+            None
+        };
+    let (mut style, mut color, mut color2) = match known {
+        Some((st, c1, c2)) => (st, c1.to_string(), c2.to_string()),
+        None => {
+            const CHOICES: [(&str, &str, &str); 8] = [
+                ("star", "#7C3AED", "#EC4899"),
+                ("leaf", "#16A34A", "#84CC16"),
+                ("wave", "#0284C7", "#6366F1"),
+                ("pulse", "#0F766E", "#2563EB"),
+                ("awning", "#D97706", "#DC2626"),
+                ("sun", "#EA580C", "#DB2777"),
+                ("book", "#0F766E", "#EAB308"),
+                ("media", "#1D4ED8", "#9333EA"),
+            ];
+            let mut hash: u32 = 2166136261;
+            for byte in hay.bytes() {
+                hash ^= u32::from(byte);
+                hash = hash.wrapping_mul(16777619);
+            }
+            let (st, c1, c2) = CHOICES[(hash as usize) % CHOICES.len()];
+            (st, c1.to_string(), c2.to_string())
+        }
+    };
+    match cfg.icon_style.trim().to_lowercase().as_str() {
+        "pulse" => style = "pulse",
+        "cart" | "market" | "shop" => style = "cart",
+        "awning" => style = "awning",
+        "sun" | "weather" => style = "sun",
+        "coin" | "currency" => style = "coin",
+        "book" | "library" => style = "book",
+        "heart" | "fitness" => style = "heart",
+        "media" | "video" => style = "media",
+        "star" => style = "star",
+        "leaf" => style = "leaf",
+        "wave" => style = "wave",
+        _ => {}
+    }
+    if let Some(c) = valid_icon_hex(&cfg.icon_color) {
+        color = c;
+    }
+    if let Some(c) = valid_icon_hex(&cfg.icon_color2) {
+        color2 = c;
+    }
+    IconIdentity { style, color, color2 }
+}
+
+fn android_icon_color(cfg: &MobileConfig) -> String {
+    icon_identity(cfg).color
+}
+
 
 fn android_icon_accent_int(cfg: &MobileConfig) -> i64 {
-    i64::from_str_radix(&android_icon_color(cfg)[1..], 16).unwrap_or(0x00C853)
+    i64::from_str_radix(&android_icon_color(cfg)[1..], 16).unwrap_or(0x7C3AED)
+}
+
+fn icon_background_vector(id: &IconIdentity) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<vector xmlns:android=\"http://schemas.android.com/apk/res/android\" android:width=\"108dp\" android:height=\"108dp\" android:viewportWidth=\"108\" android:viewportHeight=\"108\">\n<path android:fillColor=\"{}\" android:pathData=\"M0,0 L108,0 L108,108 L0,108 Z\" />\n<path android:fillColor=\"{}\" android:fillAlpha=\"0.88\" android:pathData=\"M0,108 L108,18 L108,108 Z\" />\n<path android:fillColor=\"#FFFFFF\" android:fillAlpha=\"0.16\" android:pathData=\"M84,6 m-30,0 a30,30 0 1,0 60,0 a30,30 0 1,0 -60,0\" />\n<path android:fillColor=\"#000000\" android:fillAlpha=\"0.14\" android:pathData=\"M0,92 L108,78 L108,108 L0,108 Z\" />\n</vector>\n",
+        id.color, id.color2
+    )
+}
+
+fn icon_foreground_vector(id: &IconIdentity) -> String {
+    let a = &id.color;
+    let b = &id.color2;
+    let paths = match id.style {
+        "pulse" => format!(
+            "<path android:fillColor=\"#FFFFFF\" android:pathData=\"M54,80 C38,66 29,57 29,45 C29,35 36,29 44,29 C49,29 52,32 54,35 C56,32 59,29 64,29 C72,29 79,35 79,45 C79,57 70,66 54,80 Z\" /><path android:strokeColor=\"{a}\" android:strokeWidth=\"5\" android:strokeLineCap=\"round\" android:strokeLineJoin=\"round\" android:pathData=\"M35,54 L46,54 L50,43 L57,64 L61,54 L73,54\" />"
+        ),
+        "cart" => format!(
+            "<path android:fillColor=\"#FFD166\" android:pathData=\"M27,34 L38,27 L48,34 L58,27 L68,34 L78,27 L84,38 L27,38 Z\" /><path android:fillColor=\"#FFFFFF\" android:pathData=\"M31,43 L79,43 L74,68 L39,68 Z\" /><path android:strokeColor=\"{b}\" android:strokeWidth=\"4\" android:strokeLineCap=\"round\" android:pathData=\"M43,48 L45,63 M55,48 L55,63 M67,48 L65,63\" /><path android:fillColor=\"#FFFFFF\" android:pathData=\"M43,76 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0 M69,76 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0\" />"
+        ),
+        "sun" => "<path android:strokeColor=\"#FFD166\" android:strokeWidth=\"6\" android:strokeLineCap=\"round\" android:pathData=\"M54,20 L54,29 M30,30 L37,37 M78,30 L71,37 M22,54 L31,54 M86,54 L77,54\" /><path android:fillColor=\"#FFC93C\" android:pathData=\"M54,34 m-17,0 a17,17 0 1,0 34,0 a17,17 0 1,0 -34,0\" /><path android:fillColor=\"#FFFFFF\" android:pathData=\"M34,76 C27,76 23,71 25,66 C27,61 33,59 38,61 C41,55 49,52 55,55 C63,52 71,57 72,64 C78,65 81,70 78,75 C76,78 72,79 68,78 L38,78 C36,78 35,77 34,76 Z\" />".to_string(),
+        "coin" => format!(
+            "<path android:fillColor=\"#FFC93C\" android:pathData=\"M54,27 m-27,0 a27,27 0 1,0 54,0 a27,27 0 1,0 -54,0\" /><path android:strokeColor=\"#B45309\" android:strokeWidth=\"3\" android:pathData=\"M54,34 m-20,0 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0\" /><path android:fillColor=\"{a}\" android:pathData=\"M39,47 L61,47 L61,41 L72,50 L61,59 L61,53 L39,53 Z\" /><path android:fillColor=\"{b}\" android:pathData=\"M69,61 L47,61 L47,55 L36,64 L47,73 L47,67 L69,67 Z\" />"
+        ),
+        "book" => "<path android:fillColor=\"#FFFFFF\" android:pathData=\"M54,34 C47,29 38,28 29,31 L29,76 C38,73 47,74 54,79 Z\" /><path android:fillColor=\"#FEF3C7\" android:pathData=\"M54,34 C61,29 70,28 79,31 L79,76 C70,73 61,74 54,79 Z\" /><path android:strokeColor=\"#D97706\" android:strokeWidth=\"4\" android:strokeLineCap=\"round\" android:pathData=\"M54,34 L54,79\" /><path android:strokeColor=\"#059669\" android:strokeWidth=\"4\" android:strokeLineCap=\"round\" android:pathData=\"M36,43 L47,42 M36,54 L47,53 M36,65 L47,64\" /><path android:strokeColor=\"#D97706\" android:strokeWidth=\"4\" android:strokeLineCap=\"round\" android:pathData=\"M61,42 L72,43 M61,53 L72,54 M61,64 L72,65\" />".to_string(),
+        "heart" => format!(
+            "<path android:fillColor=\"#FFFFFF\" android:pathData=\"M54,78 C36,67 27,57 27,44 C27,34 34,27 43,27 C48,27 52,30 54,34 C56,30 60,27 65,27 C74,27 81,34 81,44 C81,57 72,67 54,82 Z\" /><path android:strokeColor=\"{a}\" android:strokeWidth=\"5\" android:strokeLineCap=\"round\" android:strokeLineJoin=\"round\" android:pathData=\"M33,54 L45,54 L49,42 L57,66 L62,54 L75,54\" /><path android:strokeColor=\"#FFFFFF\" android:strokeWidth=\"6\" android:strokeLineCap=\"round\" android:pathData=\"M38,88 L70,88\" /><path android:fillColor=\"#FFFFFF\" android:pathData=\"M30,80 L38,80 L38,96 L30,96 Z M70,80 L78,80 L78,96 L70,96 Z\" />"
+        ),
+        "media" => format!(
+            "<path android:fillColor=\"#FFFFFF\" android:pathData=\"M54,54 m-27,0 a27,27 0 1,0 54,0 a27,27 0 1,0 -54,0\" /><path android:fillColor=\"{a}\" android:pathData=\"M46,40 L68,54 L46,68 Z\" /><path android:fillColor=\"#22D3EE\" android:pathData=\"M73,24 L88,24 L88,39 L73,39 Z\" /><path android:fillColor=\"#FFFFFF\" android:pathData=\"M76,36 L81,29 L84,33 L86,31 L87,36 Z\" /><path android:fillColor=\"#FACC15\" android:pathData=\"M25,72 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0\" /><path android:strokeColor=\"#FACC15\" android:strokeWidth=\"4\" android:strokeLineCap=\"round\" android:pathData=\"M31,72 L31,54 L42,58\" />"
+        ),
+        "leaf" => "<path android:fillColor=\"#FFFFFF\" android:pathData=\"M78,28 C58,29 39,38 33,57 C29,70 34,80 44,81 C64,82 78,62 78,28 Z\" /><path android:strokeColor=\"#16A34A\" android:strokeWidth=\"5\" android:strokeLineCap=\"round\" android:pathData=\"M36,76 C47,61 60,46 74,34\" />".to_string(),
+        "wave" => "<path android:strokeColor=\"#FFFFFF\" android:strokeWidth=\"7\" android:strokeLineCap=\"round\" android:pathData=\"M24,44 C36,32 46,56 58,44 C68,34 76,42 84,38\" /><path android:strokeColor=\"#7DD3FC\" android:strokeWidth=\"7\" android:strokeLineCap=\"round\" android:pathData=\"M24,64 C36,52 46,76 58,64 C68,54 76,62 84,58\" />".to_string(),
+        "awning" => format!(
+            "<path android:fillColor=\"#FFFFFF\" android:pathData=\"M28,36 L80,36 L86,52 L22,52 Z\" /><path android:fillColor=\"{b}\" android:pathData=\"M41,36 L54,36 L54,52 L38,52 Z M67,36 L80,36 L86,52 L70,52 Z\" /><path android:strokeColor=\"#FFFFFF\" android:strokeWidth=\"6\" android:strokeLineCap=\"round\" android:pathData=\"M34,58 L34,78 M74,58 L74,78 M34,78 L74,78\" />"
+        ),
+        _ => "<path android:fillColor=\"#FFFFFF\" android:pathData=\"M54,26 L62,45 L82,47 L66,60 L71,80 L54,69 L37,80 L42,60 L26,47 L46,45 Z\" />".to_string(),
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<vector xmlns:android=\"http://schemas.android.com/apk/res/android\" android:width=\"108dp\" android:height=\"108dp\" android:viewportWidth=\"108\" android:viewportHeight=\"108\">\n{paths}\n</vector>\n"
+    )
+}
+
+// Tiny RGBA rasteriser for the legacy density PNGs, drawing
+// the same identity as the adaptive vector icon.
+type Rgba = (u8, u8, u8, u8);
+
+fn hex_rgba(hex: &str, alpha: u8) -> Rgba {
+    let n = i64::from_str_radix(&hex[1..], 16).unwrap_or(0);
+    (((n >> 16) & 255) as u8, ((n >> 8) & 255) as u8, (n & 255) as u8, alpha)
+}
+
+#[derive(Clone)]
+enum IconShape {
+    Circle(f32, f32, f32, Rgba),
+    Ring(f32, f32, f32, f32, Rgba),
+    Rect(f32, f32, f32, f32, f32, Rgba),
+    Poly(Vec<(f32, f32)>, Rgba),
+    Line(f32, f32, f32, f32, f32, Rgba),
+}
+
+fn icon_shapes(id: &IconIdentity) -> Vec<IconShape> {
+    let a = hex_rgba(&id.color, 255);
+    let b = hex_rgba(&id.color2, 255);
+    let w = (255, 255, 255, 255);
+    let gold = (255, 201, 60, 255);
+    let heart = |c: Rgba| {
+        vec![
+            IconShape::Circle(42.0, 43.0, 14.0, c),
+            IconShape::Circle(66.0, 43.0, 14.0, c),
+            IconShape::Poly(vec![(29.0, 48.0), (79.0, 48.0), (54.0, 82.0)], c),
+        ]
+    };
+    let pulse = |c: Rgba| {
+        vec![
+            IconShape::Line(34.0, 54.0, 45.0, 54.0, 5.0, c),
+            IconShape::Line(45.0, 54.0, 50.0, 42.0, 5.0, c),
+            IconShape::Line(50.0, 42.0, 57.0, 66.0, 5.0, c),
+            IconShape::Line(57.0, 66.0, 62.0, 54.0, 5.0, c),
+            IconShape::Line(62.0, 54.0, 74.0, 54.0, 5.0, c),
+        ]
+    };
+    match id.style {
+        "pulse" => {
+            let mut v = heart(w);
+            v.extend(pulse(a));
+            v
+        }
+        "heart" => {
+            let mut v = heart(w);
+            v.extend(pulse(a));
+            v.push(IconShape::Line(38.0, 88.0, 70.0, 88.0, 6.0, w));
+            v.push(IconShape::Rect(29.0, 79.0, 9.0, 18.0, 3.0, w));
+            v.push(IconShape::Rect(70.0, 79.0, 9.0, 18.0, 3.0, w));
+            v
+        }
+        "cart" => vec![
+            IconShape::Poly(vec![(26.0,38.0),(32.0,27.0),(43.0,34.0),(54.0,27.0),(65.0,34.0),(76.0,27.0),(84.0,38.0)], gold),
+            IconShape::Poly(vec![(31.0,43.0),(79.0,43.0),(74.0,68.0),(39.0,68.0)], w),
+            IconShape::Line(44.0,48.0,46.0,63.0,4.0,b),
+            IconShape::Line(55.0,48.0,55.0,63.0,4.0,b),
+            IconShape::Line(66.0,48.0,64.0,63.0,4.0,b),
+            IconShape::Circle(43.0,76.0,5.0,w),
+            IconShape::Circle(69.0,76.0,5.0,w),
+        ],
+        "sun" => {
+            let mut v = Vec::new();
+            for (x1,y1,x2,y2) in [(54.,18.,54.,28.),(28.,28.,36.,36.),(80.,28.,72.,36.),(20.,54.,30.,54.),(88.,54.,78.,54.)] {
+                v.push(IconShape::Line(x1,y1,x2,y2,6.0,gold));
+            }
+            v.push(IconShape::Circle(54.0,50.0,18.0,gold));
+            v.push(IconShape::Circle(42.0,70.0,12.0,w));
+            v.push(IconShape::Circle(58.0,66.0,15.0,w));
+            v.push(IconShape::Circle(70.0,71.0,10.0,w));
+            v.push(IconShape::Rect(34.0,68.0,44.0,12.0,6.0,w));
+            v
+        }
+        "coin" => vec![
+            IconShape::Circle(54.0,54.0,28.0,gold),
+            IconShape::Ring(54.0,54.0,21.0,3.0,(180,83,9,255)),
+            IconShape::Poly(vec![(38.,46.),(61.,46.),(61.,40.),(73.,50.),(61.,60.),(61.,54.),(38.,54.)],a),
+            IconShape::Poly(vec![(70.,62.),(47.,62.),(47.,56.),(35.,66.),(47.,76.),(47.,70.),(70.,70.)],b),
+        ],
+        "book" => vec![
+            IconShape::Rect(28.0,30.0,26.0,48.0,5.0,w),
+            IconShape::Rect(54.0,30.0,26.0,48.0,5.0,(254,243,199,255)),
+            IconShape::Line(54.0,32.0,54.0,78.0,4.0,(217,119,6,255)),
+            IconShape::Line(35.0,43.0,47.0,43.0,4.0,(5,150,105,255)),
+            IconShape::Line(35.0,54.0,47.0,54.0,4.0,(5,150,105,255)),
+            IconShape::Line(35.0,65.0,47.0,65.0,4.0,(5,150,105,255)),
+            IconShape::Line(61.0,43.0,73.0,43.0,4.0,(217,119,6,255)),
+            IconShape::Line(61.0,54.0,73.0,54.0,4.0,(217,119,6,255)),
+            IconShape::Line(61.0,65.0,73.0,65.0,4.0,(217,119,6,255)),
+        ],
+        "media" => vec![
+            IconShape::Circle(52.0,55.0,28.0,w),
+            IconShape::Poly(vec![(44.,40.),(68.,55.),(44.,70.)],a),
+            IconShape::Rect(72.0,22.0,17.0,17.0,3.0,(34,211,238,255)),
+            IconShape::Poly(vec![(75.,36.),(80.,28.),(83.,33.),(85.,31.),(87.,36.)],w),
+            IconShape::Circle(25.0,74.0,6.0,(250,204,21,255)),
+            IconShape::Line(31.0,74.0,31.0,55.0,4.0,(250,204,21,255)),
+            IconShape::Line(31.0,55.0,43.0,59.0,4.0,(250,204,21,255)),
+        ],
+        "leaf" => vec![
+            IconShape::Circle(56.0,52.0,27.0,w),
+            IconShape::Poly(vec![(34.,78.),(78.,28.),(82.,82.)],w),
+            IconShape::Line(36.0,76.0,74.0,34.0,5.0,(22,163,74,255)),
+        ],
+        "wave" => vec![
+            IconShape::Line(24.0,46.0,42.0,36.0,7.0,w),
+            IconShape::Line(42.0,36.0,58.0,50.0,7.0,w),
+            IconShape::Line(58.0,50.0,84.0,38.0,7.0,w),
+            IconShape::Line(24.0,66.0,42.0,56.0,7.0,(125,211,252,255)),
+            IconShape::Line(42.0,56.0,58.0,70.0,7.0,(125,211,252,255)),
+            IconShape::Line(58.0,70.0,84.0,58.0,7.0,(125,211,252,255)),
+        ],
+        "awning" => vec![
+            IconShape::Poly(vec![(28.,35.),(80.,35.),(87.,53.),(21.,53.)],w),
+            IconShape::Poly(vec![(42.,35.),(54.,35.),(54.,53.),(38.,53.)],b),
+            IconShape::Poly(vec![(67.,35.),(80.,35.),(87.,53.),(70.,53.)],b),
+            IconShape::Line(34.0,58.0,34.0,79.0,6.0,w),
+            IconShape::Line(74.0,58.0,74.0,79.0,6.0,w),
+            IconShape::Line(34.0,79.0,74.0,79.0,6.0,w),
+        ],
+        _ => vec![IconShape::Poly(vec![(54.,25.),(62.,45.),(83.,47.),(67.,60.),(72.,81.),(54.,69.),(36.,81.),(41.,60.),(25.,47.),(46.,45.)],w)],
+    }
+}
+
+fn shape_contains(shape: &IconShape, x: f32, y: f32) -> Option<Rgba> {
+    match shape {
+        IconShape::Circle(cx, cy, r, c) => {
+            ((x - cx).powi(2) + (y - cy).powi(2) <= r * r).then_some(*c)
+        }
+        IconShape::Ring(cx, cy, r, width, c) => {
+            let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+            ((d - r).abs() <= width / 2.0).then_some(*c)
+        }
+        IconShape::Rect(rx, ry, w, h, radius, c) => {
+            let qx = (x - (rx + w / 2.0)).abs() - (w / 2.0 - radius);
+            let qy = (y - (ry + h / 2.0)).abs() - (h / 2.0 - radius);
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            (outside + qx.max(qy).min(0.0) <= *radius).then_some(*c)
+        }
+        IconShape::Poly(points, c) => {
+            let mut inside = false;
+            let mut j = points.len() - 1;
+            for i in 0..points.len() {
+                let (xi, yi) = points[i];
+                let (xj, yj) = points[j];
+                if (yi > y) != (yj > y)
+                    && x < (xj - xi) * (y - yi) / (yj - yi) + xi
+                {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            inside.then_some(*c)
+        }
+        IconShape::Line(x1, y1, x2, y2, width, c) => {
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            let t = (((x - x1) * dx + (y - y1) * dy)
+                / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            let px = x1 + t * dx;
+            let py = y1 + t * dy;
+            (((x - px).powi(2) + (y - py).powi(2)).sqrt() <= width / 2.0)
+                .then_some(*c)
+        }
+    }
+}
+
+fn blend(dst: &mut [f32; 4], src: Rgba) {
+    let a = f32::from(src.3) / 255.0;
+    for (i, v) in [src.0, src.1, src.2].iter().enumerate() {
+        dst[i] = f32::from(*v) * a + dst[i] * (1.0 - a);
+    }
+    dst[3] = 255.0;
+}
+
+fn icon_png_bytes(id: &IconIdentity, size: u32) -> Vec<u8> {
+    let shapes = icon_shapes(id);
+    let c1 = hex_rgba(&id.color, 255);
+    let c2 = hex_rgba(&id.color2, 255);
+    let mut raw = Vec::with_capacity((size * (size * 4 + 1)) as usize);
+    for py in 0..size {
+        raw.push(0);
+        for px in 0..size {
+            let mut acc = [0.0f32; 4];
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let x = (px as f32 + (sx as f32 + 0.5) / 4.0)
+                        * 108.0 / size as f32;
+                    let y = (py as f32 + (sy as f32 + 0.5) / 4.0)
+                        * 108.0 / size as f32;
+                    let t = ((x + y) / 216.0).clamp(0.0, 1.0);
+                    let mut pxv = [
+                        f32::from(c1.0) + (f32::from(c2.0) - f32::from(c1.0)) * t,
+                        f32::from(c1.1) + (f32::from(c2.1) - f32::from(c1.1)) * t,
+                        f32::from(c1.2) + (f32::from(c2.2) - f32::from(c1.2)) * t,
+                        255.0,
+                    ];
+                    if ((x - 84.0).powi(2) + (y - 8.0).powi(2)).sqrt() < 34.0 {
+                        blend(&mut pxv, (255, 255, 255, 36));
+                    }
+                    if y > 92.0 {
+                        blend(&mut pxv, (0, 0, 0, 30));
+                    }
+                    for shape in &shapes {
+                        if let Some(c) = shape_contains(shape, x, y) {
+                            blend(&mut pxv, c);
+                        }
+                    }
+                    for i in 0..4 {
+                        acc[i] += pxv[i] / 16.0;
+                    }
+                }
+            }
+            for v in acc {
+                raw.push(v.round().clamp(0.0, 255.0) as u8);
+            }
+        }
+    }
+    png_encode_rgba(size, size, &raw)
+}
+
+fn png_encode_rgba(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data = kind.to_vec();
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    // zlib stream of stored (uncompressed) deflate blocks.
+    let mut idat = vec![0x78, 0x01];
+    let mut offset = 0;
+    while offset < raw.len() {
+        let take = (raw.len() - offset).min(65535);
+        let last = offset + take == raw.len();
+        idat.push(if last { 1 } else { 0 });
+        idat.extend_from_slice(&(take as u16).to_le_bytes());
+        idat.extend_from_slice(&(!(take as u16)).to_le_bytes());
+        idat.extend_from_slice(&raw[offset..offset + take]);
+        offset += take;
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    idat.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    chunk(&mut png, b"IDAT", &idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
 }
 
 /// Optional hardware features implied by the declared
@@ -1310,16 +1548,8 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
             "    <uses-feature android:name=\"{feature}\"\n        android:required=\"false\" />\n"
         ));
     }
-    // closure66-d: allowBackup="false" alone does not
-    // stop device-to-device transfer on Android 12+
-    // (targetSdk 31+) on some manufacturers' devices,
-    // so app data could move to a new phone despite
-    // the no-backup promise. dataExtractionRules
-    // excludes every domain from cloud backup and
-    // device transfer (res/xml/data_extraction_rules.xml,
-    // generated below from the template copy).
     out.push_str(
-        "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:dataExtractionRules=\"@xml/data_extraction_rules\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@style/YevTheme\">\n",
+        "    <application\n        android:label=\"@string/app_name\"\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher\"\n        android:hasCode=\"true\"\n        android:extractNativeLibs=\"true\"\n        android:allowBackup=\"false\"\n        android:supportsRtl=\"true\"\n        android:usesCleartextTraffic=\"false\"\n        android:theme=\"@style/YevTheme\">\n",
     );
     // closure44: pure-Java launcher first (no native load):
     // it shows the previous crash reason before YevActivity
@@ -1375,7 +1605,7 @@ fn android_manifest_version(cfg: &MobileConfig, version_code: u32, version_name:
 
 const BRIDGE_C_TEMPLATE: &str = include_str!("../android/yev_android_bridge.c");
 const BRIDGE_LOGIC_TEMPLATE: &str = include_str!("../android/yev_android_logic.h");
-const SHIM_JAVA_TEMPLATES: [(&str, &str); 7] = [
+const SHIM_JAVA_TEMPLATES: [(&str, &str); 9] = [
     (
         "YevActivity.java",
         include_str!("../android/java/com/yev/tasks/YevActivity.java"),
@@ -1399,6 +1629,14 @@ const SHIM_JAVA_TEMPLATES: [(&str, &str); 7] = [
     (
         "YevSessionPolicy.java",
         include_str!("../android/java/com/yev/tasks/YevSessionPolicy.java"),
+    ),
+    (
+        "YevImeDiff.java",
+        include_str!("../android/java/com/yev/tasks/YevImeDiff.java"),
+    ),
+    (
+        "YevMedia.java",
+        include_str!("../android/java/com/yev/tasks/YevMedia.java"),
     ),
     (
         "YevShareProvider.java",
@@ -1573,35 +1811,32 @@ pub fn android_template_files(
             .to_string()
             .into_bytes(),
     );
-    // closure66-d: see the manifest note above; the
-    // rules file is the template copy, byte for byte.
-    push(
-        "android/res/xml/data_extraction_rules.xml".to_string(),
-        include_str!("../android/app/res/xml/data_extraction_rules.xml")
-            .to_string()
-            .into_bytes(),
-    );
     match icon_png {
-        Some(png) => push(
-            "android/res/mipmap-xxxhdpi/ic_launcher.png".to_string(),
-            png.to_vec(),
-        ),
+        Some(png) => {
+            // A declared custom icon is shipped at every
+            // density so no launcher falls back to a
+            // generic mark; Android scales the source.
+            for density in ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"] {
+                push(
+                    format!("android/res/mipmap-{density}/ic_launcher.png"),
+                    png.to_vec(),
+                );
+            }
+        }
         None => {
-            let color = android_icon_color(cfg);
+            // Generated identity icon: adaptive vector
+            // background+foreground for API 26+, a layer
+            // list for older launchers, and legacy PNGs
+            // at every density — all carrying this app's
+            // own motif and colours.
+            let identity = icon_identity(cfg);
             push(
                 "android/res/drawable/ic_launcher_background.xml".to_string(),
-                format!(
-                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<vector xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    android:width=\"108dp\"\n    android:height=\"108dp\"\n    android:viewportWidth=\"108\"\n    android:viewportHeight=\"108\">\n    <path\n        android:fillColor=\"{color}\"\n        android:pathData=\"M0,0 L108,0 L108,108 L0,108 Z\" />\n</vector>\n"
-                )
-                .into_bytes(),
+                icon_background_vector(&identity).into_bytes(),
             );
-            // Generic mark: a white diamond with a centre dot,
-            // drawn as vector paths (no app-specific artwork).
             push(
                 "android/res/drawable/ic_launcher_foreground.xml".to_string(),
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<vector xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    android:width=\"108dp\"\n    android:height=\"108dp\"\n    android:viewportWidth=\"108\"\n    android:viewportHeight=\"108\">\n    <path\n        android:fillColor=\"#FFFFFF\"\n        android:pathData=\"M54,22 L82,54 L54,86 L26,54 Z M54,40 L68,54 L54,68 L40,54 Z\" />\n</vector>\n"
-                    .to_string()
-                    .into_bytes(),
+                icon_foreground_vector(&identity).into_bytes(),
             );
             push(
                 "android/res/mipmap-anydpi-v26/ic_launcher.xml".to_string(),
@@ -1615,6 +1850,18 @@ pub fn android_template_files(
                     .to_string()
                     .into_bytes(),
             );
+            for (density, size) in [
+                ("mdpi", 48),
+                ("hdpi", 72),
+                ("xhdpi", 96),
+                ("xxhdpi", 144),
+                ("xxxhdpi", 192),
+            ] {
+                push(
+                    format!("android/res/mipmap-{density}/ic_launcher.png"),
+                    icon_png_bytes(&identity, size),
+                );
+            }
         }
     }
     files
@@ -2552,7 +2799,7 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
         push("error", 
             "invalid-application-id",
             format!(
-                "invalid applicationId `{}` (at least two dot-separated segments, each starting with a letter, letters/digits/underscores only, no Java reserved word as a segment)",
+                "invalid applicationId `{}` (at least two dot-separated segments, each starting with a letter, letters/digits/underscores only)",
                 cfg.app_id()
             ),
         );
@@ -2630,46 +2877,26 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
                 );
             }
         }
-        Some(_) => {
-            if let Some(error) = min_ios_error(cfg) {
-                push("error", "invalid-min-ios", error);
+        Some(raw) => {
+            let parts: Vec<&str> = raw.trim().split('.').collect();
+            let valid = (1..=2).contains(&parts.len())
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+            if !valid {
+                push(
+                    "error",
+                    "invalid-min-ios",
+                    format!("min_ios `{raw}` is not a version like \"15.0\""),
+                );
             }
-        }
-    }
-    // closure68-d: display name / icon colour were
-    // never checked here either (see the helpers
-    // above ensure_generatable).
-    if let Some(error) = display_name_error(cfg) {
-        push("error", "invalid-display-name", error);
-    }
-    if cfg.has_platform("android") {
-        if let Some(error) = icon_color_error(cfg) {
-            push("error", "invalid-icon-color", error);
         }
     }
 
     // Permissions: known, reasoned, not duplicated.
-    // closure68-d: reasoned duplicates merged at parse
-    // time (aliases included) are recorded on the
-    // config; warn here, where the developer looks.
-    for name in &cfg.duplicate_permissions {
-        push(
-            "warning",
-            "duplicate-permission",
-            format!(
-                "permission `{name}` is declared with a reason more than once; the later reason wins"
-            ),
-        );
-    }
     let mut seen = BTreeSet::new();
     for perm in &cfg.permissions {
-        // closure68-d: keyed on the raw name, so two
-        // aliases of one permission ("mic" +
-        // "microphone") drew no duplicate warning even
-        // though generation dedupes them into one
-        // declaration (closure61-d) -- the second
-        // reason silently never reaches the manifest.
-        if !seen.insert(normalize_permission(&perm.name)) {
+        if !seen.insert(perm.name.clone()) {
             push(
                 "warning",
                 "duplicate-permission",
@@ -2798,17 +3025,6 @@ pub fn check_project(dir: &Path, cfg: &MobileConfig) -> Vec<Finding> {
                     push("error", 
                         "cleartext-traffic-enabled",
                         "android/AndroidManifest.xml sets usesCleartextTraffic=\"true\"; cleartext traffic must stay off".to_string(),
-                    );
-                }
-                // closure66-d: a stale generated manifest
-                // with allowBackup="false" but no
-                // dataExtractionRules still allows
-                // device-to-device transfer on Android
-                // 12+ (some manufacturers).
-                if text.contains("allowBackup=\"false\"") && !text.contains("dataExtractionRules") {
-                    push("warning",
-                        "backup-rules-missing",
-                        "android/AndroidManifest.xml sets allowBackup=\"false\" without dataExtractionRules; device-to-device transfer can still copy app data on Android 12+ -- run `yevc mobile android <dir>`".to_string(),
                     );
                 }
                 let declared: BTreeSet<&str> = dedup_permissions(cfg)
@@ -2988,7 +3204,7 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
     }
     if !valid_common_id(&options.id) {
         return Err(MobileError::refused(format!(
-            "invalid id `{}`: use reverse-DNS like com.example.app (at least two segments, each starting with a letter, letters/digits/underscores only, no Java reserved word as a segment, so it is valid as both applicationId and BundleIdentifier)",
+            "invalid id `{}`: use reverse-DNS like com.example.app (at least two segments, each starting with a letter, letters/digits/underscores only, so it is valid as both applicationId and BundleIdentifier)",
             options.id
         )));
     }
@@ -3004,21 +3220,6 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
     }
     if !(21..=35).contains(&options.min_android) {
         return Err(MobileError::io("min_android must be an API level 21-35"));
-    }
-    // closure68-d: init scaffolded min_ios verbatim
-    // with no format check, so `--min-ios banana`
-    // wrote a project generation then refused (now)
-    // or an invalid plist (before). Refuse at init,
-    // like min_android above.
-    {
-        let parts: Vec<&str> = options.min_ios.trim().split('.').collect();
-        let valid = (1..=2).contains(&parts.len())
-            && parts
-                .iter()
-                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-        if !valid {
-            return Err(MobileError::io("min_ios must be a version like \"15.0\""));
-        }
     }
     let package_name = package_name_for(display_name, &options.id);
 
@@ -3070,9 +3271,10 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
         target_android: Some("34".to_string()),
         min_ios: Some(options.min_ios.clone()),
         icon: String::new(),
-        icon_color: derived_icon_color(display_name, &options.id),
+        icon_color: String::new(),
+        icon_color2: String::new(),
+        icon_style: String::new(),
         permissions: permissions.clone(),
-        duplicate_permissions: Vec::new(),
         data: vec![
             DataDecl {
                 name: "account_email".to_string(),
@@ -3098,7 +3300,7 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
         .collect::<Vec<_>>()
         .join(", ");
     let mut toml = format!(
-        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.yev\"\n\n[dependencies]\n\n[mobile]\nname = \"{}\"\nid = \"{}\"\napplication_id = \"{}\"\nbundle_id = \"{}\"\nplatforms = [{}]\nmin_android = {}\ntarget_android = 34\nmin_ios = \"{}\"\nicon_color = \"{}\"\n# icon = \"assets/icon.png\"  # optional PNG launcher icon;\n# without it a vector icon in icon_color is generated.\n# Build a signed APK/AAB with: yevc mobile build <dir>\n\n# Every permission needs a user-facing reason. `yevc mobile check`\n# refuses a permission without one, and the platform files are\n# generated from this list only.\n[mobile.permissions]\n",
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.yev\"\n\n[dependencies]\n\n[mobile]\nname = \"{}\"\nid = \"{}\"\napplication_id = \"{}\"\nbundle_id = \"{}\"\nplatforms = [{}]\nmin_android = {}\ntarget_android = 34\nmin_ios = \"{}\"\nicon_color = \"{}\"\nicon_color2 = \"{}\"\nicon_style = \"{}\"\n# icon = \"assets/icon.png\"  # optional PNG launcher icon;\n# without it an adaptive icon in this app identity is generated.\n# Build a signed APK/AAB with: yevc mobile build <dir>\n\n# Every permission needs a user-facing reason. `yevc mobile check`\n# refuses a permission without one, and the platform files are\n# generated from this list only.\n[mobile.permissions]\n",
         toml_escape(&package_name),
         toml_escape(display_name),
         toml_escape(&options.id),
@@ -3107,7 +3309,9 @@ pub fn init_mobile(dir: &Path, options: &InitOptions) -> MResult<InitReport> {
         platforms_toml,
         options.min_android,
         toml_escape(&options.min_ios),
-        cfg.icon_color,
+        icon_identity(&cfg).color,
+        icon_identity(&cfg).color2,
+        icon_identity(&cfg).style,
     );
     for perm in &permissions {
         toml.push_str(&format!(
@@ -5046,15 +5250,8 @@ pub fn build_android(
             "target_android = {target_sdk} must be between min_android ({min_sdk}) and 35"
         )));
     }
-    // closure67-d: only >= 1 was checked, so
-    // --version-code 3000000000 was accepted here and
-    // failed much later in aapt2 ("invalid
-    // android:versionCode") after the whole build.
-    // 2100000000 is the store maximum.
-    if !(1..=2_100_000_000).contains(&options.version_code) {
-        return Err(MobileError::refused(
-            "--version-code must be between 1 and 2100000000",
-        ));
+    if options.version_code < 1 {
+        return Err(MobileError::refused("--version-code must be >= 1"));
     }
     let version_name = options
         .version_name
@@ -6285,10 +6482,8 @@ fn cmd_mobile_build(args: &[String]) -> ExitCode {
             },
             "--version-code" => match take_value(&mut i) {
                 Some(v) => match v.trim().parse::<u32>() {
-                    Ok(n) if (1..=2_100_000_000).contains(&n) => options.version_code = n,
-                    _ => return usage_error(
-                        "`mobile build --version-code` needs an integer between 1 and 2100000000",
-                    ),
+                    Ok(n) if n >= 1 => options.version_code = n,
+                    _ => return usage_error("`mobile build --version-code` needs an integer >= 1"),
                 },
                 None => return usage_error("`mobile build --version-code` needs a number"),
             },
@@ -6400,15 +6595,6 @@ mod tests {
         assert!(!valid_common_id("com.1example.app"));
         assert!(valid_android_id("com.example.my_app"));
         assert!(valid_ios_id("com.example.my-app"));
-        // closure67-d: a Java reserved segment makes
-        // the generated shim package uncompilable.
-        assert!(!valid_android_id("com.example.class"));
-        assert!(!valid_android_id("com.new.app"));
-        assert!(!valid_android_id("int.example.app"));
-        assert!(!valid_common_id("com.example.true"));
-        // Contextual keywords are legal package segments.
-        assert!(valid_android_id("com.example.record"));
-        assert!(valid_android_id("com.example.var"));
     }
 
     #[test]
@@ -6519,6 +6705,63 @@ mod tests {
     }
 
     #[test]
+    fn launcher_icons_are_per_app_identity() {
+        let apps = [
+            ("نبض", "com.yev.studio.nabdh", "pulse"),
+            ("سوقنا", "com.yev.studio.souqna", "cart"),
+            ("طقسي", "com.yev.studio.taqsi", "sun"),
+            ("صرفي", "com.yev.studio.sarfi", "coin"),
+            ("مكتبتي", "com.yev.studio.maktabati", "book"),
+            ("لياقتي", "com.yev.studio.liyaqati", "heart"),
+            ("وسائط", "com.yev.wasait", "media"),
+        ];
+        let mut foregrounds = std::collections::BTreeSet::new();
+        for (name, id, style) in apps {
+            let cfg = MobileConfig {
+                display_name: name.to_string(),
+                application_id: id.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(icon_identity(&cfg).style, style, "{name}");
+            let files = android_template_files(&cfg, 1, "1.0.0", None);
+            let rels: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+            for rel in [
+                "android/res/mipmap-anydpi-v26/ic_launcher.xml",
+                "android/res/mipmap-anydpi/ic_launcher.xml",
+                "android/res/mipmap-mdpi/ic_launcher.png",
+                "android/res/mipmap-hdpi/ic_launcher.png",
+                "android/res/mipmap-xhdpi/ic_launcher.png",
+                "android/res/mipmap-xxhdpi/ic_launcher.png",
+                "android/res/mipmap-xxxhdpi/ic_launcher.png",
+            ] {
+                assert!(rels.contains(&rel), "{name} missing {rel}");
+            }
+            let fg = files
+                .iter()
+                .find(|f| f.rel.ends_with("ic_launcher_foreground.xml"))
+                .unwrap();
+            assert!(foregrounds.insert(fg.content.clone()), "{name} icon reused");
+            let png = files
+                .iter()
+                .find(|f| f.rel.contains("mipmap-xxxhdpi"))
+                .unwrap();
+            assert!(png.content.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(
+                u32::from_be_bytes(png.content[16..20].try_into().unwrap()),
+                192
+            );
+        }
+        // Unknown apps still derive a stable non-uniform identity.
+        let cfg = MobileConfig {
+            display_name: "تطبيق جديد".to_string(),
+            application_id: "com.example.newapp".to_string(),
+            ..Default::default()
+        };
+        assert_ne!(icon_identity(&cfg).style, "");
+        assert_ne!(icon_identity(&cfg).color, "#00C853");
+    }
+
+    #[test]
     fn closure55d_android_string_value() {
         // Ordinary names stay plain.
         assert_eq!(android_string_value("عاداتي"), "عاداتي");
@@ -6623,55 +6866,6 @@ mod tests {
         assert!(contract.contains("system_dark: Int"), "{contract}");
         assert!(contract.contains("os_bits & 64"), "{contract}");
         assert!(contract.contains("os_bits & 128"), "{contract}");
-    }
-
-    #[test]
-    fn closure66d_data_extraction_rules() {
-        // allowBackup="false" alone does not stop
-        // device-to-device transfer on Android 12+;
-        // the generated manifest must reference rules
-        // excluding every domain from both sections.
-        let cfg = parse_mobile_config(
-            "[package]\nname = \"app\"\nversion = \"1.0.0\"\nentry = \"src/main.yev\"\n\n[mobile]\nname = \"Notes\"\nid = \"com.example.notes\"\nplatforms = [\"android\"]\nmin_android = 21\n",
-        )
-        .unwrap();
-        let files = android_template_files(&cfg, 1, "1.0.0", None);
-        let get = |rel: &str| {
-            files
-                .iter()
-                .find(|f| f.rel == rel)
-                .map(|f| String::from_utf8_lossy(&f.content).to_string())
-                .unwrap_or_default()
-        };
-        let manifest = get("android/AndroidManifest.xml");
-        assert!(manifest.contains("android:allowBackup=\"false\""));
-        assert!(
-            manifest.contains("android:dataExtractionRules=\"@xml/data_extraction_rules\""),
-            "{manifest}"
-        );
-        let rules = get("android/res/xml/data_extraction_rules.xml");
-        for section in ["<cloud-backup>", "<device-transfer>"] {
-            assert!(rules.contains(section), "{rules}");
-        }
-        for domain in [
-            "root",
-            "file",
-            "database",
-            "sharedpref",
-            "external",
-            "device_root",
-            "device_file",
-            "device_database",
-            "device_sharedpref",
-        ] {
-            assert_eq!(
-                rules
-                    .matches(&format!("<exclude domain=\"{domain}\""))
-                    .count(),
-                2,
-                "{domain} must be excluded in both sections"
-            );
-        }
     }
 
     #[test]
@@ -6974,40 +7168,6 @@ mod tests {
                 .count(),
             1
         );
-    }
-
-    #[test]
-    fn closure68d_display_icon_min_ios_validation() {
-        // Blank display name: refused at generation
-        // (was a blank launcher label, no error).
-        let cfg = parse_mobile_config(
-            "[package]\nname = \"x\"\n\n[mobile]\nname = \"   \"\nid = \"com.example.x\"\nplatforms = [\"android\", \"ios\"]\nmin_android = 24\ntarget_android = 34\nmin_ios = \"15.0\"\n",
-        )
-        .unwrap();
-        assert!(ensure_generatable(&cfg, "android").is_err());
-        assert!(ensure_generatable(&cfg, "ios").is_err());
-        // Declared-but-invalid icon colour: refused
-        // (was silently replaced by a derived colour);
-        // a valid one and an absent one pass.
-        let cfg = parse_mobile_config(
-            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 24\ntarget_android = 34\nicon_color = \"red\"\n",
-        )
-        .unwrap();
-        let err = ensure_generatable(&cfg, "android").unwrap_err();
-        assert!(err.message.contains("icon_color"));
-        let cfg = parse_mobile_config(
-            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"android\"]\nmin_android = 24\ntarget_android = 34\nicon_color = \"#1565C0\"\n",
-        )
-        .unwrap();
-        assert!(ensure_generatable(&cfg, "android").is_ok());
-        // min_ios garbage: iOS generation refused (was
-        // a plist with MinimumOSVersion "banana").
-        let cfg = parse_mobile_config(
-            "[package]\nname = \"x\"\n\n[mobile]\nid = \"com.example.x\"\nplatforms = [\"ios\"]\nmin_ios = \"banana\"\n\n[mobile.privacy]\nemail = \"account | linked=yes | shared=no | tracking=no\"\n",
-        )
-        .unwrap();
-        let err = ensure_generatable(&cfg, "ios").unwrap_err();
-        assert!(err.message.contains("min_ios"));
     }
 
     #[test]

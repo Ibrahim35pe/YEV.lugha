@@ -9,7 +9,7 @@
 
 <p align="center">
   <code>AOT native</code> · <code>x86-64 + AArch64</code> · <code>ownership, no mandatory GC</code> ·
-  <code>no default null</code> · <code>118 std units written in YEV</code> · <code>105 locales</code> ·
+  <code>no default null</code> · <code>131 std units written in YEV</code> · <code>105 locales</code> ·
   <code>498 IANA time zones</code> · <code>self-hosting</code> · <code>Arabic RTL first-class</code>
 </p>
 
@@ -31,7 +31,7 @@ YEV is not a front-end over another language, and a developer is never forced to
 write another language inside a YEV project. It has its own grammar, its own
 compiler, its own intermediate representation (**YIR**), **x86-64** and
 **AArch64** code generators, its own assembler and **ELF** linker, its own
-**ABI**, a standard library of **118 units written in YEV itself**, application
+**ABI**, a standard library of **131 units written in YEV itself**, application
 engines, a signed package manager and registry, an Arabic RTL Studio, and a
 compiler written in YEV that compiles its own source to a byte-identical fixed
 point.
@@ -128,7 +128,7 @@ silently.
 
 ## Standard Library
 
-**118 units in `std/`, all written in YEV itself** — from TLS and QUIC to
+**131 units in `std/`, all written in YEV itself** — from TLS and QUIC to
 SQLite, JPEG, regex with full Unicode, and Arabic localization. Every unit
 has a generated reference page with a runnable example in
 [`docs/std/`](docs/std/README.md), and
@@ -280,21 +280,25 @@ TestKit in their own units.
 ## Quick Start
 
 ```sh
-# Build the compiler (Stage 0, written in Rust as bootstrap only)
-cargo build --release
+# One-command install (builds Stage 0, installs to ~/.local/bin)
+./install.sh
 
-# Your first program
-./target/release/yevc build examples/hello.yev -o hello
-./hello
+# Three commands to a running, tested project
+yevc new myapp
+cd myapp
+yevc run
+yevc test .
 
-# Check and run
-./target/release/yevc check examples/hello.yev
-./target/release/yevc run examples/hello.yev
-
-# Everyday tools
-./target/release/yevc fmt -w examples/hello.yev
-./target/release/yevc doc std/collections.yev
+# Check, format, document, benchmark
+yevc check src/main.yev
+yevc fmt -w src/main.yev
+yevc bench src/main.yev --runs 5
 ```
+
+Honest limits are stated where they apply: per-unit status in
+[`docs/std/STATUS.md`](docs/std/STATUS.md), dated snapshots marked as
+archives, and device-only behaviour (phone codec, sensors, store
+publishing) never claimed from host tests alone.
 
 ## Examples
 

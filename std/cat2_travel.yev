@@ -1,0 +1,95 @@
+// cat2: travel domain library (written in YEV, category sweep group2).
+// Itinerary legs, connections, budget, currency conversion, check-in
+// window. Money is integer cents; times are epoch milliseconds.
+// No network here: callers fetch rates/schedules via std/api_client.
+
+struct Cat2Leg {
+    from_city: String,
+    to_city: String,
+    depart_ms: Int,
+    arrive_ms: Int,
+    price_cents: Int,
+    currency: String
+}
+
+fn cat2_travel_leg_new(from_city: &String, to_city: &String,
+        depart_ms: Int, arrive_ms: Int, price_cents: Int,
+        currency: &String) -> Cat2Leg {
+    return Cat2Leg {
+        from_city: from_city.slice(0, from_city.len()),
+        to_city: to_city.slice(0, to_city.len()),
+        depart_ms: depart_ms, arrive_ms: arrive_ms,
+        price_cents: price_cents,
+        currency: currency.slice(0, currency.len())
+    };
+}
+fn cat2_travel_leg_valid(leg: &Cat2Leg) -> Bool {
+    return leg.from_city.len() > 0 && leg.to_city.len() > 0
+        && leg.arrive_ms > leg.depart_ms && leg.price_cents >= 0
+        && leg.currency.len() == 3;
+}
+fn cat2_travel_leg_minutes(leg: &Cat2Leg) -> Int {
+    if leg.arrive_ms <= leg.depart_ms { return 0; }
+    return (leg.arrive_ms - leg.depart_ms) / 60000;
+}
+fn cat2_travel_layover_minutes(a: &Cat2Leg, b: &Cat2Leg) -> Int {
+    return (b.depart_ms - a.arrive_ms) / 60000;
+}
+fn cat2_travel_connection_ok(a: &Cat2Leg, b: &Cat2Leg,
+        min_layover_min: Int) -> Bool {
+    return &a.to_city == &b.from_city
+        && cat2_travel_layover_minutes(a, b) >= min_layover_min;
+}
+fn cat2_travel_total_cents(legs: &List<Cat2Leg>,
+        currency: &String) -> Int {
+    var total = 0;
+    var i = 0;
+    while i < legs.len() {
+        if &legs[i].currency == currency {
+            total = total + legs[i].price_cents;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+fn cat2_travel_total_minutes(legs: &List<Cat2Leg>) -> Int {
+    if legs.len() == 0 { return 0; }
+    var first = legs[0].depart_ms;
+    var last = legs[0].arrive_ms;
+    var i = 1;
+    while i < legs.len() {
+        if legs[i].depart_ms < first { first = legs[i].depart_ms; }
+        if legs[i].arrive_ms > last { last = legs[i].arrive_ms; }
+        i = i + 1;
+    }
+    if last <= first { return 0; }
+    return (last - first) / 60000;
+}
+fn cat2_travel_cheapest_index(legs: &List<Cat2Leg>) -> Int {
+    if legs.len() == 0 { return 0 - 1; }
+    var best = 0;
+    var i = 1;
+    while i < legs.len() {
+        if legs[i].price_cents < legs[best].price_cents { best = i; }
+        i = i + 1;
+    }
+    return best;
+}
+// rate_milli = units of target per 1 unit of source, times 1000.
+fn cat2_travel_convert_cents(cents: Int, rate_milli: Int) -> Int {
+    if cents < 0 || rate_milli <= 0 { return 0 - 1; }
+    return (cents * rate_milli + 500) / 1000;
+}
+// Check-in opens 24h before departure, closes 45 min before.
+fn cat2_travel_checkin_open(depart_ms: Int, now_ms: Int) -> Bool {
+    return now_ms >= depart_ms - 86400000
+        && now_ms <= depart_ms - 2700000;
+}
+fn cat2_travel_trip_days(start_ms: Int, end_ms: Int) -> Int {
+    if end_ms <= start_ms { return 0; }
+    return (end_ms - start_ms + 86399999) / 86400000;
+}
+fn cat2_travel_budget_left_cents(budget_cents: Int,
+        spent_cents: Int) -> Int {
+    return budget_cents - spent_cents;
+}

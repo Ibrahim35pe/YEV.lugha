@@ -16,7 +16,7 @@ fn usage() -> &'static str {
      \x20 yev-studio serve [--host 127.0.0.1] [--port 7878]\n\
      \x20                  [--registry <dir>] [--no-registry]\n\
      \x20                  [--token <token> | --token-env <VAR>]\n\
-     \x20                  [--allow-anonymous-publish] [--yevc <path>] [--lang ar|en]\n\
+     \x20                  [--allow-anonymous-publish] [--allow-host <name>] [--yevc <path>]\n\
      \x20 yev-studio publish <project-dir> <registry-url>\n\
      \x20                    [--token <token> | --token-env <VAR>]\n\
      \x20                    [--yevc <path>] [--no-check] [--sign-key <file>]\n\
@@ -30,10 +30,6 @@ fn usage() -> &'static str {
      is configured; without a token only loopback publishers are\n\
      accepted, and binding a non-loopback host without a token is\n\
      refused unless --allow-anonymous-publish is given.\n\
-     \n\
-     Studio UI language: Arabic (RTL) by default; --lang en (or\n\
-     YEV_STUDIO_LANG=en) defaults to English (LTR). The in-page\n\
-     selector overrides either and persists in the browser.\n\
      \n\
      publish: checks the package with yevc (unless --no-check), then\n\
      POSTs it to the registry. Versions are immutable (409 on repeat).\n\
@@ -118,15 +114,7 @@ impl Args {
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let args = parse_args(
         args,
-        &[
-            "host",
-            "port",
-            "registry",
-            "token",
-            "token-env",
-            "yevc",
-            "lang",
-        ],
+        &["host", "port", "registry", "token", "token-env", "yevc", "allow-host"],
         &["no-registry", "allow-anonymous-publish"],
     )?;
     if !args.positional.is_empty() {
@@ -145,6 +133,16 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         .parse()
         .map_err(|_| "invalid --port".to_string())?;
     let token = args.token()?;
+    if args.flag("token").is_some() {
+        eprintln!("warning: --token is visible in process listings; prefer --token-env <VAR>");
+    }
+    let mut allowed_hosts: Vec<String> = args
+        .flags
+        .iter()
+        .filter(|(name, _)| name == "allow-host")
+        .filter_map(|(_, value)| value.clone())
+        .collect();
+    allowed_hosts.push(ip.to_string());
     let allow_anonymous = args.has("allow-anonymous-publish");
     if !ip.is_loopback() && token.is_none() && !allow_anonymous {
         return Err(
@@ -165,22 +163,6 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create registry directory {}: {e}", dir.display()))?;
         Some(dir)
-    };
-    // Closure67-a: Studio UI default language.
-    let ui_lang = match args.flag("lang") {
-        Some(lang @ ("ar" | "en")) => lang.to_string(),
-        Some(other) => {
-            return Err(format!("--lang `{other}` is not supported; use ar or en"));
-        }
-        None => match std::env::var("YEV_STUDIO_LANG") {
-            Ok(lang) if lang == "ar" || lang == "en" => lang,
-            Ok(other) => {
-                return Err(format!(
-                    "YEV_STUDIO_LANG `{other}` is not supported; use ar or en"
-                ));
-            }
-            Err(_) => "ar".to_string(),
-        },
     };
     let yevc = discover_yevc(args.flag("yevc").map(PathBuf::from).as_deref());
     let listener =
@@ -216,7 +198,6 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         );
     }
     println!("yevc:        {}", yevc.display());
-    println!("UI language: {ui_lang} (selector in the page overrides)");
     serve(
         listener,
         App::new(Config {
@@ -224,8 +205,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             token,
             allow_anonymous_publish: allow_anonymous,
             yevc,
-        })
-        .with_ui_lang(&ui_lang),
+            allowed_hosts,
+        }),
     );
     Ok(())
 }

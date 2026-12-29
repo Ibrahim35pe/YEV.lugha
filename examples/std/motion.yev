@@ -1,0 +1,19 @@
+// Runnable example for std/motion.yev (see docs/std/motion.md).
+// Build and run: yevc run examples/std/motion.yev
+// Expected stdout:
+// smoothstep_500=500
+// ease_out_500=875
+// lerp=75
+// ping_pong_1500=500
+import "../../std/motion.yev";
+
+fn main() -> Int {
+    println("smoothstep_500="
+        + to_string(motion_smoothstep(500)));
+    println("ease_out_500="
+        + to_string(motion_ease_out_cubic(500)));
+    println("lerp=" + to_string(motion_lerp(0, 100, 750)));
+    println("ping_pong_1500="
+        + to_string(motion_ping_pong(1500)));
+    return 0;
+}

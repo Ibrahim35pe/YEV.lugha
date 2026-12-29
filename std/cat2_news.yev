@@ -1,0 +1,150 @@
+// cat2: news domain library (written in YEV, category sweep group2).
+// RSS 2.0 and Atom feed parsing on top of std/xml.yev, de-duplication
+// and keyword filtering. Fetching is the caller's job (std/api_client
+// for HTTPS JSON/RSS bodies, std/http for local feeds).
+
+import "xml.yev";
+
+struct Cat2NewsItem {
+    title: String,
+    link: String,
+    published: String,
+    source: String
+}
+
+fn cat2_news_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn cat2_news_child_text(node: &XmlNode, name: &String) -> String {
+    match xml_first_child(node, name) {
+        Some(child) => {
+            return xml_text_content(&child);
+        },
+        None => {
+            return "";
+        }
+    };
+    return "";
+}
+fn cat2_news_item_from_rss(node: &XmlNode,
+        source: &String) -> Cat2NewsItem {
+    return Cat2NewsItem {
+        title: cat2_news_child_text(node, &"title"),
+        link: cat2_news_child_text(node, &"link"),
+        published: cat2_news_child_text(node, &"pubDate"),
+        source: cat2_news_copy(source)
+    };
+}
+fn cat2_news_item_from_atom(node: &XmlNode,
+        source: &String) -> Cat2NewsItem {
+    var link = "";
+    match xml_first_child(node, &"link") {
+        Some(link_node) => {
+            match xml_attr(&link_node, &"href") {
+                Some(href) => { link = href; },
+                None => { link = xml_text_content(&link_node); }
+            };
+        },
+        None => {}
+    };
+    var published = cat2_news_child_text(node, &"updated");
+    if published.len() == 0 {
+        published = cat2_news_child_text(node, &"published");
+    }
+    return Cat2NewsItem {
+        title: cat2_news_child_text(node, &"title"),
+        link: link,
+        published: published,
+        source: cat2_news_copy(source)
+    };
+}
+// Empty list on malformed XML: caller distinguishes "no items" from a
+// fetch failure by the HTTP status it already has.
+fn cat2_news_parse_feed(xml_text: &String,
+        source: &String) -> List<Cat2NewsItem> {
+    var out: List<Cat2NewsItem> = [];
+    match xml_parse(xml_text) {
+        Ok(root) => {
+            let items = xml_find_all(&root, &"item");
+            var i = 0;
+            while i < items.len() {
+                let item = cat2_news_item_from_rss(&items[i], source);
+                if item.title.len() > 0 { out.push(item); }
+                i = i + 1;
+            }
+            if out.len() == 0 {
+                let entries = xml_find_all(&root, &"entry");
+                var j = 0;
+                while j < entries.len() {
+                    let item = cat2_news_item_from_atom(
+                        &entries[j], source);
+                    if item.title.len() > 0 { out.push(item); }
+                    j = j + 1;
+                }
+            }
+        },
+        Err(_) => {}
+    };
+    return out;
+}
+fn cat2_news_dedupe(items: &List<Cat2NewsItem>) -> List<Cat2NewsItem> {
+    var out: List<Cat2NewsItem> = [];
+    var i = 0;
+    while i < items.len() {
+        var seen = false;
+        var j = 0;
+        while j < out.len() {
+            if (&items[i].link == &out[j].link
+                    && items[i].link.len() > 0)
+                || &items[i].title == &out[j].title {
+                seen = true;
+            }
+            j = j + 1;
+        }
+        if !seen {
+            out.push(Cat2NewsItem {
+                title: cat2_news_copy(&items[i].title),
+                link: cat2_news_copy(&items[i].link),
+                published: cat2_news_copy(&items[i].published),
+                source: cat2_news_copy(&items[i].source)
+            });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn cat2_news_contains(text: &String, needle: &String) -> Bool {
+    if needle.len() == 0 { return true; }
+    if needle.len() > text.len() { return false; }
+    var i = 0;
+    while i + needle.len() <= text.len() {
+        var same = true;
+        var j = 0;
+        while j < needle.len() {
+            if text.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+            }
+            j = j + 1;
+        }
+        if same { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+fn cat2_news_filter_keyword(items: &List<Cat2NewsItem>,
+        keyword: &String) -> List<Cat2NewsItem> {
+    var out: List<Cat2NewsItem> = [];
+    var i = 0;
+    while i < items.len() {
+        if cat2_news_contains(&items[i].title, keyword) {
+            out.push(Cat2NewsItem {
+                title: cat2_news_copy(&items[i].title),
+                link: cat2_news_copy(&items[i].link),
+                published: cat2_news_copy(&items[i].published),
+                source: cat2_news_copy(&items[i].source)
+            });
+        }
+        i = i + 1;
+    }
+    return out;
+}

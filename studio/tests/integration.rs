@@ -43,6 +43,7 @@ fn start(token: Option<&str>) -> Server {
         token: token.map(str::to_string),
         allow_anonymous_publish: false,
         yevc: yevc_path(),
+        allowed_hosts: vec![],
     });
     std::thread::spawn(move || yev_studio::serve(listener, app));
     Server { addr, registry_dir }
@@ -69,7 +70,7 @@ fn request(server: &Server, raw: &str) -> (u16, String) {
 fn get(server: &Server, path: &str) -> (u16, String) {
     request(
         server,
-        &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+        &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
     )
 }
 
@@ -80,7 +81,7 @@ fn post_json(server: &Server, path: &str, body: &str, token: Option<&str>) -> (u
     request(
         server,
         &format!(
-            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\n{auth}Connection: close\r\n\r\n{body}",
             body.len()
         ),
@@ -105,6 +106,13 @@ fn publish_body() -> String {
 #[test]
 fn registry_publish_metadata_download_and_protections() {
     let server = start(Some("s3cret-token"));
+
+    // DNS rebinding: attacker Host is refused before routing.
+    let (status, _) = request(
+        &server,
+        "POST /api/run HTTP/1.1\r\nHost: evil.example\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert_eq!(status, 403);
 
     // Publishing without / with a wrong token is refused.
     let (status, _) = post_json(&server, "/packages/mathx/1.2.0", &publish_body(), None);

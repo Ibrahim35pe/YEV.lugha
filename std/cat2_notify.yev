@@ -1,0 +1,115 @@
+// cat2: notifications + background jobs (written in YEV, group2 sweep).
+// Scheduling decisions only: due selection, quiet hours, de-duplication,
+// retry backoff. Posting to the OS is the platform bridge's job; the
+// Android permission/FGS decisions live in std/android_decisions.yev.
+
+struct Cat2Notification {
+    id: Int,
+    title: String,
+    body: String,
+    fire_ms: Int,
+    priority: Int,
+    dedupe_key: String,
+    delivered: Bool
+}
+struct Cat2Job {
+    id: Int,
+    name: String,
+    next_run_ms: Int,
+    interval_ms: Int,
+    attempts: Int,
+    max_attempts: Int,
+    backoff_base_ms: Int
+}
+
+fn cat2_notify_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn cat2_notify_new(id: Int, title: &String, body: &String,
+        fire_ms: Int, priority: Int,
+        dedupe_key: &String) -> Cat2Notification {
+    return Cat2Notification {
+        id: id, title: cat2_notify_copy(title),
+        body: cat2_notify_copy(body), fire_ms: fire_ms,
+        priority: priority, dedupe_key: cat2_notify_copy(dedupe_key),
+        delivered: false
+    };
+}
+// Quiet window may wrap midnight (e.g. 22 -> 7).
+fn cat2_notify_in_quiet_hours(hour: Int, start_hour: Int,
+        end_hour: Int) -> Bool {
+    if start_hour == end_hour { return false; }
+    if start_hour < end_hour {
+        return hour >= start_hour && hour < end_hour;
+    }
+    return hour >= start_hour || hour < end_hour;
+}
+// Priority >= 2 (urgent) breaks quiet hours; normal ones wait.
+fn cat2_notify_should_deliver(n: &Cat2Notification, now_ms: Int,
+        hour: Int, quiet_start: Int, quiet_end: Int) -> Bool {
+    if n.delivered || now_ms < n.fire_ms { return false; }
+    if n.priority >= 2 { return true; }
+    return !cat2_notify_in_quiet_hours(hour, quiet_start, quiet_end);
+}
+fn cat2_notify_due_ids(items: &List<Cat2Notification>, now_ms: Int,
+        hour: Int, quiet_start: Int, quiet_end: Int) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < items.len() {
+        if cat2_notify_should_deliver(&items[i], now_ms, hour,
+                quiet_start, quiet_end) {
+            out.push(items[i].id);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+fn cat2_notify_key_exists(items: &List<Cat2Notification>,
+        dedupe_key: &String) -> Bool {
+    if dedupe_key.len() == 0 { return false; }
+    var i = 0;
+    while i < items.len() {
+        if &items[i].dedupe_key == dedupe_key && !items[i].delivered {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+fn cat2_job_new(id: Int, name: &String, next_run_ms: Int,
+        interval_ms: Int, max_attempts: Int,
+        backoff_base_ms: Int) -> Cat2Job {
+    return Cat2Job {
+        id: id, name: cat2_notify_copy(name),
+        next_run_ms: next_run_ms, interval_ms: interval_ms,
+        attempts: 0, max_attempts: max_attempts,
+        backoff_base_ms: backoff_base_ms
+    };
+}
+fn cat2_job_due(job: &Cat2Job, now_ms: Int) -> Bool {
+    return now_ms >= job.next_run_ms
+        && job.attempts < job.max_attempts;
+}
+fn cat2_job_exhausted(job: &Cat2Job) -> Bool {
+    return job.attempts >= job.max_attempts;
+}
+fn cat2_job_next_after_success(job: &Cat2Job, now_ms: Int) -> Int {
+    if job.interval_ms <= 0 { return 0 - 1; }
+    return now_ms + job.interval_ms;
+}
+// Exponential backoff base * 2^attempts, capped at 1 hour.
+fn cat2_job_backoff_ms(job: &Cat2Job) -> Int {
+    var delay = job.backoff_base_ms;
+    var i = 0;
+    while i < job.attempts && delay < 3600000 {
+        delay = delay * 2;
+        i = i + 1;
+    }
+    if delay > 3600000 { delay = 3600000; }
+    if delay < 0 { delay = 0; }
+    return delay;
+}
+fn cat2_job_next_after_failure(job: &Cat2Job, now_ms: Int) -> Int {
+    if cat2_job_exhausted(job) { return 0 - 1; }
+    return now_ms + cat2_job_backoff_ms(job);
+}

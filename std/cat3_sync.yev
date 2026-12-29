@@ -1,0 +1,338 @@
+// YEV cat3 file-sync planner (written in YEV, group3 sweep).
+//
+// std/files_share.yev models a sandbox/share sheet and
+// std/cloud.yev moves bytes over HTTP/S3, but nothing decided
+// WHAT a sync should do -- the capability every large
+// ecosystem's cloud-files stack has (Drive/iCloud-style
+// reconciliation). This unit is that decision engine:
+// a three-way diff of local, remote and last-synced base
+// manifests producing an explicit, inspectable plan
+// (upload / download / delete-remote / delete-local /
+// conflict / unchanged) with a reason per file. It moves no
+// bytes itself; the caller executes the plan with the
+// existing io/cloud units and only then records the new base.
+// Conflicts are never auto-resolved by overwriting.
+
+const CAT3_SYNC_UPLOAD: Int = 1;
+const CAT3_SYNC_DOWNLOAD: Int = 2;
+const CAT3_SYNC_DELETE_REMOTE: Int = 3;
+const CAT3_SYNC_DELETE_LOCAL: Int = 4;
+const CAT3_SYNC_CONFLICT: Int = 5;
+const CAT3_SYNC_UNCHANGED: Int = 6;
+
+struct Cat3SyncEntry {
+    path: String,
+    hash: String,
+    size: Int,
+    mtime: Int
+}
+struct Cat3SyncAction {
+    path: String,
+    action: Int,
+    reason: String
+}
+struct Cat3SyncPlan {
+    ok: Bool,
+    error: String,
+    actions: List<Cat3SyncAction>
+}
+
+fn cat3sy_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn cat3_sync_entry(path: &String, hash: &String, size: Int,
+                   mtime: Int) -> Cat3SyncEntry {
+    return Cat3SyncEntry {
+        path: cat3sy_copy(path), hash: cat3sy_copy(hash),
+        size: size, mtime: mtime
+    };
+}
+fn cat3sy_path_ok(path: &String) -> Bool {
+    if path.len() == 0 || path.byte_at(0) == 47 {
+        return false;
+    }
+    var i = 0;
+    while i < path.len() {
+        let b = path.byte_at(i);
+        if b == 9 || b == 10 || b == 13 || b == 92 {
+            return false;
+        }
+        if b == 46 && i + 1 < path.len()
+            && path.byte_at(i + 1) == 46
+            && (i == 0 || path.byte_at(i - 1) == 47)
+            && (i + 2 == path.len()
+                || path.byte_at(i + 2) == 47) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn cat3sy_find(entries: &List<Cat3SyncEntry>,
+               path: &String) -> Int {
+    var i = 0;
+    while i < entries.len() {
+        if entries[i].path == path {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn cat3sy_validate(entries: &List<Cat3SyncEntry>,
+                   side: &String) -> String {
+    var i = 0;
+    while i < entries.len() {
+        if !cat3sy_path_ok(&entries[i].path) {
+            return "bad path in " + side + ": "
+                + entries[i].path;
+        }
+        if entries[i].hash.len() == 0 || entries[i].size < 0 {
+            return "bad entry in " + side + ": "
+                + entries[i].path;
+        }
+        var j = i + 1;
+        while j < entries.len() {
+            if entries[j].path == entries[i].path {
+                return "duplicate path in " + side + ": "
+                    + entries[i].path;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+fn cat3_sync_action_name(action: Int) -> String {
+    if action == CAT3_SYNC_UPLOAD {
+        return "upload";
+    }
+    if action == CAT3_SYNC_DOWNLOAD {
+        return "download";
+    }
+    if action == CAT3_SYNC_DELETE_REMOTE {
+        return "delete-remote";
+    }
+    if action == CAT3_SYNC_DELETE_LOCAL {
+        return "delete-local";
+    }
+    if action == CAT3_SYNC_CONFLICT {
+        return "conflict";
+    }
+    if action == CAT3_SYNC_UNCHANGED {
+        return "unchanged";
+    }
+    return "unknown";
+}
+fn cat3_sync_plan_count(plan: &Cat3SyncPlan,
+                        action: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < plan.actions.len() {
+        if plan.actions[i].action == action {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+// Three-way reconciliation. Rules, per path:
+//   both sides equal hash            -> unchanged
+//   only local changed vs base       -> upload
+//   only remote changed vs base      -> download
+//   both changed, hashes differ      -> conflict
+//   deleted locally, remote = base   -> delete-remote
+//   deleted remotely, local = base   -> delete-local
+//   deleted one side, changed other  -> conflict
+//   new on one side only             -> upload/download
+//   new on both, hashes differ       -> conflict
+fn cat3_sync_plan(local: &List<Cat3SyncEntry>,
+                  remote: &List<Cat3SyncEntry>,
+                  base: &List<Cat3SyncEntry>) -> Cat3SyncPlan {
+    var plan = Cat3SyncPlan { ok: true, error: "", actions: [] };
+    let bad_local = cat3sy_validate(local, &"local");
+    let bad_remote = cat3sy_validate(remote, &"remote");
+    let bad_base = cat3sy_validate(base, &"base");
+    if bad_local.len() > 0 {
+        return Cat3SyncPlan {
+            ok: false, error: bad_local, actions: []
+        };
+    }
+    if bad_remote.len() > 0 {
+        return Cat3SyncPlan {
+            ok: false, error: bad_remote, actions: []
+        };
+    }
+    if bad_base.len() > 0 {
+        return Cat3SyncPlan {
+            ok: false, error: bad_base, actions: []
+        };
+    }
+    // Union of paths, in first-seen order (local, remote, base).
+    var paths: List<String> = [];
+    var i = 0;
+    while i < local.len() {
+        paths.push(cat3sy_copy(&local[i].path));
+        i = i + 1;
+    }
+    i = 0;
+    while i < remote.len() {
+        if cat3sy_find(local, &remote[i].path) < 0 {
+            paths.push(cat3sy_copy(&remote[i].path));
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < base.len() {
+        if cat3sy_find(local, &base[i].path) < 0
+            && cat3sy_find(remote, &base[i].path) < 0 {
+            paths.push(cat3sy_copy(&base[i].path));
+        }
+        i = i + 1;
+    }
+    var p = 0;
+    while p < paths.len() {
+        let path = paths[p];
+        let li = cat3sy_find(local, &path);
+        let ri = cat3sy_find(remote, &path);
+        let bi = cat3sy_find(base, &path);
+        var action = CAT3_SYNC_UNCHANGED;
+        var reason = "identical on both sides";
+        if li >= 0 && ri >= 0
+            && local[li].hash == remote[ri].hash {
+            action = CAT3_SYNC_UNCHANGED;
+        } else if li >= 0 && ri < 0 && bi < 0 {
+            action = CAT3_SYNC_UPLOAD;
+            reason = "new local file";
+        } else if li < 0 && ri >= 0 && bi < 0 {
+            action = CAT3_SYNC_DOWNLOAD;
+            reason = "new remote file";
+        } else if li < 0 && ri >= 0 && bi >= 0 {
+            if remote[ri].hash == base[bi].hash {
+                action = CAT3_SYNC_DELETE_REMOTE;
+                reason = "deleted locally, remote untouched";
+            } else {
+                action = CAT3_SYNC_CONFLICT;
+                reason = "deleted locally, changed remotely";
+            }
+        } else if li >= 0 && ri < 0 && bi >= 0 {
+            if local[li].hash == base[bi].hash {
+                action = CAT3_SYNC_DELETE_LOCAL;
+                reason = "deleted remotely, local untouched";
+            } else {
+                action = CAT3_SYNC_CONFLICT;
+                reason = "changed locally, deleted remotely";
+            }
+        } else if li >= 0 && ri >= 0 && bi < 0 {
+            action = CAT3_SYNC_CONFLICT;
+            reason = "created on both sides with different content";
+        } else if li >= 0 && ri >= 0 && bi >= 0 {
+            let local_changed = local[li].hash != base[bi].hash;
+            let remote_changed = remote[ri].hash != base[bi].hash;
+            if local_changed && !remote_changed {
+                action = CAT3_SYNC_UPLOAD;
+                reason = "changed locally only";
+            } else if remote_changed && !local_changed {
+                action = CAT3_SYNC_DOWNLOAD;
+                reason = "changed remotely only";
+            } else if local_changed && remote_changed {
+                action = CAT3_SYNC_CONFLICT;
+                reason = "changed on both sides";
+            } else {
+                action = CAT3_SYNC_UNCHANGED;
+            }
+        } else {
+            // In base only: deleted on both sides already.
+            action = CAT3_SYNC_UNCHANGED;
+            reason = "deleted on both sides";
+        }
+        plan.actions.push(Cat3SyncAction {
+            path: cat3sy_copy(&path), action: action,
+            reason: reason
+        });
+        p = p + 1;
+    }
+    return plan;
+}
+
+// ---- manifest text form (path TAB hash TAB size TAB mtime) ----
+
+fn cat3sy_parse_uint(s: &String) -> Int {
+    if s.len() == 0 {
+        return 0 - 1;
+    }
+    var value = 0;
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return 0 - 1;
+        }
+        value = value * 10 + (b - 48);
+        i = i + 1;
+    }
+    return value;
+}
+fn cat3_sync_manifest_serialize(
+        entries: &List<Cat3SyncEntry>) -> String {
+    var out = "CAT3SYNC1\n";
+    var i = 0;
+    while i < entries.len() {
+        out = out + entries[i].path + "\t" + entries[i].hash
+            + "\t" + to_string(entries[i].size)
+            + "\t" + to_string(entries[i].mtime) + "\n";
+        i = i + 1;
+    }
+    return out;
+}
+// Fail-closed: malformed input yields an empty manifest.
+fn cat3_sync_manifest_parse(
+        text: &String) -> List<Cat3SyncEntry> {
+    var entries: List<Cat3SyncEntry> = [];
+    var lines: List<String> = [];
+    var start = 0;
+    var i = 0;
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 10 {
+            if i > start {
+                lines.push(text.slice(start, i));
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if lines.len() == 0 || lines[0] != "CAT3SYNC1" {
+        var none: List<Cat3SyncEntry> = [];
+        return none;
+    }
+    var n = 1;
+    while n < lines.len() {
+        let line = lines[n];
+        var tabs: List<Int> = [];
+        var k = 0;
+        while k < line.len() {
+            if line.byte_at(k) == 9 {
+                tabs.push(k);
+            }
+            k = k + 1;
+        }
+        if tabs.len() != 3 {
+            var empty: List<Cat3SyncEntry> = [];
+            return empty;
+        }
+        let path = line.slice(0, tabs[0]);
+        let hash = line.slice(tabs[0] + 1, tabs[1]);
+        let size = cat3sy_parse_uint(
+            &line.slice(tabs[1] + 1, tabs[2]));
+        let mtime = cat3sy_parse_uint(
+            &line.slice(tabs[2] + 1, line.len()));
+        if !cat3sy_path_ok(&path) || hash.len() == 0
+            || size < 0 || mtime < 0 {
+            var empty2: List<Cat3SyncEntry> = [];
+            return empty2;
+        }
+        entries.push(cat3_sync_entry(&path, &hash, size, mtime));
+        n = n + 1;
+    }
+    return entries;
+}

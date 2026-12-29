@@ -1,0 +1,365 @@
+// YEV category-sweep group 4 (accessibility): UTF-8-safe
+// replacements for the byte-slicing text helpers in
+// std/accessibility.yev, plus colour-vision-deficiency
+// simulation (the capability Chrome DevTools / Stark /
+// axe-style tooling offers designers).
+//
+// Why this file exists (measured, group4 sweep 2026-12-29):
+// a11y_find_by_label, a11y_contains_text and
+// a11y_lower_text advance one BYTE at a time and slice
+// there, so any Arabic (2-byte) label traps the process
+// with "string slice is not on a UTF-8 character
+// boundary" (exit 101). That also breaks
+// a11y_label_is_secret / a11y_scrub_text /
+// a11y_safe_value on Arabic text, i.e. exactly the
+// Arabic-first screens YEV targets. The functions below
+// compare and copy BYTES (byte_at / byte_string) and
+// never slice inside a character, so Arabic, emoji and
+// mixed text are safe. Existing std files are untouched;
+// callers opt in by importing this unit.
+
+import "accessibility.yev";
+
+// Byte-wise substring search; -1 when absent. Works for
+// any UTF-8 needle/haystack because it never slices.
+fn cat4_index_of(s: &String, needle: &String) -> Int {
+    if needle.len() == 0 {
+        return 0;
+    }
+    if needle.len() > s.len() {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i + needle.len() <= s.len() {
+        var j = 0;
+        var same = true;
+        while j < needle.len() {
+            if s.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+                j = needle.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn cat4_contains(s: &String, needle: &String) -> Bool {
+    return cat4_index_of(s, needle) >= 0;
+}
+
+// cat4_index_of starting the search at byte offset `from`
+// (byte offset, not character index; never slices).
+fn cat4_index_of_from(s: &String, needle: &String, from: Int) -> Int {
+    if needle.len() == 0 {
+        return from;
+    }
+    var i = from;
+    if i < 0 {
+        i = 0;
+    }
+    while i + needle.len() <= s.len() {
+        var j = 0;
+        var same = true;
+        while j < needle.len() {
+            if s.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+                j = needle.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// ASCII-only lowercasing that copies every other byte
+// verbatim, so multi-byte characters survive intact and
+// byte offsets stay aligned with the original string.
+fn cat4_lower_text(s: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            out += byte_string(b + 32);
+        } else {
+            out += byte_string(b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Safe replacement for a11y_find_by_label: first visible
+// node whose label contains `needle` (Arabic included).
+fn cat4_find_by_label(tree: &A11yTree, needle: &String) -> Int {
+    if needle.len() == 0 {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < tree.nodes.len() {
+        if a11y_is_effectively_visible(tree, i) && cat4_contains(&tree.nodes[i].label, needle) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Safe replacement for a11y_label_is_secret.
+fn cat4_label_is_secret(label: &String) -> Bool {
+    let k = cat4_lower_text(label);
+    let words: List<String> = [
+        "password",
+        "passcode",
+        "secret",
+        "token",
+        "pin code",
+        "otp",
+        "credential"
+    ];
+    var i = 0;
+    while i < words.len() {
+        if cat4_contains(&k, &words[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return cat4_contains(
+        label,
+        &"كلمة المرور"
+    ) || cat4_contains(label, &"الرقم السري") || cat4_contains(label, &"رمز التحقق");
+}
+
+// Rebuild `text` with bytes [start, end) replaced by
+// "***". Callers only pass boundaries that sit on ASCII
+// delimiters, so the two slices are character-safe.
+fn cat4_mask_range(text: &String, start: Int, end: Int) -> String {
+    var out = text.slice(0, start);
+    out += "***";
+    out += text.slice(end, text.len());
+    return out;
+}
+
+// Safe replacement for a11y_scrub_text: masks
+// Bearer/Basic credentials and key=value / key: value
+// secrets, in English or Arabic surrounding text.
+// Every occurrence is masked, not just the first.
+fn cat4_scrub_text(text: &String) -> String {
+    var out = text.slice(0, text.len());
+    // 1) Authorization schemes: "Bearer <token>".
+    let schemes: List<String> = ["bearer", "basic"];
+    var si = 0;
+    while si < schemes.len() {
+        var search_from = 0;
+        var searching = true;
+        while searching {
+            let lower = cat4_lower_text(&out);
+            let at = cat4_index_of_from(&lower, &schemes[si], search_from);
+            if at < 0 {
+                searching = false;
+            } else {
+                var j = at + schemes[si].len();
+                var spaces = 0;
+                while j < out.len() && (out.byte_at(j) == 32 || out.byte_at(j) == 9) {
+                    j = j + 1;
+                    spaces = spaces + 1;
+                }
+                var end = j;
+                while end < out.len() && out.byte_at(end) != 32 && out.byte_at(end) != 9
+                    && out.byte_at(end) != 44 && out.byte_at(end) != 59 {
+                    end = end + 1;
+                }
+                if spaces > 0 && end - j >= 4 {
+                    out = cat4_mask_range(&out, j, end);
+                    search_from = j + 3;
+                } else {
+                    search_from = at + schemes[si].len();
+                }
+            }
+        }
+        si = si + 1;
+    }
+    // 2) key=value / key: value secrets.
+    let keys: List<String> = [
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "api_key",
+        "apikey",
+        "authorization",
+        "otp"
+    ];
+    var ki = 0;
+    while ki < keys.len() {
+        var search_from = 0;
+        var searching = true;
+        while searching {
+            let lower = cat4_lower_text(&out);
+            let at = cat4_index_of_from(&lower, &keys[ki], search_from);
+            if at < 0 {
+                searching = false;
+            } else {
+                var j = at + keys[ki].len();
+                while j < out.len() && (out.byte_at(j) == 32 || out.byte_at(j) == 9) {
+                    j = j + 1;
+                }
+                if j < out.len() && (out.byte_at(j) == 61 || out.byte_at(j) == 58) {
+                    j = j + 1;
+                    while j < out.len() && (out.byte_at(j) == 32 || out.byte_at(j) == 9) {
+                        j = j + 1;
+                    }
+                    var end = j;
+                    while end < out.len() && out.byte_at(end) != 32 && out.byte_at(end) != 9
+                        && out.byte_at(end) != 44 && out.byte_at(end) != 59 {
+                        end = end + 1;
+                    }
+                    let is_scheme = cat4_index_of_from(
+                        &lower,
+                        &"bearer",
+                        j
+                    ) == j || cat4_index_of_from(&lower, &"basic", j) == j;
+                    if end > j && !is_scheme {
+                        out = cat4_mask_range(&out, j, end);
+                        search_from = j + 3;
+                    } else if is_scheme {
+                        // Credential after the scheme was
+                        // already masked in pass 1.
+                        search_from = end;
+                    } else {
+                        search_from = at + keys[ki].len();
+                    }
+                } else {
+                    search_from = at + keys[ki].len();
+                }
+            }
+        }
+        ki = ki + 1;
+    }
+    return out;
+}
+
+// Safe replacement for a11y_announce: the original
+// scrubs through a11y_scrub_text, so ANY Arabic
+// announcement traps before it is queued. This queues
+// the cat4-scrubbed message with the same level rules;
+// a11y_poll_announcement then works unchanged.
+fn cat4_announce(tree: & mut A11yTree, message: &String, assertive: Bool) -> Unit {
+    if message.len() == 0 {
+        return;
+    }
+    var level = A11Y_LIVE_POLITE;
+    if assertive {
+        level = A11Y_LIVE_ASSERTIVE;
+    }
+    tree.announcements.push(cat4_scrub_text(message));
+    tree.announcement_levels.push(level);
+}
+
+// Safe replacement for a11y_safe_value.
+fn cat4_safe_value(tree: &A11yTree, id: Int) -> String {
+    if !a11y_valid(tree, id) {
+        return "";
+    }
+    if cat4_label_is_secret(&tree.nodes[id].label) {
+        if tree.nodes[id].value.len() == 0 {
+            return "";
+        }
+        return "••••";
+    }
+    return cat4_scrub_text(&tree.nodes[id].value);
+}
+
+// ---- colour-vision deficiency (CVD) simulation ----
+// Vienot/Brettel-style simulation matrices, the same
+// approximation family design tools ship. Colours are
+// packed 0xRRGGBB like std/accessibility. This is a
+// design-check aid, not a medical model of an eye.
+const CAT4_CVD_PROTANOPIA: Int = 1; // no red cones
+
+const CAT4_CVD_DEUTERANOPIA: Int = 2; // no green cones
+
+const CAT4_CVD_TRITANOPIA: Int = 3; // no blue cones
+
+fn cat4_cvd_channel(v: Float) -> Int {
+    var n = toInt(v + 0.5);
+    if n < 0 {
+        n = 0;
+    }
+    if n > 255 {
+        n = 255;
+    }
+    return n;
+}
+
+fn cat4_simulate_cvd(color: Int, kind: Int) -> Int {
+    let r = toFloat(color >> 16 & 255);
+    let g = toFloat(color >> 8 & 255);
+    let b = toFloat(color & 255);
+    var nr = r;
+    var ng = g;
+    var nb = b;
+    if kind == CAT4_CVD_PROTANOPIA {
+        nr = 0.567 * r + 0.433 * g;
+        ng = 0.558 * r + 0.442 * g;
+        nb = 0.242 * g + 0.758 * b;
+    } else if kind == CAT4_CVD_DEUTERANOPIA {
+        nr = 0.625 * r + 0.375 * g;
+        ng = 0.7 * r + 0.3 * g;
+        nb = 0.3 * g + 0.7 * b;
+    } else if kind == CAT4_CVD_TRITANOPIA {
+        nr = 0.95 * r + 0.05 * g;
+        ng = 0.433 * g + 0.567 * b;
+        nb = 0.475 * g + 0.525 * b;
+    } else {
+        return color;
+    }
+    return (cat4_cvd_channel(nr) << 16) + (cat4_cvd_channel(ng) << 8) + cat4_cvd_channel(nb);
+}
+
+// RGB distance between two colours as seen under `kind`
+// (0 = identical to that viewer). Designers use it to
+// check that e.g. error-red and success-green do not
+// collapse into one colour for red/green deficiency.
+fn cat4_cvd_distance(a: Int, b: Int, kind: Int) -> Int {
+    let sa = cat4_simulate_cvd(a, kind);
+    let sb = cat4_simulate_cvd(b, kind);
+    let dr = (sa >> 16 & 255) - (sb >> 16 & 255);
+    let dg = (sa >> 8 & 255) - (sb >> 8 & 255);
+    let db = (sa & 255) - (sb & 255);
+    // Integer sqrt of dr^2+dg^2+db^2 (Newton, bounded).
+    let target = dr * dr + dg * dg + db * db;
+    if target <= 0 {
+        return 0;
+    }
+    var guess = target;
+    var iter = 0;
+    while iter < 40 {
+        let next = (guess + target / guess) / 2;
+        if next >= guess {
+            iter = 40;
+        } else {
+            guess = next;
+            iter = iter + 1;
+        }
+    }
+    while (guess + 1) * (guess + 1) <= target {
+        guess = guess + 1;
+    }
+    return guess;
+}
+
+fn cat4_cvd_confusable(a: Int, b: Int, kind: Int, threshold: Int) -> Bool {
+    return cat4_cvd_distance(a, b, kind) < threshold;
+}

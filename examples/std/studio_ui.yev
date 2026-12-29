@@ -1,0 +1,13 @@
+// Runnable example for std/studio_ui.yev (see docs/std/studio_ui.md).
+// Build and run: yevc run examples/std/studio_ui.yev
+// Expected stdout:
+// studio-apk screens: 1
+// studio-apk widgets: 1
+// studio-apk frame pixels: 230400
+// studio-apk a11y bytes: 136
+// studio-apk self-test ok
+import "../../std/studio_ui.yev";
+
+fn main() -> Int {
+    return studio_ui_selftest();
+}

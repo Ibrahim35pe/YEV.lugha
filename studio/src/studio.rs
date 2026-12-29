@@ -16,6 +16,8 @@
 
 use crate::http::{Request, Response};
 use crate::json::{self, Json};
+use crate::local_registry::{self, TlsRegistry};
+use crate::tools_client::{DapSession, LspSession};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -42,6 +44,55 @@ pub struct Studio {
     /// When set, every /api call must present this token
     /// (`Authorization: Bearer <token>` or `X-Yev-Token`).
     pub token: Option<String>,
+    /// Local registry directory shared with the /packages HTTP
+    /// registry; `None` when started with --no-registry. The
+    /// Studio registry panel searches/publishes/yanks against
+    /// this same directory through the compiler's own commands.
+    pub registry_dir: Option<PathBuf>,
+    /// Persistent `yevc lsp` session for definition / references
+    /// / rename / hover / diagnostics / completion. Spawned
+    /// lazily on first use, respawned once if it dies.
+    pub lsp: Mutex<Option<LspSession>>,
+    /// Persistent `yevc dap` session: the debuggee stays paused
+    /// between API calls (no replay).
+    pub dap: Mutex<Option<DapSession>>,
+    /// Running `yevc registry serve` TLS child, when started
+    /// from the registry panel (loopback, local/self-signed or
+    /// operator cert; never a claimed public registry).
+    pub tls_registry: Mutex<Option<TlsRegistry>>,
+}
+
+impl Studio {
+    pub fn new(yevc: PathBuf, token: Option<String>, registry_dir: Option<PathBuf>) -> Studio {
+        Studio {
+            yevc,
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            token,
+            registry_dir,
+            lsp: Mutex::new(None),
+            dap: Mutex::new(None),
+            tls_registry: Mutex::new(None),
+        }
+    }
+
+    fn std_dir(&self) -> PathBuf {
+        // std/ sits beside the compiler tree: yevc is
+        // <root>/target/debug/yevc, so root = three levels up;
+        // fall back to ./std from the working directory.
+        let mut std_dir = PathBuf::from("std");
+        if let Some(root) = self
+            .yevc
+            .parent()
+            .and_then(|d| d.parent())
+            .and_then(|d| d.parent())
+        {
+            let candidate = root.join("std");
+            if candidate.is_dir() {
+                std_dir = candidate;
+            }
+        }
+        std_dir
+    }
 }
 
 struct ProcResult {
@@ -86,6 +137,28 @@ fn read_capped(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<
     })
 }
 
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if pid > 1 {
+            // Negative pid targets the child's process group.
+            unsafe {
+                libc_kill(-pid, 9);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+unsafe fn libc_kill(pid: i32, signal: i32) -> i32 {
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    kill(pid, signal)
+}
+
 fn run_process(
     mut command: Command,
     stdin_data: Option<&str>,
@@ -95,6 +168,14 @@ fn run_process(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group so timeout/stop kills grandchildren
+        // too; otherwise a grandchild inheriting stdout keeps
+        // the reader threads (and this request) hanging.
+        command.process_group(0);
+    }
     let mut child: Child = command.spawn().map_err(|e| {
         format!(
             "cannot start {}: {e}",
@@ -129,12 +210,12 @@ fn run_process(
                     .is_some_and(|flag| flag.load(Ordering::SeqCst))
                 {
                     stopped = true;
-                    let _ = child.kill();
+                    kill_child_tree(&mut child);
                     break child.wait().ok();
                 }
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_child_tree(&mut child);
                     break child.wait().ok();
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -167,19 +248,32 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Result<TempDir, String> {
-        let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "yev-studio-{}-{}-{}",
-            std::process::id(),
-            n,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create temp dir {}: {e}", dir.display()))?;
-        Ok(TempDir(dir))
+        // Exclusive create_dir (never create_dir_all): a symlink
+        // planted at a predictable temp path must not redirect
+        // writes, and Drop must never delete through a link.
+        for _ in 0..64 {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "yev-studio-{}-{}-{}",
+                std::process::id(),
+                n,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(TempDir(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "cannot create temp dir {}: {e}",
+                        dir.display()
+                    ))
+                }
+            }
+        }
+        Err("cannot create a unique temp dir".into())
     }
 }
 
@@ -326,7 +420,7 @@ impl Studio {
                 .header("authorization")
                 .and_then(|value| value.strip_prefix("Bearer "))
                 .or_else(|| request.header("x-yev-token"));
-            if presented != Some(token.as_str()) {
+            if !presented.is_some_and(|given| crate::hash::token_eq(given, token)) {
                 return Some(Response::error(
                     401,
                     "Studio API requires the configured token (Authorization: Bearer <token>)",
@@ -382,6 +476,27 @@ impl Studio {
     fn handle_api_inner(&self, request: &Request, segments: &[String]) -> Response {
         match (request.method.as_str(), segments.get(1).map(|s| s.as_str())) {
             ("GET" | "HEAD", Some("health")) => self.health(),
+            ("GET" | "HEAD", Some("demo-app")) => Response::json(
+                200,
+                format!(
+                    "{{\"ok\":true,\"name\":\"nabdh.yev\",\"source\":{}}}\n",
+                    json::quoted(DEMO_APP_SOURCE)
+                ),
+            ),
+            ("GET" | "HEAD", Some("demo-app-2")) => Response::json(
+                200,
+                format!(
+                    "{{\"ok\":true,\"name\":\"souqna.yev\",\"source\":{}}}\n",
+                    json::quoted(DEMO_APP2_SOURCE)
+                ),
+            ),
+            ("GET" | "HEAD", Some("demo-media")) => Response::json(
+                200,
+                format!(
+                    "{{\"ok\":true,\"name\":\"media.yev\",\"source\":{}}}\n",
+                    json::quoted(DEMO_MEDIA_SOURCE)
+                ),
+            ),
             ("POST", Some("check")) => {
                 self.with_source(request, |studio, file, _stdin, _expected| {
                     let mut cmd = Command::new(&studio.yevc);
@@ -434,7 +549,16 @@ impl Studio {
                         .map_err(|e| format!("cannot read temp source: {e}"))?;
                     std::fs::write(tests.join("main.yev"), source)
                         .map_err(|e| format!("cannot write test source: {e}"))?;
-                    std::fs::write(tests.join("main.expected"), expected.unwrap_or(""))
+                    // println-terminated stdout ends with a newline;
+                    // a user typing the expected text without one
+                    // still means that line.
+                    let expected = expected.unwrap_or("");
+                    let expected = if !expected.is_empty() && !expected.ends_with('\n') {
+                        format!("{expected}\n")
+                    } else {
+                        expected.to_string()
+                    };
+                    std::fs::write(tests.join("main.expected"), expected)
                         .map_err(|e| format!("cannot write expected output: {e}"))?;
                     let mut cmd = Command::new(&studio.yevc);
                     cmd.arg("test").arg(dir);
@@ -464,21 +588,111 @@ impl Studio {
             ("POST", Some("profile")) => self.profile(request),
             ("POST", Some("project")) => self.project(request),
             ("POST", Some("packages")) => self.packages(request),
+            ("GET" | "HEAD", Some("media")) => self.media_file(segments),
             ("POST", Some("preview")) => {
-                self.with_source(request, |_studio, file, _stdin, _expected| {
+                self.with_source(request, |studio, file, _stdin, _expected| {
                     let source = std::fs::read_to_string(file)
                         .map_err(|e| format!("cannot read temp source: {e}"))?;
-                    Ok(preview_json(&source))
+                    // Computed preview: widget texts may carry
+                    // {key} placeholders. When they do, build and
+                    // run the real program and read its
+                    // `preview:key=value` lines, so the phone
+                    // shows values computed from the app's data,
+                    // not only literals. Failure is reported
+                    // honestly in computed_error; literals still
+                    // render.
+                    let mut computed: Vec<(String, String)> = Vec::new();
+                    let mut computed_error = String::new();
+                    if source.contains('{') && source.contains("preview:") {
+                        let bin = file.with_file_name("preview-program");
+                        let mut build = Command::new(&studio.yevc);
+                        build.arg("build").arg(file).arg("-o").arg(&bin);
+                        match run_process(build, None, CHECK_TIMEOUT) {
+                            Ok(built) if built.exit == Some(0) && !built.timed_out => {
+                                match run_process(Command::new(&bin), None, RUN_TIMEOUT) {
+                                    Ok(run) if run.exit == Some(0) && !run.timed_out => {
+                                        for line in run.stdout.lines() {
+                                            if let Some(rest) = line.strip_prefix("preview:") {
+                                                if let Some((k, v)) = rest.split_once('=') {
+                                                    computed.push((k.trim().to_string(), v.trim().to_string()));
+                                                }
+                                            }
+                                        }
+                                        if computed.is_empty() {
+                                            computed_error = "program printed no preview:key=value lines".into();
+                                        }
+                                    }
+                                    Ok(run) => {
+                                        computed_error = format!("preview run failed (exit {:?}): {}", run.exit, clean_output(&run.stderr, file).trim());
+                                    }
+                                    Err(e) => computed_error = e,
+                                }
+                            }
+                            Ok(built) => {
+                                computed_error = format!("preview build failed: {}", clean_output(&built.stderr, file).trim());
+                            }
+                            Err(e) => computed_error = e,
+                        }
+                    }
+                    Ok(preview_json_computed(&source, &computed, &computed_error))
                 })
             }
+            ("POST", Some("registry")) => self.registry(request),
+            ("POST", Some("lsp")) => self.lsp(request),
+            ("POST", Some("dap")) => self.dap(request),
+            ("POST", Some("build-apk")) => self.build_apk(request),
             _ => Response::error(
                 404,
                 "unknown Studio API route (GET /api/health, GET /api/jobs, POST /api/check, \
                  POST /api/format, POST /api/build, POST /api/test, POST /api/run, \
                  POST /api/stop, POST /api/build-plan, POST /api/design, POST /api/designer, \
-                 POST /api/packages, POST /api/preview, POST /api/debug, \
+                 POST /api/packages, POST /api/preview, POST /api/debug, POST /api/lsp, \
+                 POST /api/dap, POST /api/registry, POST /api/build-apk, \
                  POST /api/profile, POST /api/project)",
             ),
+        }
+    }
+
+    /// Serve a real media file for the live preview
+    /// (GET /api/media/<relative path>). Only image/video
+    /// files under the Studio working directory are served;
+    /// canonicalization keeps `..` and symlinks inside it.
+    fn media_file(&self, segments: &[String]) -> Response {
+        let rel: PathBuf = segments[2..].iter().collect();
+        let ext = rel
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let content_type = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "mp4" => "video/mp4",
+            "webm" => "video/webm",
+            "mov" => "video/quicktime",
+            _ => return Response::error(415, "only image/video files are served to the preview"),
+        };
+        let Ok(cwd) = std::env::current_dir() else {
+            return Response::error(500, "no working directory");
+        };
+        let (Ok(root), Ok(path)) = (cwd.canonicalize(), cwd.join(&rel).canonicalize()) else {
+            return Response::error(404, "media file not found");
+        };
+        if !path.starts_with(&root) || !path.is_file() {
+            return Response::error(403, "media path is outside the Studio working directory");
+        }
+        match std::fs::metadata(&path) {
+            Ok(m) if m.len() > 64 * 1024 * 1024 => {
+                return Response::error(413, "media file is larger than 64 MiB");
+            }
+            Ok(_) => {}
+            Err(_) => return Response::error(404, "media file not found"),
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => Response::text(200, content_type, bytes),
+            Err(e) => Response::error(500, &format!("cannot read media file: {e}")),
         }
     }
 
@@ -616,7 +830,9 @@ impl Studio {
                 None => crate::designer::Session::new(),
             },
         };
-        if let Some(op) = parsed.get("op") {
+        // A null/absent op is a snapshot request (open the
+        // designer / generate source), not an operation.
+        if let Some(op) = parsed.get("op").filter(|op| !matches!(op, json::Json::Null)) {
             if let Err(e) = session.apply(op) {
                 return Response::error(400, &e);
             }
@@ -643,14 +859,45 @@ impl Studio {
         let mut cmd = Command::new(&self.yevc);
         cmd.arg("--version");
         match run_process(cmd, None, Duration::from_secs(2)) {
-            Ok(result) if result.exit == Some(0) => Response::json(
-                200,
-                format!(
-                    "{{\"ok\":true,\"service\":\"yev-studio\",\"yevc\":{},\"yevc_version\":{}}}\n",
-                    json::quoted(&self.yevc.to_string_lossy()),
-                    json::quoted(result.stdout.trim())
-                ),
-            ),
+            Ok(result) if result.exit == Some(0) => {
+                let lsp_running = self
+                    .lsp
+                    .lock()
+                    .map(|mut g| g.as_mut().map(|s| s.alive()).unwrap_or(false))
+                    .unwrap_or(false);
+                let dap_state = self
+                    .dap
+                    .lock()
+                    .map(|g| {
+                        g.as_ref()
+                            .map(|s| s.state.clone())
+                            .unwrap_or_else(|| "none".into())
+                    })
+                    .unwrap_or_else(|_| "unknown".into());
+                let body = Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("service", Json::str("yev-studio")),
+                    ("yevc", Json::str(self.yevc.to_string_lossy().to_string())),
+                    ("yevc_version", Json::str(result.stdout.trim().to_string())),
+                    ("lsp", Json::obj(vec![
+                        ("command", Json::str("yevc lsp")),
+                        ("running", Json::Bool(lsp_running)),
+                    ])),
+                    ("dap", Json::obj(vec![
+                        ("command", Json::str("yevc dap")),
+                        ("state", Json::str(dap_state)),
+                    ])),
+                    (
+                        "registry_dir",
+                        self.registry_dir
+                            .as_ref()
+                            .map(|d| Json::str(d.to_string_lossy().to_string()))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("registry_tls", self.tls_status_json()),
+                ]);
+                Response::json(200, json::stringify(&body) + "\n")
+            }
             _ => Response::json(
                 503,
                 format!(
@@ -704,12 +951,11 @@ impl Studio {
         Response::json(200, packages_json_verify(manifest, lock, &verify))
     }
 
-    /// Debugger panel backend: run the real `yevc debug` with a
-    /// scripted command list (breakpoints as line numbers or
-    /// function names) and return its transcript. Commands are
-    /// capped and each is one REPL line, so a session is
-    /// bounded and reproducible; EOF in the REPL runs the
-    /// program to completion instead of hanging.
+    /// Scripted REPL panel backend (the typed-commands box):
+    /// run the real `yevc debug` with a command list and return
+    /// its transcript. The visual debugger is the persistent
+    /// DAP session in `dap()` above; this endpoint stays for
+    /// users who type REPL commands directly.
     fn debug(&self, request: &Request) -> Response {
         let parsed = match parse_body(request) {
             Ok(p) => p,
@@ -726,6 +972,671 @@ impl Studio {
             let script = commands.join("\n") + "\n";
             let result = run_process(cmd, Some(&script), CHECK_TIMEOUT)?;
             Ok(result_json("debug", &result, file))
+        })
+    }
+
+
+    /// Language-server panel backend: every query goes to the
+    /// persistent real `yevc lsp` session (definition,
+    /// references, rename, hover, diagnostics, completion,
+    /// document symbols, signature help, formatting). Positions
+    /// are LSP positions (0-based line, UTF-16 character). The
+    /// response carries the raw LSP result plus diagnostics
+    /// normalized to the UI shape, from publishDiagnostics and,
+    /// for the diagnostics action, the pull report.
+    fn lsp(&self, request: &Request) -> Response {
+        let parsed = match parse_body(request) {
+            Ok(p) => p,
+            Err(response) => return response,
+        };
+        let Some(source) = parsed.get("source").and_then(Json::as_str) else {
+            return Response::error(400, "lsp request needs a \"source\" string");
+        };
+        if source.len() > MAX_SOURCE {
+            return Response::error(413, "source is over the size limit");
+        }
+        let action = parsed
+            .get("action")
+            .and_then(Json::as_str)
+            .unwrap_or("diagnostics")
+            .to_string();
+        let line = parsed.get("line").and_then(Json::as_i64).unwrap_or(0);
+        let character = parsed
+            .get("character")
+            .and_then(Json::as_i64)
+            .unwrap_or(0);
+        let new_name = parsed
+            .get("newName")
+            .and_then(Json::as_str)
+            .map(|s| s.to_string());
+        let mut guard = match self.lsp.lock() {
+            Ok(g) => g,
+            Err(_) => return Response::error(500, "LSP session lock poisoned"),
+        };
+        // Spawn lazily; respawn once if the server died, so a
+        // crashed language server never wedges the editor.
+        for attempt in 0..2 {
+            let dead = match guard.as_mut() {
+                None => true,
+                Some(session) => !session.alive(),
+            };
+            if dead {
+                match LspSession::start(&self.yevc) {
+                    Ok(session) => *guard = Some(session),
+                    Err(e) => {
+                        return Response::error(
+                            500,
+                            &format!("cannot start yevc lsp: {e}"),
+                        )
+                    }
+                }
+            }
+            let session = guard.as_mut().unwrap();
+            match session.query(source, &action, line, character, new_name.as_deref()) {
+                Ok((result, published)) => {
+                    let mut diagnostics = normalize_lsp_diagnostics(&published, None);
+                    if action == "diagnostics" {
+                        let pulled =
+                            normalize_lsp_diagnostics(&[], result.get("items"));
+                        if !pulled.is_empty() || diagnostics.is_empty() {
+                            diagnostics = pulled;
+                        }
+                    }
+                    let body = Json::obj(vec![
+                        ("ok", Json::Bool(true)),
+                        ("phase", Json::str("lsp")),
+                        ("action", Json::str(action.clone())),
+                        ("server", session.server_info.clone()),
+                        ("result", result),
+                        ("diagnostics", Json::Arr(diagnostics)),
+                        ("published", Json::Arr(published)),
+                    ]);
+                    return Response::json(200, json::stringify(&body) + "\n");
+                }
+                Err(e) => {
+                    let alive = session.alive();
+                    if attempt == 0 && !alive {
+                        *guard = None;
+                        continue;
+                    }
+                    // Semantic errors from the server (rename
+                    // validation, unformattable document, ...)
+                    // are the answer, not a transport failure.
+                    let status = if alive { 422 } else { 500 };
+                    return Response::error(status, &e);
+                }
+            }
+        }
+        Response::error(500, "yevc lsp session failed after respawn")
+    }
+
+    /// Visual-debugger backend: a persistent real DAP session
+    /// (`yevc dap <file>`). Start launches the instrumented
+    /// program and waits for the first breakpoint stop;
+    /// continue/next/stepIn/stepOut/pause release the paused
+    /// debuggee and wait for its next stop — the variables and
+    /// stack shown are the live program's, never a replay.
+    fn dap(&self, request: &Request) -> Response {
+        let parsed = match parse_body(request) {
+            Ok(p) => p,
+            Err(response) => return response,
+        };
+        let action = parsed
+            .get("action")
+            .and_then(Json::as_str)
+            .unwrap_or("poll")
+            .to_string();
+        let mut guard = match self.dap.lock() {
+            Ok(g) => g,
+            Err(_) => return Response::error(500, "DAP session lock poisoned"),
+        };
+        let mut evaluation = Json::Null;
+        let outcome: Result<(), String> = (|| {
+            match action.as_str() {
+                "start" => {
+                    let source = parsed
+                        .get("source")
+                        .and_then(Json::as_str)
+                        .ok_or("dap start needs a \"source\" string")?;
+                    if source.len() > MAX_SOURCE {
+                        return Err("source is over the size limit".into());
+                    }
+                    if let Some(old) = guard.as_mut() {
+                        old.disconnect();
+                    }
+                    *guard = None;
+                    let lines: Vec<i64> = parsed
+                        .get("breakpoints")
+                        .and_then(Json::as_arr)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    item.as_i64().or_else(|| {
+                                        item.as_str().and_then(|s| s.parse().ok())
+                                    })
+                                })
+                                .filter(|line| *line >= 1)
+                                .take(64)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let functions = string_list(parsed.get("functionBreakpoints"), 64);
+                    let stop_on_entry = parsed
+                        .get("stopOnEntry")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false);
+                    let args = string_list(parsed.get("args"), 32);
+                    let session = DapSession::start(
+                        &self.yevc,
+                        source,
+                        &lines,
+                        &functions,
+                        stop_on_entry,
+                        &args,
+                    )?;
+                    *guard = Some(session);
+                    Ok(())
+                }
+                "continue" | "next" | "stepIn" | "stepOut" | "pause" => {
+                    let session = guard
+                        .as_mut()
+                        .ok_or("no debug session; start one first")?;
+                    session.control(&action)
+                }
+                "poll" => {
+                    if let Some(session) = guard.as_mut() {
+                        session.poll();
+                    }
+                    Ok(())
+                }
+                "setBreakpoints" => {
+                    let lines: Vec<i64> = parsed
+                        .get("breakpoints")
+                        .and_then(Json::as_arr)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item.as_i64())
+                                .filter(|line| *line >= 1)
+                                .take(64)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let session = guard
+                        .as_mut()
+                        .ok_or("no debug session; start one first")?;
+                    session.set_breakpoints(&lines)
+                }
+                "evaluate" => {
+                    let expression = parsed
+                        .get("expression")
+                        .and_then(Json::as_str)
+                        .ok_or("evaluate needs an \"expression\"")?;
+                    let session = guard
+                        .as_mut()
+                        .ok_or("no debug session; start one first")?;
+                    evaluation = session.evaluate(expression)?;
+                    Ok(())
+                }
+                "setVariable" => {
+                    let name = parsed
+                        .get("name")
+                        .and_then(Json::as_str)
+                        .ok_or("setVariable needs a \"name\"")?;
+                    let value = parsed
+                        .get("value")
+                        .and_then(Json::as_str)
+                        .ok_or("setVariable needs a \"value\"")?;
+                    let session = guard
+                        .as_mut()
+                        .ok_or("no debug session; start one first")?;
+                    evaluation = session.set_variable(name, value)?;
+                    Ok(())
+                }
+                "stop" => {
+                    if let Some(session) = guard.as_mut() {
+                        session.disconnect();
+                    }
+                    *guard = None;
+                    Ok(())
+                }
+                other => Err(format!(
+                    "dap action must be start|continue|next|stepIn|stepOut|pause|poll|setBreakpoints|evaluate|setVariable|stop (got {other})"
+                )),
+            }
+        })();
+        match outcome {
+            Ok(()) => {
+                let snapshot = match guard.as_mut() {
+                    Some(session) => session.snapshot(),
+                    None => Json::obj(vec![
+                        ("state", Json::str("none")),
+                        ("output", Json::str("")),
+                        ("stack_frames", Json::Arr(vec![])),
+                        ("variables", Json::Arr(vec![])),
+                        ("breakpoints", Json::Arr(vec![])),
+                    ]),
+                };
+                let body = Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("phase", Json::str("dap")),
+                    ("action", Json::str(action)),
+                    ("session", snapshot),
+                    ("evaluation", evaluation),
+                ]);
+                Response::json(200, json::stringify(&body) + "\n")
+            }
+            Err(e) => Response::error(422, &e),
+        }
+    }
+
+    /// Local package registry panel. Search/detail cover the
+    /// real local registry directory (through `yevc registry
+    /// search` + disk scan) beside the std catalog, labelled by
+    /// source; install/remove edit the manifest text; publish,
+    /// yank/unyank and audit delegate to the compiler's own
+    /// registry commands; tls-start/status/stop manage a local
+    /// `yevc registry serve` TLS child on loopback. No public
+    /// registry is claimed or contacted.
+    fn registry(&self, request: &Request) -> Response {
+        let parsed = match parse_body(request) {
+            Ok(p) => p,
+            Err(response) => return response,
+        };
+        let action = parsed
+            .get("action")
+            .and_then(Json::as_str)
+            .unwrap_or("search")
+            .to_string();
+        let query = parsed.get("query").and_then(Json::as_str).unwrap_or("");
+        let name = parsed.get("name").and_then(Json::as_str).unwrap_or("");
+        let version = parsed.get("version").and_then(Json::as_str).unwrap_or("");
+        let manifest = parsed.get("manifest").and_then(Json::as_str).unwrap_or("");
+        let installed: Vec<String> = manifest
+            .lines()
+            .filter_map(|l| l.split('=').next())
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty() && !k.starts_with('['))
+            .collect();
+        let registry_dir = self.registry_dir.clone();
+        let need_registry = |action: &str| -> Result<PathBuf, Response> {
+            registry_dir.clone().ok_or_else(|| {
+                Response::error(
+                    409,
+                    &format!(
+                        "registry {action} needs a local registry directory; \
+                         restart with --registry <dir> (not --no-registry)"
+                    ),
+                )
+            })
+        };
+        match action.as_str() {
+            "search" => {
+                let (entries, note) = local_registry::search(
+                    &self.yevc,
+                    registry_dir.as_deref(),
+                    &self.std_dir(),
+                    query,
+                );
+                let packages: Vec<Json> = entries
+                    .iter()
+                    .take(120)
+                    .map(|e| e.to_json(installed.contains(&e.name)))
+                    .collect();
+                let tls = self.tls_status_json();
+                let body = Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("phase", Json::str("registry")),
+                    ("action", Json::str("search")),
+                    ("source", Json::str(note)),
+                    (
+                        "registry_dir",
+                        registry_dir
+                            .as_ref()
+                            .map(|d| Json::str(d.to_string_lossy().to_string()))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("packages", Json::Arr(packages)),
+                    ("tls", tls),
+                ]);
+                Response::json(200, json::stringify(&body) + "\n")
+            }
+            "detail" => {
+                let (entries, note) = local_registry::search(
+                    &self.yevc,
+                    registry_dir.as_deref(),
+                    &self.std_dir(),
+                    name,
+                );
+                match entries.iter().find(|e| e.name == name) {
+                    Some(entry) => {
+                        let body = Json::obj(vec![
+                            ("ok", Json::Bool(true)),
+                            ("phase", Json::str("registry")),
+                            ("action", Json::str("detail")),
+                            ("source", Json::str(note)),
+                            ("package", entry.to_json(installed.contains(&entry.name))),
+                        ]);
+                        Response::json(200, json::stringify(&body) + "\n")
+                    }
+                    None => Response::error(
+                        404,
+                        "package is not in the local registry or std catalog",
+                    ),
+                }
+            }
+            "install" | "remove" => {
+                let (entries, _) = local_registry::search(
+                    &self.yevc,
+                    registry_dir.as_deref(),
+                    &self.std_dir(),
+                    name,
+                );
+                let Some(entry) = entries.iter().find(|e| e.name == name) else {
+                    return Response::error(
+                        404,
+                        "package is not in the local registry or std catalog",
+                    );
+                };
+                let mut lines: Vec<String> =
+                    manifest.lines().map(|l| l.to_string()).collect();
+                if action == "install" {
+                    let chosen = if !version.is_empty() {
+                        version.to_string()
+                    } else {
+                        entry.version.clone()
+                    };
+                    if entry.source == "local-registry"
+                        && entry.yanked_versions.contains(&chosen)
+                    {
+                        return Response::error(
+                            409,
+                            &format!("{name} {chosen} is yanked in the local registry"),
+                        );
+                    }
+                    let requirement = if entry.source == "std" {
+                        "std".to_string()
+                    } else {
+                        format!("^{chosen}")
+                    };
+                    lines.retain(|l| {
+                        l.split('=').next().map(|k| k.trim()) != Some(name)
+                    });
+                    if !lines.iter().any(|l| l.trim() == "[dependencies]") {
+                        lines.push("[dependencies]".into());
+                    }
+                    lines.push(format!("{name} = \"{requirement}\""));
+                } else {
+                    lines.retain(|l| {
+                        l.split('=').next().map(|k| k.trim()) != Some(name)
+                    });
+                }
+                let next = lines.join("\n") + "\n";
+                let body = Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("phase", Json::str("registry")),
+                    ("action", Json::str(action.clone())),
+                    ("name", Json::str(name.to_string())),
+                    ("source", Json::str(entry.source.clone())),
+                    ("manifest", Json::str(next)),
+                ]);
+                Response::json(200, json::stringify(&body) + "\n")
+            }
+            "publish" => {
+                let dir = match need_registry("publish") {
+                    Ok(d) => d,
+                    Err(response) => return response,
+                };
+                let source = parsed.get("source").and_then(Json::as_str).unwrap_or("");
+                if source.is_empty() || source.len() > MAX_SOURCE {
+                    return Response::error(
+                        400,
+                        "publish needs the package \"source\" (editor buffer)",
+                    );
+                }
+                let description = parsed
+                    .get("description")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let license = parsed.get("license").and_then(Json::as_str).unwrap_or("");
+                match local_registry::publish_buffer(
+                    &self.yevc,
+                    &dir,
+                    name,
+                    version,
+                    description,
+                    license,
+                    source,
+                ) {
+                    Ok(out) => {
+                        let body = Json::obj(vec![
+                            ("ok", Json::Bool(out.exit == Some(0))),
+                            ("phase", Json::str("registry")),
+                            ("action", Json::str("publish")),
+                            ("name", Json::str(name.to_string())),
+                            ("version", Json::str(version.to_string())),
+                            (
+                                "exit",
+                                out.exit.map(|c| Json::num(c as i64)).unwrap_or(Json::Null),
+                            ),
+                            ("stdout", Json::str(out.stdout)),
+                            ("stderr", Json::str(out.stderr)),
+                        ]);
+                        Response::json(
+                            if out.exit == Some(0) { 200 } else { 422 },
+                            json::stringify(&body) + "\n",
+                        )
+                    }
+                    Err(e) => Response::error(400, &e),
+                }
+            }
+            "yank" | "unyank" => {
+                let dir = match need_registry(&action) {
+                    Ok(d) => d,
+                    Err(response) => return response,
+                };
+                if name.is_empty() || version.is_empty() {
+                    return Response::error(400, "yank/unyank need name and version");
+                }
+                match local_registry::run_yevc(
+                    &self.yevc,
+                    &[&action, name, version, &dir.to_string_lossy()],
+                    Duration::from_secs(15),
+                ) {
+                    Ok(out) => {
+                        let body = Json::obj(vec![
+                            ("ok", Json::Bool(out.exit == Some(0))),
+                            ("phase", Json::str("registry")),
+                            ("action", Json::str(action.clone())),
+                            ("name", Json::str(name.to_string())),
+                            ("version", Json::str(version.to_string())),
+                            (
+                                "exit",
+                                out.exit.map(|c| Json::num(c as i64)).unwrap_or(Json::Null),
+                            ),
+                            ("stdout", Json::str(out.stdout)),
+                            ("stderr", Json::str(out.stderr)),
+                        ]);
+                        Response::json(
+                            if out.exit == Some(0) { 200 } else { 422 },
+                            json::stringify(&body) + "\n",
+                        )
+                    }
+                    Err(e) => Response::error(500, &e),
+                }
+            }
+            "audit" => {
+                let dir = match need_registry("audit") {
+                    Ok(d) => d,
+                    Err(response) => return response,
+                };
+                match local_registry::run_yevc(
+                    &self.yevc,
+                    &["registry", "audit", &dir.to_string_lossy()],
+                    Duration::from_secs(15),
+                ) {
+                    Ok(out) => {
+                        let body = Json::obj(vec![
+                            ("ok", Json::Bool(out.exit == Some(0))),
+                            ("phase", Json::str("registry")),
+                            ("action", Json::str("audit")),
+                            (
+                                "exit",
+                                out.exit.map(|c| Json::num(c as i64)).unwrap_or(Json::Null),
+                            ),
+                            ("stdout", Json::str(out.stdout)),
+                            ("stderr", Json::str(out.stderr)),
+                        ]);
+                        Response::json(200, json::stringify(&body) + "\n")
+                    }
+                    Err(e) => Response::error(500, &e),
+                }
+            }
+            "tls-start" => {
+                let dir = match need_registry("tls-start") {
+                    Ok(d) => d,
+                    Err(response) => return response,
+                };
+                let port = parsed
+                    .get("port")
+                    .and_then(Json::as_i64)
+                    .filter(|p| (0..=65535).contains(p))
+                    .map(|p| p as u16);
+                let cert = parsed
+                    .get("cert")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let key = parsed
+                    .get("key")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let mut guard = match self.tls_registry.lock() {
+                    Ok(g) => g,
+                    Err(_) => return Response::error(500, "TLS registry lock poisoned"),
+                };
+                if let Some(old) = guard.as_mut() {
+                    if old.alive() {
+                        let body = Json::obj(vec![
+                            ("ok", Json::Bool(true)),
+                            ("phase", Json::str("registry")),
+                            ("action", Json::str("tls-start")),
+                            ("tls", old.status_json()),
+                        ]);
+                        return Response::json(200, json::stringify(&body) + "\n");
+                    }
+                }
+                *guard = None;
+                match local_registry::start_tls(
+                    &self.yevc,
+                    &dir,
+                    port,
+                    cert.as_deref(),
+                    key.as_deref(),
+                ) {
+                    Ok(mut tls) => {
+                        let status = tls.status_json();
+                        *guard = Some(tls);
+                        let body = Json::obj(vec![
+                            ("ok", Json::Bool(true)),
+                            ("phase", Json::str("registry")),
+                            ("action", Json::str("tls-start")),
+                            ("tls", status),
+                        ]);
+                        Response::json(200, json::stringify(&body) + "\n")
+                    }
+                    Err(e) => Response::error(500, &e),
+                }
+            }
+            "tls-status" => {
+                let body = Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("phase", Json::str("registry")),
+                    ("action", Json::str("tls-status")),
+                    ("tls", self.tls_status_json()),
+                ]);
+                Response::json(200, json::stringify(&body) + "\n")
+            }
+            "tls-stop" => {
+                if let Ok(mut guard) = self.tls_registry.lock() {
+                    if let Some(tls) = guard.as_mut() {
+                        tls.stop();
+                    }
+                    *guard = None;
+                }
+                let body = Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("phase", Json::str("registry")),
+                    ("action", Json::str("tls-stop")),
+                    ("tls", Json::obj(vec![("running", Json::Bool(false))])),
+                ]);
+                Response::json(200, json::stringify(&body) + "\n")
+            }
+            _ => Response::error(
+                400,
+                "registry action must be search|detail|install|remove|publish|yank|unyank|audit|tls-start|tls-status|tls-stop",
+            ),
+        }
+    }
+
+    fn tls_status_json(&self) -> Json {
+        match self.tls_registry.lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(tls) => tls.status_json(),
+                None => Json::obj(vec![("running", Json::Bool(false))]),
+            },
+            Err(_) => Json::obj(vec![("running", Json::Bool(false))]),
+        }
+    }
+
+    /// Build an installable Android APK from the current source
+    /// through the project's local APK script
+    /// (studio/scripts/build-apk.sh). The APK bytes return as
+    /// base64 so the browser can download the file; failure
+    /// returns the script's own output, never a fake success.
+    fn build_apk(&self, request: &Request) -> Response {
+        let parsed = match parse_body(request) {
+            Ok(p) => p,
+            Err(response) => return response,
+        };
+        let app_name = parsed.get("name").and_then(Json::as_str).unwrap_or("yev-app")
+            .chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect::<String>();
+        let app_name = if app_name.is_empty() { "yev-app".to_string() } else { app_name };
+        self.with_source(request, |studio, file, _stdin, _expected| {
+            let root = studio.yevc.parent().and_then(|d| d.parent()).and_then(|d| d.parent())
+                .map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+            let script = root.join("studio/scripts/build-apk.sh");
+            if !script.is_file() {
+                return Ok(format!(
+                    "{{\"ok\":false,\"phase\":\"build-apk\",\"error\":{}}}\n",
+                    json::quoted(&format!("APK build script not found at {}", script.display()))));
+            }
+            let out_dir = file.parent().ok_or("no temp dir")?.join("apk-out");
+            std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            let mut cmd = Command::new("bash");
+            cmd.arg(&script).arg(file).arg(&app_name)
+                .arg("--slug").arg(&app_name)
+                .arg("--out-dir").arg(&out_dir)
+                .arg("--json")
+                .env("YEVC", &studio.yevc);
+            let result = run_process(cmd, None, Duration::from_secs(600))?;
+            let apk = out_dir.join(format!("{app_name}.apk"));
+            if result.exit != Some(0) || !apk.is_file() {
+                return Ok(format!(
+                    "{{\"ok\":false,\"phase\":\"build-apk\",\"exit\":{},\"stdout\":{},\"stderr\":{}}}\n",
+                    result.exit.map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
+                    json::quoted(&clean_output(&result.stdout, file)),
+                    json::quoted(&clean_output(&result.stderr, file))));
+            }
+            let bytes = std::fs::read(&apk).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "{{\"ok\":true,\"phase\":\"build-apk\",\"name\":{},\"size\":{},\"apk_base64\":{},\"stdout\":{}}}\n",
+                json::quoted(&format!("{app_name}.apk")), bytes.len(),
+                json::quoted(&crate::base64::encode(&bytes)),
+                json::quoted(&clean_output(&result.stdout, file))))
         })
     }
 
@@ -928,6 +1839,76 @@ impl Studio {
             Err(e) => Response::error(500, &e),
         }
     }
+}
+
+/// Normalize LSP diagnostics (publishDiagnostics notifications
+/// and/or a pull-diagnostic `items` array) to the UI shape
+/// `{file,line,column,severity,code,message}` with 1-based
+/// line/column. Severity: LSP 1=error, 2=warning, 3/4=info/hint.
+fn normalize_lsp_diagnostics(published: &[Json], items: Option<&Json>) -> Vec<Json> {
+    let mut out: Vec<Json> = Vec::new();
+    let mut push = |uri: &str, diag: &Json| {
+        let start = diag
+            .get("range")
+            .and_then(|r| r.get("start"))
+            .cloned()
+            .unwrap_or(Json::Null);
+        let line = start.get("line").and_then(Json::as_i64).unwrap_or(0) + 1;
+        let column = start.get("character").and_then(Json::as_i64).unwrap_or(0) + 1;
+        let severity = match diag.get("severity").and_then(Json::as_i64) {
+            Some(2) => "warning",
+            Some(3) | Some(4) => "info",
+            _ => "error",
+        };
+        let code = match diag.get("code") {
+            Some(Json::Str(c)) => c.clone(),
+            Some(Json::Num(n)) => format!("{}", *n as i64),
+            _ => String::new(),
+        };
+        let file = uri
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("main.yev")
+            .to_string();
+        out.push(Json::obj(vec![
+            ("file", Json::str(file)),
+            ("uri", Json::str(uri.to_string())),
+            ("line", Json::num(line)),
+            ("column", Json::num(column)),
+            ("severity", Json::str(severity)),
+            ("code", Json::str(code)),
+            (
+                "message",
+                Json::str(
+                    diag.get("message")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+            ),
+            ("source", Json::str("yevc lsp")),
+        ]));
+    };
+    for note in published {
+        let params = note.get("params").cloned().unwrap_or(Json::Null);
+        let uri = params
+            .get("uri")
+            .and_then(Json::as_str)
+            .unwrap_or("main.yev")
+            .to_string();
+        if let Some(Json::Arr(diags)) = params.get("diagnostics") {
+            for diag in diags {
+                push(&uri, diag);
+            }
+        }
+    }
+    if let Some(Json::Arr(diags)) = items {
+        for diag in diags {
+            push("main.yev", diag);
+        }
+    }
+    out
 }
 
 fn parse_body(request: &Request) -> Result<Json, Response> {
@@ -1822,6 +2803,14 @@ fn packages_json_verify(manifest: &str, lock: &str, verify: &[VerifyPackage]) ->
 /// renders as boxes. Non-literal arguments are reported as
 /// dynamic (null) instead of being guessed.
 fn preview_json(source: &str) -> String {
+    preview_json_computed(source, &[], "")
+}
+
+fn preview_json_computed(
+    source: &str,
+    computed: &[(String, String)],
+    computed_error: &str,
+) -> String {
     const KINDS: &[(&str, &str)] = &[
         ("ui_add_panel", "panel"),
         ("ui_add_label", "label"),
@@ -1830,9 +2819,32 @@ fn preview_json(source: &str) -> String {
         ("ui_add_slider", "slider"),
         ("ui_add_progress", "progress"),
         ("ui_add_textfield", "textfield"),
+        ("ui_add_image", "image"),
+        ("ui_add_video", "video"),
     ];
     let mut widgets: Vec<String> = Vec::new();
+    let mut screens: Vec<String> = Vec::new();
+    let mut current_screen = String::new();
     for (line_no, line) in source.lines().enumerate() {
+        // Function definitions of ui_add_* themselves are
+        // not widgets.
+        if line.trim_start().starts_with("fn ui_") {
+            continue;
+        }
+        // ui_screen(app, &"name") starts a new screen;
+        // following widgets belong to it, so the live
+        // preview can show one phone screen at a time.
+        if let Some(at) = line.find("ui_screen(") {
+            let rest = &line[at..];
+            if let Some(q1) = rest.find('"') {
+                if let Some(q2) = rest[q1 + 1..].find('"') {
+                    current_screen = rest[q1 + 1..q1 + 1 + q2].to_string();
+                    if !screens.contains(&current_screen) {
+                        screens.push(current_screen.clone());
+                    }
+                }
+            }
+        }
         for (func, kind) in KINDS {
             let Some(at) = line.find(func) else { continue };
             let rest = &line[at + func.len()..];
@@ -1876,26 +2888,125 @@ fn preview_json(source: &str) -> String {
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "null".to_string())
             };
-            let text = args
+            let mut text = args
                 .iter()
-                .find(|a| a.starts_with('"'))
-                .map(|a| a.trim_matches('"').to_string())
+                .find_map(|a| {
+                    let q1 = a.find('"')?;
+                    let q2 = a[q1 + 1..].find('"')?;
+                    Some(a[q1 + 1..q1 + 1 + q2].to_string())
+                })
                 .unwrap_or_default();
+            for (key, value) in computed {
+                text = text.replace(&format!("{{{key}}}"), value);
+            }
+            // Optional trailing numeric value (checkbox
+            // checked, slider/progress value).
+            let value = args
+                .iter()
+                .skip(5)
+                .filter_map(|a| a.parse::<i64>().ok())
+                .last()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "null".to_string());
             widgets.push(format!(
-                "{{\"kind\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"text\":{},\"line\":{}}}",
+                "{{\"kind\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"text\":{},\"line\":{},\"screen\":{},\"value\":{}}}",
                 json::quoted(kind),
                 num(1),
                 num(2),
                 num(3),
                 num(4),
                 json::quoted(&text),
-                line_no + 1
+                line_no + 1,
+                json::quoted(&current_screen),
+                value
             ));
         }
     }
+    // Real media players declared with media_image/media_video
+    // (std/media_player.yev) render in the live preview too:
+    // the source literal is the widget text, geometry comes
+    // from the matching media_set_rect call when present.
+    let mut media_rects: HashMap<String, (i64, i64, i64, i64)> = HashMap::new();
+    for line in source.lines() {
+        if let Some(at) = line.find("media_set_rect(") {
+            let rest = &line[at + "media_set_rect(".len()..];
+            let nums: Vec<i64> = rest
+                .split(|c: char| !(c.is_ascii_digit() || c == '-'))
+                .filter(|t| !t.is_empty() && *t != "-")
+                .filter_map(|t| t.parse::<i64>().ok())
+                .collect();
+            let name = rest
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches("&mut ")
+                .trim_start_matches('&')
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if nums.len() >= 4 && !name.is_empty() {
+                media_rects.insert(name, (nums[0], nums[1], nums[2], nums[3]));
+            }
+        }
+    }
+    let mut media_screen = String::new();
+    for (line_no, line) in source.lines().enumerate() {
+        if line.trim_start().starts_with("fn media_") {
+            continue;
+        }
+        if let Some(at) = line.find("ui_screen(") {
+            let rest = &line[at..];
+            if let Some(q1) = rest.find('"') {
+                if let Some(q2) = rest[q1 + 1..].find('"') {
+                    media_screen = rest[q1 + 1..q1 + 1 + q2].to_string();
+                }
+            }
+        }
+        for (func, kind) in [("media_image(", "image"), ("media_video(", "video")] {
+            let Some(at) = line.find(func) else { continue };
+            let rest = &line[at + func.len()..];
+            let Some(q1) = rest.find('"') else { continue };
+            let Some(q2) = rest[q1 + 1..].find('"') else { continue };
+            let src = &rest[q1 + 1..q1 + 1 + q2];
+            let name = line[..at]
+                .rsplit('=')
+                .nth(1)
+                .unwrap_or("")
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(':')
+                .to_string();
+            let (x, y, w, h) = media_rects
+                .get(&name)
+                .copied()
+                .unwrap_or((16, 100, 328, 205));
+            widgets.push(format!(
+                "{{\"kind\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"text\":{},\"line\":{},\"screen\":{},\"value\":null}}",
+                json::quoted(kind), x, y, w, h,
+                json::quoted(src), line_no + 1,
+                json::quoted(&media_screen)
+            ));
+        }
+    }
+    let screens_json: Vec<String> =
+        screens.iter().map(|name| json::quoted(name)).collect();
+    let computed_json: Vec<String> = computed
+        .iter()
+        .map(|(k, v)| format!("{}:{}", json::quoted(k), json::quoted(v)))
+        .collect();
     format!(
-        "{{\"ok\":true,\"phase\":\"preview\",\"widgets\":[{}],\"diagnostics\":[]}}\n",
-        widgets.join(",")
+        "{{\"ok\":true,\"phase\":\"preview\",\"widgets\":[{}],\"screens\":[{}],\"computed\":{{{}}},\"computed_error\":{},\"diagnostics\":[]}}\n",
+        widgets.join(","),
+        screens_json.join(","),
+        computed_json.join(","),
+        json::quoted(computed_error)
     )
 }
 
@@ -1934,11 +3045,39 @@ pub fn discover_yevc(explicit: Option<&Path>) -> PathBuf {
 
 pub const UI_HTML: &str = include_str!("ui.html");
 
+/// Bundled professional demo app («نبض»), written in YEV,
+/// opened from the Studio toolbar for live-preview trial.
+pub const DEMO_APP_SOURCE: &str =
+    include_str!("../demo-app/main.yev");
+
+/// Second bundled professional demo app («سوقنا», a store /
+/// sales app), written in YEV, opened from the Studio
+/// toolbar for live-preview trial.
+pub const DEMO_APP2_SOURCE: &str =
+    include_str!("../demo-app2/main.yev");
+
+/// Real-media trial: a real photo and a real video from
+/// the project files, shown inside the live phone preview.
+pub const DEMO_MEDIA_SOURCE: &str =
+    include_str!("../demo-media/main.yev");
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn preview_computed_values_substitute_placeholders() {
+        let source = "fn build_ui(app: &mut UiApp) -> Int {\n    ui_screen(app, &\"الرئيسية\");\n    ui_add_label(app, 16, 64, 296, 24, &\"أنجزت {done} من {total}\");\n    return 1;\n}\n";
+        let computed = vec![
+            ("done".to_string(), "2".to_string()),
+            ("total".to_string(), "3".to_string()),
+        ];
+        let json = preview_json_computed(source, &computed, "");
+        assert!(json.contains("أنجزت 2 من 3"), "{json}");
+        assert!(json.contains("\"computed\":{\"done\":\"2\",\"total\":\"3\"}"), "{json}");
+    }
+
     fn diagnostics_parse_error_and_warning_lines() {
         let json = diagnostics_json(
             "ok: main.yev\n",

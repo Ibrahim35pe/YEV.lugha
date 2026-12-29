@@ -1,0 +1,296 @@
+// YEV scene painter (written in YEV): layered,
+// shaded landscapes for image/video apps — multi-stop
+// skies, radial sun/moon glow, volumetric shaded
+// clouds, faceted mountain ridges with snow and haze,
+// a reflective lake with animated ripples, pine
+// foregrounds and birds. phase_mille 0..1000 animates
+// sun arc, cloud parallax, water and birds, so one
+// painter serves a still image and a moving video.
+// Palettes: 0 sunrise, 1 moonlit night, 2 golden
+// desert, 3 turquoise sea. Everything is drawn with
+// the anti-aliased primitives of std/gfx.yev; render
+// at 2x and blit smooth for supersampled edges.
+
+import "gfx.yev";
+
+fn scene_lerp3(a: Int, b: Int, c: Int, t: Int) -> Int {
+    if t < 500 {
+        return gfx_lerp_color(a, b, t * 2);
+    }
+    return gfx_lerp_color(b, c, (t - 500) * 2);
+}
+fn scene_cloud(canvas: &mut GfxCanvas, cx: Int, cy: Int,
+               r: Int, light: Int, shade: Int,
+               alpha: Int) -> Unit {
+    // Shaded base, lit crown: depth instead of flat ovals.
+    gfx_fill_ellipse_aa(canvas, cx, cy + r / 3, r * 2,
+                        r * 3 / 4, shade, alpha);
+    gfx_fill_ellipse_aa(canvas, cx - r, cy + r / 4,
+                        r * 5 / 4, r * 2 / 3, shade, alpha);
+    gfx_fill_ellipse_aa(canvas, cx + r, cy + r / 4,
+                        r * 5 / 4, r * 2 / 3, shade, alpha);
+    gfx_fill_ellipse_aa(canvas, cx - r / 2, cy - r / 4,
+                        r * 6 / 5, r * 4 / 5, light, alpha);
+    gfx_fill_ellipse_aa(canvas, cx + r / 2, cy - r / 3,
+                        r * 7 / 5, r * 9 / 10, light, alpha);
+    gfx_fill_ellipse_aa(canvas, cx, cy - r / 2,
+                        r * 6 / 5, r * 4 / 5, light, alpha);
+}
+fn scene_ridge(canvas: &mut GfxCanvas, x0: Int, y0: Int,
+               w: Int, h: Int, base_y: Int,
+               peaks: &List<Int>, color: Int,
+               light: Int, snow: Bool) -> Unit {
+    // peaks: flat [x%, peak_y%, ...] ridge line.
+    var path = gfx_path_new();
+    gfx_path_move_to(&mut path, x0, y0 + base_y);
+    var i = 0;
+    while i + 1 < peaks.len() {
+        gfx_path_line_to(&mut path,
+            x0 + w * peaks[i] / 100,
+            y0 + h * peaks[i + 1] / 100);
+        i = i + 2;
+    }
+    gfx_path_line_to(&mut path, x0 + w, y0 + base_y);
+    gfx_path_close(&mut path);
+    gfx_fill_path_aa(canvas, &path, color, 255, 0);
+    // Lit facets on the sun side of each peak + snow caps.
+    i = 2;
+    while i + 1 < peaks.len() {
+        let px = x0 + w * peaks[i] / 100;
+        let py = y0 + h * peaks[i + 1] / 100;
+        let lx = x0 + w * peaks[i - 2] / 100;
+        let ly = y0 + h * peaks[i - 1] / 100;
+        gfx_fill_triangle_aa(canvas, px, py,
+            px + (lx - px) / 3, py + (base_y - py) / 3,
+            px, y0 + base_y, light, 110);
+        if snow {
+            let cap = h / 28;
+            gfx_fill_triangle_aa(canvas, px, py,
+                px - cap, py + cap * 3 / 2,
+                px + cap, py + cap * 3 / 2,
+                gfx_rgb(248, 250, 255), 235);
+        }
+        i = i + 2;
+    }
+}
+fn scene_pine(canvas: &mut GfxCanvas, x: Int, y: Int,
+              size: Int, color: Int) -> Unit {
+    canvas.fill_rect(x - size / 24, y - size / 4,
+                     size / 12, size / 4,
+                     gfx_shade(color, 0 - 120));
+    var layer = 0;
+    while layer < 3 {
+        let ly = y - size / 5 - layer * size / 4;
+        let half = size / 3 - layer * size / 10;
+        gfx_fill_triangle_aa(canvas, x - half, ly,
+            x, ly - size / 2, x + half, ly,
+            gfx_shade(color, layer * 45), 255);
+        layer = layer + 1;
+    }
+}
+fn scene_paint(canvas: &mut GfxCanvas, x0: Int, y0: Int,
+               w: Int, h: Int, palette: Int,
+               phase_milli: Int) -> Unit {
+    if w <= 0 || h <= 0 { return; }
+    var sky_top = gfx_rgb(30, 27, 92);
+    var sky_mid = gfx_rgb(146, 64, 122);
+    var sky_bot = gfx_rgb(255, 150, 88);
+    var sun = gfx_rgb(255, 205, 92);
+    var cloud_light = gfx_rgb(255, 214, 196);
+    var cloud_shade = gfx_rgb(166, 96, 140);
+    var far = gfx_rgb(74, 58, 138);
+    var mid = gfx_rgb(44, 66, 118);
+    var near = gfx_rgb(18, 74, 72);
+    var water_top = gfx_rgb(84, 62, 120);
+    var water_bot = gfx_rgb(16, 44, 74);
+    if palette == 1 {
+        sky_top = gfx_rgb(3, 5, 26);
+        sky_mid = gfx_rgb(14, 20, 58);
+        sky_bot = gfx_rgb(38, 52, 104);
+        sun = gfx_rgb(238, 244, 255);
+        cloud_light = gfx_rgb(96, 110, 160);
+        cloud_shade = gfx_rgb(30, 38, 78);
+        far = gfx_rgb(26, 34, 74);
+        mid = gfx_rgb(18, 42, 72);
+        near = gfx_rgb(8, 34, 44);
+        water_top = gfx_rgb(20, 34, 76);
+        water_bot = gfx_rgb(5, 14, 36);
+    } else if palette == 2 {
+        sky_top = gfx_rgb(255, 138, 66);
+        sky_mid = gfx_rgb(255, 186, 96);
+        sky_bot = gfx_rgb(255, 232, 178);
+        sun = gfx_rgb(255, 246, 214);
+        cloud_light = gfx_rgb(255, 240, 214);
+        cloud_shade = gfx_rgb(226, 150, 96);
+        far = gfx_rgb(222, 148, 82);
+        mid = gfx_rgb(196, 112, 58);
+        near = gfx_rgb(166, 88, 44);
+        water_top = gfx_rgb(240, 178, 104);
+        water_bot = gfx_rgb(196, 120, 62);
+    } else if palette == 3 {
+        sky_top = gfx_rgb(10, 84, 156);
+        sky_mid = gfx_rgb(38, 150, 204);
+        sky_bot = gfx_rgb(156, 230, 240);
+        sun = gfx_rgb(255, 240, 168);
+        cloud_light = gfx_rgb(255, 255, 255);
+        cloud_shade = gfx_rgb(150, 200, 232);
+        far = gfx_rgb(24, 116, 142);
+        mid = gfx_rgb(12, 138, 150);
+        near = gfx_rgb(6, 104, 120);
+        water_top = gfx_rgb(28, 160, 190);
+        water_bot = gfx_rgb(6, 84, 130);
+    }
+    let horizon = h * 76 / 100;
+    // Sky: three-stop gradient, dithered by row pairs.
+    var y = 0;
+    while y < horizon {
+        let t = y * 1000 / horizon;
+        canvas.fill_rect(x0, y0 + y, w, 1,
+            scene_lerp3(sky_top, sky_mid, sky_bot, t));
+        y = y + 1;
+    }
+    // Stars (night) with varied brightness.
+    if palette == 1 {
+        var s = 0;
+        while s < 130 {
+            let sx = (s * 197 + 53) % w;
+            let sy = (s * 113 + 29) % (h * 58 / 100);
+            let tw = 120 + (s * 37 + phase_milli / 8) % 130;
+            gfx_fill_circle_aa(canvas, x0 + sx, y0 + sy,
+                if s % 9 == 0 { 2 } else { 1 },
+                gfx_rgb(255, 255, 255), tw);
+            s = s + 1;
+        }
+    }
+    // Sun / moon on an eased arc with layered glow.
+    let sun_x = x0 + w / 7 + w * 5 / 7 * phase_milli / 1000;
+    let arc = phase_milli * (1000 - phase_milli) / 250;
+    let sun_y = y0 + h * 46 / 100
+        - h * 32 / 100 * arc / 1000;
+    let sun_r = h / 8;
+    var glow = 4;
+    while glow >= 1 {
+        gfx_fill_circle_aa(canvas, sun_x, sun_y,
+            sun_r + glow * sun_r / 2, sun,
+            16 + (4 - glow) * 14);
+        glow = glow - 1;
+    }
+    gfx_fill_circle_aa(canvas, sun_x, sun_y, sun_r,
+                       sun, 255);
+    gfx_fill_circle_aa(canvas, sun_x - sun_r / 4,
+                       sun_y - sun_r / 4, sun_r * 3 / 4,
+                       gfx_shade(sun, 90), 160);
+    if palette == 1 {
+        gfx_fill_circle_aa(canvas, sun_x + sun_r / 2,
+            sun_y - sun_r / 5, sun_r * 4 / 5,
+            sky_mid, 255);
+    }
+    // Clouds with parallax (far slow, near fast).
+    var cloud = 0;
+    while cloud < 5 {
+        let speed = 180 + cloud * 140;
+        let drift = (phase_milli * w * speed / 1000000
+            + cloud * w / 3) % (w + 240) - 120;
+        let cx = x0 + drift;
+        let cy = y0 + h / 10 + cloud * h / 13;
+        let cr = h / 16 + cloud * h / 90;
+        var alpha = 205;
+        if palette == 1 { alpha = 120; }
+        scene_cloud(canvas, cx, cy, cr, cloud_light,
+                    cloud_shade, alpha);
+        cloud = cloud + 1;
+    }
+    // Mountain ridges, far to near, with haze between.
+    let far_peaks: List<Int> = [0, 62, 14, 40, 28, 55,
+        42, 34, 58, 52, 72, 38, 86, 54, 100, 44];
+    scene_ridge(canvas, x0, y0, w, h, horizon,
+                &far_peaks, far, gfx_shade(far, 130),
+                palette != 2);
+    var haze_y = horizon - h / 9;
+    while haze_y < horizon {
+        let ha = (haze_y - (horizon - h / 9)) * 46
+            / gfx_max_int(h / 9, 1);
+        var hx = 0;
+        while hx < w {
+            canvas.blend_pixel(x0 + hx, y0 + haze_y,
+                               sky_bot, ha);
+            hx = hx + 1;
+        }
+        haze_y = haze_y + 1;
+    }
+    let mid_peaks: List<Int> = [0, 70, 16, 50, 34, 64,
+        50, 46, 66, 62, 82, 52, 100, 66];
+    scene_ridge(canvas, x0, y0, w, h, horizon,
+                &mid_peaks, mid, gfx_shade(mid, 120),
+                false);
+    let near_peaks: List<Int> = [0, 78, 20, 62, 40, 74,
+        60, 60, 80, 72, 100, 64];
+    scene_ridge(canvas, x0, y0, w, h, horizon,
+                &near_peaks, near, gfx_shade(near, 110),
+                false);
+    // Lake: gradient, sun glitter column, ripples.
+    y = horizon;
+    while y < h {
+        let t = (y - horizon) * 1000
+            / gfx_max_int(h - horizon, 1);
+        canvas.fill_rect(x0, y0 + y, w, 1,
+            gfx_lerp_color(water_top, water_bot, t));
+        y = y + 1;
+    }
+    var ripple = 0;
+    while ripple < 46 {
+        let ry = horizon + 4
+            + (ripple * 53) % gfx_max_int(h - horizon - 8, 1);
+        let depth = (ry - horizon) * 1000
+            / gfx_max_int(h - horizon, 1);
+        let spread = w / 18 + depth * w / 7 / 1000;
+        let wobble = ((phase_milli / 6 + ripple * 71) % 41)
+            - 20;
+        let rx = sun_x + wobble * spread / 40
+            + ((ripple * 97) % spread) - spread / 2;
+        let rw = 6 + depth * w / 14 / 1000;
+        canvas.fill_rect(rx - rw / 2, y0 + ry, rw, 2,
+                         sun);
+        ripple = ripple + 1;
+    }
+    var line = 0;
+    while line < 22 {
+        let ly = horizon + 3
+            + (line * 37) % gfx_max_int(h - horizon - 6, 1);
+        let lx = x0 + (line * 149
+            + phase_milli / 9) % w;
+        canvas.fill_rect(lx, y0 + ly, w / 16, 1,
+                         gfx_shade(water_top, 150));
+        line = line + 1;
+    }
+    // Pine foreground silhouettes with depth sizes.
+    var tree = 0;
+    while tree < 9 {
+        let tx = x0 + (tree * 173 + 31) % w;
+        let tsize = h / 6 + (tree % 3) * h / 14;
+        scene_pine(canvas, tx, y0 + horizon + h / 40,
+                   tsize, gfx_shade(near, 0 - 70));
+        tree = tree + 1;
+    }
+    // Birds gliding with phase.
+    var bird = 0;
+    while bird < 5 {
+        let bx = x0 + (phase_milli * w / 650
+            + bird * w / 4) % w;
+        let by = y0 + h / 7 + bird * h / 20
+            + ((phase_milli / 20 + bird * 13) % 9) - 4;
+        let bs = 4 + bird + h / 90;
+        let ink = gfx_rgb(18, 20, 44);
+        gfx_draw_line_thick_aa(canvas, bx - bs, by,
+            bx, by - bs / 2, ink, 220, 2);
+        gfx_draw_line_thick_aa(canvas, bx, by - bs / 2,
+            bx + bs, by, ink, 220, 2);
+        bird = bird + 1;
+    }
+}
+fn scene_canvas(w: Int, h: Int, palette: Int,
+                phase_milli: Int) -> GfxCanvas {
+    var c = gfx_canvas_new(w, h, gfx_rgb(10, 14, 38));
+    scene_paint(&mut c, 0, 0, w, h, palette, phase_milli);
+    return c;
+}

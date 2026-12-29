@@ -1,0 +1,113 @@
+// cat2: IoT domain library (written in YEV, category sweep group2).
+// Device registry facts, telemetry validation/alerts and MQTT topic
+// naming. Transport is std/mqtt.yev; BLE decisions std/bluetooth_nfc.yev.
+
+struct Cat2Device {
+    id: String,
+    name: String,
+    kind: String,
+    online: Bool,
+    last_seen_ms: Int,
+    battery_pct: Int
+}
+struct Cat2Reading {
+    device_id: String,
+    metric: String,
+    value: Float,
+    at_ms: Int
+}
+
+fn cat2_iot_copy(s: &String) -> String {
+    return s.slice(0, s.len());
+}
+fn cat2_iot_device_new(id: &String, name: &String, kind: &String,
+        now_ms: Int, battery_pct: Int) -> Cat2Device {
+    return Cat2Device {
+        id: cat2_iot_copy(id), name: cat2_iot_copy(name),
+        kind: cat2_iot_copy(kind), online: true,
+        last_seen_ms: now_ms, battery_pct: battery_pct
+    };
+}
+fn cat2_iot_device_stale(dev: &Cat2Device, now_ms: Int,
+        threshold_ms: Int) -> Bool {
+    return !dev.online || now_ms - dev.last_seen_ms > threshold_ms;
+}
+fn cat2_iot_reading_valid(r: &Cat2Reading) -> Bool {
+    if r.device_id.len() == 0 || r.at_ms < 0 { return false; }
+    if &r.metric == &"temperature" {
+        return r.value >= 0.0 - 60.0 && r.value <= 80.0;
+    }
+    if &r.metric == &"humidity" || &r.metric == &"battery" {
+        return r.value >= 0.0 && r.value <= 100.0;
+    }
+    if &r.metric == &"co2" {
+        return r.value >= 300.0 && r.value <= 10000.0;
+    }
+    if &r.metric == &"pressure" {
+        return r.value >= 800.0 && r.value <= 1100.0;
+    }
+    return false;
+}
+// 0 ok, 1 warning, 2 critical. Unknown metric = 1 (never silently ok).
+fn cat2_iot_alert_level(metric: &String, value: Float) -> Int {
+    if metric == &"temperature" {
+        if value >= 40.0 || value <= 0.0 { return 2; }
+        if value >= 32.0 || value <= 5.0 { return 1; }
+        return 0;
+    }
+    if metric == &"humidity" {
+        if value >= 90.0 || value <= 10.0 { return 2; }
+        if value >= 75.0 || value <= 25.0 { return 1; }
+        return 0;
+    }
+    if metric == &"co2" {
+        if value >= 2000.0 { return 2; }
+        if value >= 1000.0 { return 1; }
+        return 0;
+    }
+    if metric == &"battery" {
+        if value <= 10.0 { return 2; }
+        if value <= 25.0 { return 1; }
+        return 0;
+    }
+    if metric == &"pressure" { return 0; }
+    return 1;
+}
+fn cat2_iot_telemetry_topic(device_id: &String,
+        metric: &String) -> String {
+    return "devices/" + cat2_iot_copy(device_id)
+        + "/telemetry/" + cat2_iot_copy(metric);
+}
+fn cat2_iot_command_topic(device_id: &String,
+        action: &String) -> String {
+    return "devices/" + cat2_iot_copy(device_id)
+        + "/cmd/" + cat2_iot_copy(action);
+}
+fn cat2_iot_average(readings: &List<Cat2Reading>,
+        metric: &String) -> Float {
+    var sum = 0.0;
+    var count = 0;
+    var i = 0;
+    while i < readings.len() {
+        if &readings[i].metric == metric {
+            sum = sum + readings[i].value;
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    if count == 0 { return 0.0; }
+    return sum / toFloat(count);
+}
+fn cat2_iot_alert_count(readings: &List<Cat2Reading>,
+        min_level: Int) -> Int {
+    var count = 0;
+    var i = 0;
+    while i < readings.len() {
+        if cat2_iot_alert_level(&readings[i].metric,
+                readings[i].value) >= min_level {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}

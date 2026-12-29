@@ -1,0 +1,18 @@
+// Runnable example for std/pdf.yev (see docs/std/pdf.md).
+// Build and run: yevc run examples/std/pdf.yev
+// Expected stdout:
+// pdf_valid=true
+// pages=2
+// has_title=true
+import "../../std/pdf.yev";
+
+fn main() -> Int {
+    var doc = pdf_new(&"YEV Report");
+    pdf_add_page(&mut doc, &"Hello from YEV\nSecond line (ok)");
+    pdf_add_page(&mut doc, &"Page two");
+    let rendered = pdf_render(&doc);
+    println("pdf_valid=" + to_string(pdf_is_valid_header(&rendered)));
+    println("pages=" + to_string(doc.pages.len()));
+    println("has_title=" + to_string(rendered.len() > 400));
+    return 0;
+}

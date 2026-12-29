@@ -1,0 +1,515 @@
+// YEV image library (written in YEV): one door for every
+// still-image format the media engine speaks, plus the
+// filters and analysis a photo app actually needs.
+//
+// std/media.yev owns the codecs (PNG/JPEG/BMP/GIF encode and
+// decode, all real); this unit adds what was missing above
+// them: format sniffing from magic bytes, decode/encode/
+// load/save dispatch by format, convolution filters (box
+// blur, sharpen, Sobel edges), colour grades (sepia,
+// posterize, saturation, contrast, vignette), histogram /
+// average / dominant colour analysis, fit-inside-box and
+// square thumbnails, blending and overlay compositing.
+//
+// Honest scope: no WebP/HEIC/AVIF codec exists in YEV yet,
+// so those sniff as IMG_FORMAT_UNKNOWN and decode refuses
+// (None) instead of guessing. Alpha is flattened onto the
+// canvas RGB model of std/gfx.yev. Every filter returns a
+// new canvas and never mutates its input.
+
+import "media.yev";
+
+const IMG_FORMAT_UNKNOWN: Int = 0;
+const IMG_FORMAT_PNG: Int = 1;
+const IMG_FORMAT_JPEG: Int = 2;
+const IMG_FORMAT_BMP: Int = 3;
+const IMG_FORMAT_GIF: Int = 4;
+const IMG_FORMAT_PPM: Int = 5;
+
+fn img_clamp_byte(v: Int) -> Int {
+    if v < 0 { return 0; }
+    if v > 255 { return 255; }
+    return v;
+}
+fn img_abs(v: Int) -> Int {
+    if v < 0 { return 0 - v; }
+    return v;
+}
+fn img_luminance(c: Int) -> Int {
+    return (gfx_red_of(c) * 299 + gfx_green_of(c) * 587
+        + gfx_blue_of(c) * 114) / 1000;
+}
+
+// ---- format sniffing / dispatch ----
+
+fn img_sniff(data: &String) -> Int {
+    if data.len() >= 8
+        && data.byte_at(0) == 137 && data.byte_at(1) == 80
+        && data.byte_at(2) == 78 && data.byte_at(3) == 71 {
+        return IMG_FORMAT_PNG;
+    }
+    if data.len() >= 3
+        && data.byte_at(0) == 255 && data.byte_at(1) == 216
+        && data.byte_at(2) == 255 {
+        return IMG_FORMAT_JPEG;
+    }
+    if data.len() >= 2
+        && data.byte_at(0) == 66 && data.byte_at(1) == 77 {
+        return IMG_FORMAT_BMP;
+    }
+    if data.len() >= 6
+        && data.byte_at(0) == 71 && data.byte_at(1) == 73
+        && data.byte_at(2) == 70 && data.byte_at(3) == 56 {
+        return IMG_FORMAT_GIF;
+    }
+    if data.len() >= 2
+        && data.byte_at(0) == 80
+        && (data.byte_at(1) == 51 || data.byte_at(1) == 54) {
+        return IMG_FORMAT_PPM;
+    }
+    return IMG_FORMAT_UNKNOWN;
+}
+fn img_format_name(format: Int) -> String {
+    if format == IMG_FORMAT_PNG { return "png"; }
+    if format == IMG_FORMAT_JPEG { return "jpeg"; }
+    if format == IMG_FORMAT_BMP { return "bmp"; }
+    if format == IMG_FORMAT_GIF { return "gif"; }
+    if format == IMG_FORMAT_PPM { return "ppm"; }
+    return "unknown";
+}
+fn img_format_extension(format: Int) -> String {
+    if format == IMG_FORMAT_JPEG { return "jpg"; }
+    return img_format_name(format);
+}
+
+fn img_decode(data: &String) -> Option<GfxCanvas> {
+    let format = img_sniff(data);
+    if format == IMG_FORMAT_PNG {
+        return media_png_decode_canvas(data);
+    }
+    if format == IMG_FORMAT_JPEG {
+        return media_jpeg_decode_canvas(data);
+    }
+    if format == IMG_FORMAT_BMP {
+        return media_bmp_decode(data);
+    }
+    if format == IMG_FORMAT_GIF {
+        return media_gif_decode(data);
+    }
+    if format == IMG_FORMAT_PPM {
+        return gfx_parse_ppm(data);
+    }
+    return Option::None;
+}
+// quality is JPEG-only (1..100, clamped by the codec).
+// Unknown format or an empty canvas gives "".
+fn img_encode(canvas: &GfxCanvas, format: Int,
+              quality: Int) -> String {
+    if canvas.is_empty() { return ""; }
+    if format == IMG_FORMAT_PNG {
+        return media_png_encode_compressed(canvas);
+    }
+    if format == IMG_FORMAT_JPEG {
+        return media_jpeg_encode(canvas, quality);
+    }
+    if format == IMG_FORMAT_BMP {
+        return media_bmp_encode(canvas);
+    }
+    if format == IMG_FORMAT_GIF {
+        return media_gif_encode(canvas);
+    }
+    if format == IMG_FORMAT_PPM {
+        return gfx_ppm_bytes(canvas);
+    }
+    return "";
+}
+fn img_load(path: &String) -> Option<GfxCanvas> {
+    match read_file(path) {
+        Ok(data) => { return img_decode(&data); },
+        Err(e) => { return Option::None; },
+    };
+}
+fn img_save(canvas: &GfxCanvas, path: &String,
+            format: Int, quality: Int) -> Bool {
+    let bytes = img_encode(canvas, format, quality);
+    if bytes.len() == 0 { return false; }
+    return write_file(path, &bytes);
+}
+
+// ---- colour grades (new canvas, input untouched) ----
+
+fn img_map_pixels(canvas: &GfxCanvas, kind: Int,
+                  amount: Int) -> GfxCanvas {
+    var out = gfx_canvas_new(canvas.w, canvas.h, GFX_BLACK);
+    if canvas.is_empty() { return gfx_canvas_new(canvas.w, canvas.h, GFX_BLACK); }
+    var i = 0;
+    while i < canvas.pixels.len() {
+        let c = canvas.pixels[i];
+        let r = gfx_red_of(c);
+        let g = gfx_green_of(c);
+        let b = gfx_blue_of(c);
+        var nr = r;
+        var ng = g;
+        var nb = b;
+        if kind == 1 {
+            // sepia
+            nr = img_clamp_byte((r * 393 + g * 769 + b * 189) / 1000);
+            ng = img_clamp_byte((r * 349 + g * 686 + b * 168) / 1000);
+            nb = img_clamp_byte((r * 272 + g * 534 + b * 131) / 1000);
+        } else if kind == 2 {
+            // posterize to `amount` levels per channel
+            var levels = amount;
+            if levels < 2 { levels = 2; }
+            if levels > 32 { levels = 32; }
+            let step = 255 / (levels - 1);
+            nr = img_clamp_byte((r / step) * step);
+            ng = img_clamp_byte((g / step) * step);
+            nb = img_clamp_byte((b / step) * step);
+        } else if kind == 3 {
+            // saturation, amount per-mille (1000 = unchanged)
+            let lum = img_luminance(c);
+            nr = img_clamp_byte(lum + (r - lum) * amount / 1000);
+            ng = img_clamp_byte(lum + (g - lum) * amount / 1000);
+            nb = img_clamp_byte(lum + (b - lum) * amount / 1000);
+        } else if kind == 4 {
+            // contrast, amount per-mille (1000 = unchanged)
+            nr = img_clamp_byte(128 + (r - 128) * amount / 1000);
+            ng = img_clamp_byte(128 + (g - 128) * amount / 1000);
+            nb = img_clamp_byte(128 + (b - 128) * amount / 1000);
+        } else if kind == 5 {
+            // warm (+) / cool (-) shift, amount -100..100
+            nr = img_clamp_byte(r + amount);
+            nb = img_clamp_byte(b - amount);
+        }
+        out.pixels[i] = gfx_rgb(nr, ng, nb);
+        i = i + 1;
+    }
+    return out;
+}
+fn img_sepia(canvas: &GfxCanvas) -> GfxCanvas {
+    return img_map_pixels(canvas, 1, 0);
+}
+fn img_posterize(canvas: &GfxCanvas, levels: Int) -> GfxCanvas {
+    return img_map_pixels(canvas, 2, levels);
+}
+fn img_saturation(canvas: &GfxCanvas,
+                  per_mille: Int) -> GfxCanvas {
+    return img_map_pixels(canvas, 3, per_mille);
+}
+fn img_contrast(canvas: &GfxCanvas,
+                per_mille: Int) -> GfxCanvas {
+    return img_map_pixels(canvas, 4, per_mille);
+}
+fn img_temperature(canvas: &GfxCanvas,
+                   shift: Int) -> GfxCanvas {
+    return img_map_pixels(canvas, 5, shift);
+}
+
+// Darken towards the corners. strength per-mille of the
+// corner darkening (0 = none, 1000 = black corners).
+fn img_vignette(canvas: &GfxCanvas,
+                strength: Int) -> GfxCanvas {
+    var out = canvas.clone();
+    if canvas.is_empty() || strength <= 0 { return canvas.clone(); }
+    let cx = canvas.w / 2;
+    let cy = canvas.h / 2;
+    let max_d2 = cx * cx + cy * cy;
+    if max_d2 <= 0 { return canvas.clone(); }
+    var y = 0;
+    while y < canvas.h {
+        var x = 0;
+        while x < canvas.w {
+            let dx = x - cx;
+            let dy = y - cy;
+            let d2 = dx * dx + dy * dy;
+            let dark = strength * d2 / max_d2;
+            let keep = 1000 - dark;
+            let c = canvas.pixels[y * canvas.w + x];
+            out.pixels[y * canvas.w + x] = gfx_rgb(
+                gfx_red_of(c) * keep / 1000,
+                gfx_green_of(c) * keep / 1000,
+                gfx_blue_of(c) * keep / 1000);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+// ---- convolution filters ----
+
+// 3x3 kernel convolution with edge clamping. Kernel is
+// row-major 9 weights; divisor 0 means "sum of weights"
+// (or 1 when that sum is 0, e.g. edge kernels).
+fn img_convolve(canvas: &GfxCanvas, kernel: &List<Int>,
+                divisor: Int, bias: Int) -> GfxCanvas {
+    var out = gfx_canvas_new(canvas.w, canvas.h, GFX_BLACK);
+    if canvas.is_empty() || kernel.len() != 9 { return gfx_canvas_new(canvas.w, canvas.h, GFX_BLACK); }
+    var div = divisor;
+    if div == 0 {
+        var s = 0;
+        var k = 0;
+        while k < 9 { s = s + kernel[k]; k = k + 1; }
+        div = s;
+        if div == 0 { div = 1; }
+    }
+    var y = 0;
+    while y < canvas.h {
+        var x = 0;
+        while x < canvas.w {
+            var sr = 0;
+            var sg = 0;
+            var sb = 0;
+            var ky = 0 - 1;
+            while ky <= 1 {
+                var sy = y + ky;
+                if sy < 0 { sy = 0; }
+                if sy >= canvas.h { sy = canvas.h - 1; }
+                var kx = 0 - 1;
+                while kx <= 1 {
+                    var sx = x + kx;
+                    if sx < 0 { sx = 0; }
+                    if sx >= canvas.w { sx = canvas.w - 1; }
+                    let wgt = kernel[(ky + 1) * 3 + (kx + 1)];
+                    let c = canvas.pixels[sy * canvas.w + sx];
+                    sr = sr + gfx_red_of(c) * wgt;
+                    sg = sg + gfx_green_of(c) * wgt;
+                    sb = sb + gfx_blue_of(c) * wgt;
+                    kx = kx + 1;
+                }
+                ky = ky + 1;
+            }
+            out.pixels[y * canvas.w + x] = gfx_rgb(
+                img_clamp_byte(sr / div + bias),
+                img_clamp_byte(sg / div + bias),
+                img_clamp_byte(sb / div + bias));
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+// Box blur; passes 1..8 (each pass is one 3x3 mean).
+fn img_blur(canvas: &GfxCanvas, passes: Int) -> GfxCanvas {
+    let kernel: List<Int> = [1, 1, 1, 1, 1, 1, 1, 1, 1];
+    var cur = canvas.clone();
+    var n = passes;
+    if n < 1 { n = 1; }
+    if n > 8 { n = 8; }
+    var i = 0;
+    while i < n {
+        cur = img_convolve(&cur, &kernel, 9, 0);
+        i = i + 1;
+    }
+    return cur;
+}
+fn img_sharpen(canvas: &GfxCanvas) -> GfxCanvas {
+    let kernel: List<Int> = [0, 0 - 1, 0, 0 - 1, 5, 0 - 1,
+                             0, 0 - 1, 0];
+    return img_convolve(canvas, &kernel, 1, 0);
+}
+// Sobel edge magnitude as a grayscale canvas.
+fn img_edges(canvas: &GfxCanvas) -> GfxCanvas {
+    var out = gfx_canvas_new(canvas.w, canvas.h, GFX_BLACK);
+    if canvas.is_empty() { return gfx_canvas_new(canvas.w, canvas.h, GFX_BLACK); }
+    var y = 0;
+    while y < canvas.h {
+        var x = 0;
+        while x < canvas.w {
+            var gx = 0;
+            var gy = 0;
+            var ky = 0 - 1;
+            while ky <= 1 {
+                var sy = y + ky;
+                if sy < 0 { sy = 0; }
+                if sy >= canvas.h { sy = canvas.h - 1; }
+                var kx = 0 - 1;
+                while kx <= 1 {
+                    var sx = x + kx;
+                    if sx < 0 { sx = 0; }
+                    if sx >= canvas.w { sx = canvas.w - 1; }
+                    let lum = img_luminance(
+                        canvas.pixels[sy * canvas.w + sx]);
+                    var wx = kx;
+                    var wy = ky;
+                    if kx == 0 { wy = ky * 2; }
+                    if ky == 0 { wx = kx * 2; }
+                    gx = gx + lum * wx;
+                    gy = gy + lum * wy;
+                    kx = kx + 1;
+                }
+                ky = ky + 1;
+            }
+            let mag = img_clamp_byte(
+                (img_abs(gx) + img_abs(gy)) / 4);
+            out.pixels[y * canvas.w + x] =
+                gfx_rgb(mag, mag, mag);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return out;
+}
+
+// ---- analysis ----
+
+// 256 luminance buckets.
+fn img_histogram(canvas: &GfxCanvas) -> List<Int> {
+    var hist: List<Int> = [];
+    hist.resize(256, 0);
+    var i = 0;
+    while i < canvas.pixels.len() {
+        let lum = img_luminance(canvas.pixels[i]);
+        hist[lum] = hist[lum] + 1;
+        i = i + 1;
+    }
+    return hist;
+}
+fn img_average_color(canvas: &GfxCanvas) -> Int {
+    if canvas.pixels.len() == 0 { return GFX_BLACK; }
+    var sr = 0;
+    var sg = 0;
+    var sb = 0;
+    var i = 0;
+    while i < canvas.pixels.len() {
+        let c = canvas.pixels[i];
+        sr = sr + gfx_red_of(c);
+        sg = sg + gfx_green_of(c);
+        sb = sb + gfx_blue_of(c);
+        i = i + 1;
+    }
+    let n = canvas.pixels.len();
+    return gfx_rgb(sr / n, sg / n, sb / n);
+}
+// Most common colour in a 4x4x4 quantised cube, reported
+// as the cube centre. Ties keep the first bucket seen.
+fn img_dominant_color(canvas: &GfxCanvas) -> Int {
+    if canvas.pixels.len() == 0 { return GFX_BLACK; }
+    var counts: List<Int> = [];
+    counts.resize(64, 0);
+    var i = 0;
+    while i < canvas.pixels.len() {
+        let c = canvas.pixels[i];
+        let bucket = (gfx_red_of(c) / 64) * 16
+            + (gfx_green_of(c) / 64) * 4
+            + (gfx_blue_of(c) / 64);
+        counts[bucket] = counts[bucket] + 1;
+        i = i + 1;
+    }
+    var best = 0;
+    var k = 1;
+    while k < 64 {
+        if counts[k] > counts[best] { best = k; }
+        k = k + 1;
+    }
+    return gfx_rgb((best / 16) * 64 + 32,
+                   ((best / 4) % 4) * 64 + 32,
+                   (best % 4) * 64 + 32);
+}
+// Mean luminance per-mille of full white (0..1000).
+fn img_brightness_milli(canvas: &GfxCanvas) -> Int {
+    if canvas.pixels.len() == 0 { return 0; }
+    var sum = 0;
+    var i = 0;
+    while i < canvas.pixels.len() {
+        sum = sum + img_luminance(canvas.pixels[i]);
+        i = i + 1;
+    }
+    return sum * 1000 / (canvas.pixels.len() * 255);
+}
+
+// ---- geometry / compositing ----
+
+// Fit inside max_w x max_h keeping aspect; never upscales
+// beyond the source unless allow_upscale is true.
+fn img_fit(canvas: &GfxCanvas, max_w: Int, max_h: Int,
+           allow_upscale: Bool) -> GfxCanvas {
+    if canvas.is_empty() || max_w <= 0 || max_h <= 0 {
+        return gfx_canvas_new(0, 0, GFX_BLACK);
+    }
+    var w = canvas.w;
+    var h = canvas.h;
+    if allow_upscale || w > max_w || h > max_h {
+        // scale = min(max_w/w, max_h/h) in per-mille
+        var scale = max_w * 1000 / w;
+        let scale_h = max_h * 1000 / h;
+        if scale_h < scale { scale = scale_h; }
+        w = w * scale / 1000;
+        h = h * scale / 1000;
+        if w < 1 { w = 1; }
+        if h < 1 { h = 1; }
+    }
+    return media_image_resize(canvas, w, h);
+}
+// Centre-crop to square, then resize to size x size.
+fn img_thumbnail_square(canvas: &GfxCanvas,
+                        size: Int) -> GfxCanvas {
+    if canvas.is_empty() || size <= 0 {
+        return gfx_canvas_new(0, 0, GFX_BLACK);
+    }
+    var side = canvas.w;
+    if canvas.h < side { side = canvas.h; }
+    let cropped = media_image_crop(
+        canvas, (canvas.w - side) / 2,
+        (canvas.h - side) / 2, side, side);
+    return media_image_resize(&cropped, size, size);
+}
+// Per-pixel blend of two same-size canvases; alpha is the
+// weight of b (0..255). Mismatched sizes return a clone
+// of a (refusing to invent a geometry).
+fn img_blend(a: &GfxCanvas, b: &GfxCanvas,
+             alpha: Int) -> GfxCanvas {
+    var out = a.clone();
+    if a.w != b.w || a.h != b.h { return a.clone(); }
+    var i = 0;
+    while i < a.pixels.len() {
+        out.pixels[i] = gfx_blend(a.pixels[i], b.pixels[i],
+                                  alpha);
+        i = i + 1;
+    }
+    return out;
+}
+// Draw top over base at (x, y) with alpha, clipped.
+fn img_overlay(base: &GfxCanvas, top: &GfxCanvas,
+               x: Int, y: Int, alpha: Int) -> GfxCanvas {
+    var out = base.clone();
+    var ty = 0;
+    while ty < top.h {
+        var tx = 0;
+        while tx < top.w {
+            out.blend_pixel(x + tx, y + ty,
+                            top.pixels[ty * top.w + tx],
+                            alpha);
+            tx = tx + 1;
+        }
+        ty = ty + 1;
+    }
+    return out;
+}
+
+// Colour-bars + gradient test pattern (codec checks, UI
+// placeholders that are honestly a pattern, not a photo).
+fn img_test_pattern(w: Int, h: Int) -> GfxCanvas {
+    var c = gfx_canvas_new(w, h, GFX_BLACK);
+    if c.is_empty() { return gfx_canvas_new(0, 0, GFX_BLACK); }
+    let bars: List<Int> = [
+        gfx_rgb(255, 255, 255), gfx_rgb(255, 255, 0),
+        gfx_rgb(0, 255, 255), gfx_rgb(0, 255, 0),
+        gfx_rgb(255, 0, 255), gfx_rgb(255, 0, 0),
+        gfx_rgb(0, 0, 255), gfx_rgb(0, 0, 0)];
+    var y = 0;
+    while y < h {
+        var x = 0;
+        while x < w {
+            if y < h * 2 / 3 {
+                c.pixels[y * w + x] = bars[x * 8 / w];
+            } else {
+                let t = x * 255 / w;
+                c.pixels[y * w + x] = gfx_rgb(t, t, t);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return c;
+}

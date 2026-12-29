@@ -91,11 +91,15 @@ bearing_northwest=true
 
 ## Functions
 
-181 top-level functions. Methods on the types above are documented by their declarations in `std/geo.yev` and by `yevc doc std/geo.yev`.
+185 top-level functions. Methods on the types above are documented by their declarations in `std/geo.yev` and by `yevc doc std/geo.yev`.
 
 ```text
 fn geo_is_nan(x: Float) -> Bool
 fn geo_abs(x: Float) -> Float
+fn geo_is_inf(x: Float) -> Bool
+fn geo_trunc_float(x: Float) -> Float
+fn geo_bytes_eq_at(text: &String, at: Int, needle: &String) -> Bool
+fn geo_fmod_360(x: Float) -> Float
 fn geo_clamp(x: Float, lo: Float, hi: Float) -> Float
 fn geo_sqrt(x: Float) -> Float
 fn geo_reduce_angle(x: Float) -> Float

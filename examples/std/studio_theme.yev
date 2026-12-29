@@ -1,0 +1,14 @@
+// Runnable example for std/studio_theme.yev (see docs/std/studio_theme.md).
+// Build and run: yevc run examples/std/studio_theme.yev
+// Expected stdout:
+// dark-bg=11
+// accent=52
+// radius=18
+import "../../std/studio_theme.yev";
+
+fn main() -> Int {
+    println("dark-bg=" + to_string(gfx_red_of(theme_bg_top(true))));
+    println("accent=" + to_string(gfx_red_of(theme_accent())));
+    println("radius=" + to_string(theme_radius_card()));
+    return 0;
+}

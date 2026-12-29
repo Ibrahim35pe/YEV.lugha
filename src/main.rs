@@ -8105,16 +8105,16 @@ fn cmd_plugin_run(args: &[String]) -> ExitCode {
         }
     }
     // Compile the staged plugin plus a host-owned wrapper.
-    let work = work_dir.unwrap_or_else(|| {
-        std::env::temp_dir().join(format!(
-            "yev-plugin-run-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ))
-    });
+    let work = match work_dir {
+        Some(dir) => dir,
+        None => match fresh_temp_dir("plugin-run") {
+            Some(dir) => dir,
+            None => {
+                eprintln!("yevc: plugin-run: cannot create a fresh temp work dir");
+                return ExitCode::from(2);
+            }
+        },
+    };
     let out_dir = work.join("out");
     let src_dir = work.join("src");
     if let Err(e) =
@@ -10861,16 +10861,14 @@ fn source_identifiers_fallback(source: &str) -> Vec<String> {
 /// The permission one identifier needs in a build
 /// script: `""` none, `"!"` always refused.
 fn build_script_permission_for(name: &str) -> &'static str {
-    if matches!(name, "extern" | "unsafe" | "input") || name.starts_with("device_") {
-        return "!";
-    }
-    // Closure69-b: process execution is never available
-    // to a build script, under any permission grant.
-    // The Landlock execute confinement is the second
-    // line of defence; this scan is the first, and it
-    // must run before the io_/storage-write rule below
-    // would classify io_process_run as a file write.
-    if name == "io_process_run" || name.starts_with("process_") {
+    // Running an external process is never available to a
+    // build script or an isolated plugin, builtin or the
+    // std/process.yev wrapper family alike.
+    if matches!(name, "extern" | "unsafe" | "input")
+        || name.starts_with("device_")
+        || name.starts_with("proc_")
+        || matches!(name, "process_run" | "process_run_with")
+    {
         return "!";
     }
     // Closure23 round 2 audit: the std wrapper
@@ -13587,12 +13585,18 @@ fn run_test_binary(
 ) -> Result<(bool, bool), String> {
     let stdout_file = std::fs::File::create(stdout_path).map_err(|e| e.to_string())?;
     let stderr_file = std::fs::File::create(stderr_path).map_err(|e| e.to_string())?;
-    let mut child = std::process::Command::new(bin)
+    let mut command = std::process::Command::new(bin);
+    command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(stdout_file)
-        .stderr(stderr_file)
-        .spawn()
+        .stderr(stderr_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()
         .map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
@@ -13600,6 +13604,7 @@ fn run_test_binary(
             Ok(Some(status)) => return Ok((status.success(), false)),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    build_sandbox_linux::kill_process_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     return Ok((false, true));
@@ -14675,6 +14680,19 @@ mod tests {
             .iter()
             .map(|d| d.code)
             .collect()
+    }
+
+    #[test]
+    fn process_execution_is_refused_in_build_scripts() {
+        // The builtin and the std/process.yev wrapper
+        // family are always refused in build scripts and
+        // isolated plugins; lookalike names are not.
+        for name in ["proc_run", "process_run", "process_run_with"] {
+            assert_eq!(build_script_permission_for(name), "!", "{name}");
+        }
+        for name in ["process_data", "process_apis", "proceed"] {
+            assert_eq!(build_script_permission_for(name), "", "{name}");
+        }
     }
 
     #[test]
@@ -16092,12 +16110,18 @@ fn run_timed(
     let stdout_file = std::fs::File::create(stdout_path).map_err(|e| e.to_string())?;
     let stderr_file = std::fs::File::create(stderr_path).map_err(|e| e.to_string())?;
     let start = std::time::Instant::now();
-    let mut child = std::process::Command::new(bin)
+    let mut command = std::process::Command::new(bin);
+    command
         .args(prog_args)
         .stdin(std::process::Stdio::null())
         .stdout(stdout_file)
-        .stderr(stderr_file)
-        .spawn()
+        .stderr(stderr_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()
         .map_err(|e| e.to_string())?;
     let deadline = start + std::time::Duration::from_millis(timeout_ms);
     loop {
@@ -16105,6 +16129,7 @@ fn run_timed(
             Ok(Some(status)) => return Ok((start.elapsed(), status.success(), false)),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    build_sandbox_linux::kill_process_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     return Ok((start.elapsed(), false, true));

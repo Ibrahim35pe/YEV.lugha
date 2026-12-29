@@ -1,0 +1,23 @@
+// Runnable example for std/arabic_text.yev (see docs/std/arabic_text.md).
+// Build and run: yevc run examples/std/arabic_text.yev
+// Expected stdout:
+// graphemes=12
+// first=بِسْمِ
+// last3=١٢٣
+// stripped=بسم ٱلله ١٢٣
+// digits=123
+// truncated=بِسْمِ ٱ…
+import "../../std/arabic_text.yev";
+
+fn main() -> Int {
+    let s = "بِسْمِ ٱللَّهِ ١٢٣";
+    println("graphemes="
+        + to_string(utf8_safe_grapheme_count(&s)));
+    println("first=" + utf8_safe_slice_graphemes(&s, 0, 3));
+    println("last3=" + utf8_safe_slice_graphemes(&s, 0 - 3, 999));
+    println("stripped=" + arabic_strip_harakat(&s));
+    println("digits=" + arabic_normalize_digits(&"١٢٣"));
+    println("truncated="
+        + utf8_safe_truncate_graphemes(&s, 6, &"…"));
+    return 0;
+}

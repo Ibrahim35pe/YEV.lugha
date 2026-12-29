@@ -1,0 +1,239 @@
+// YEV cat3 MP4 probe (written in YEV, group3 sweep).
+//
+// std/video.yev models playback/HLS/DASH and std/video_frames
+// .yev writes real MJPEG-AVI/GIF, but nothing in YEV could even
+// open a real .mp4 and say what is inside it. This unit walks
+// the ISO-BMFF box tree of a real MP4/MOV file and reports the
+// facts a player UI needs before playback: major brand,
+// duration, display dimensions, track kinds, video/audio codec
+// fourccs and sample counts. It is a probe, honestly: it does
+// not decode H.264/HEVC/AAC samples -- on a phone that is the
+// platform codec's job through std/media_player.yev, exactly
+// as other languages delegate to ExoPlayer/AVFoundation.
+// Malformed boxes fail closed with a named error.
+
+struct Cat3Mp4Info {
+    ok: Bool,
+    error: String,
+    major_brand: String,
+    duration_ms: Int,
+    width: Int,
+    height: Int,
+    video_tracks: Int,
+    audio_tracks: Int,
+    video_codec: String,
+    audio_codec: String,
+    video_samples: Int,
+    audio_samples: Int,
+    has_faststart: Bool
+}
+
+fn cat3mp4_bad(error: &String) -> Cat3Mp4Info {
+    return Cat3Mp4Info {
+        ok: false, error: error.slice(0, error.len()),
+        major_brand: "", duration_ms: 0, width: 0, height: 0,
+        video_tracks: 0, audio_tracks: 0, video_codec: "",
+        audio_codec: "", video_samples: 0, audio_samples: 0,
+        has_faststart: false
+    };
+}
+fn cat3mp4_u32be(data: &String, at: Int) -> Int {
+    if at < 0 || at + 4 > data.len() {
+        return 0;
+    }
+    return (data.byte_at(at) << 24)
+        | (data.byte_at(at + 1) << 16)
+        | (data.byte_at(at + 2) << 8)
+        | data.byte_at(at + 3);
+}
+fn cat3mp4_u64be(data: &String, at: Int) -> Int {
+    // Durations/timescales fit i64 for any real file; the high
+    // word is folded in and absurd values saturate via the
+    // caller's timescale division guard.
+    let hi = cat3mp4_u32be(data, at);
+    let lo = cat3mp4_u32be(data, at + 4);
+    if hi > 2147483647 {
+        return 9223372036854775807;
+    }
+    return hi * 4294967296 + lo;
+}
+fn cat3mp4_tag(data: &String, at: Int) -> String {
+    if at < 0 || at + 4 > data.len() {
+        return "";
+    }
+    return data.slice(at, at + 4);
+}
+fn cat3mp4_is_container(tag: &String) -> Bool {
+    return tag == "moov" || tag == "trak" || tag == "mdia"
+        || tag == "minf" || tag == "stbl" || tag == "edts"
+        || tag == "dinf" || tag == "udta";
+}
+// Walk boxes in [start, end). track_kind carries the enclosing
+// trak's hdlr result (1 video, 2 audio, 0 unknown) so stsz /
+// stsd facts land on the right stream. Recursion depth is
+// bounded; every box is bounds-checked before it is read.
+fn cat3mp4_walk(data: &String, info: &mut Cat3Mp4Info,
+                start: Int, end: Int, depth: Int,
+                track_kind: Int) -> Bool {
+    if depth > 8 {
+        info.error = "box nesting too deep";
+        return false;
+    }
+    var pos = start;
+    var kind = track_kind;
+    while pos + 8 <= end && pos + 8 <= data.len() {
+        var size = cat3mp4_u32be(data, pos);
+        let tag = cat3mp4_tag(data, pos + 4);
+        var header = 8;
+        if size == 1 {
+            if pos + 16 > data.len() {
+                info.error = "truncated largesize box";
+                return false;
+            }
+            size = cat3mp4_u64be(data, pos + 8);
+            header = 16;
+        } else if size == 0 {
+            size = end - pos;
+        }
+        if size < header || pos + size > end
+            || pos + size > data.len() {
+            info.error = "box out of bounds: " + tag;
+            return false;
+        }
+        let body = pos + header;
+        let body_end = pos + size;
+        if tag == "ftyp" && body + 4 <= body_end {
+            info.major_brand = cat3mp4_tag(data, body);
+        } else if tag == "mvhd" && body + 20 <= body_end {
+            let version = data.byte_at(body);
+            var timescale = 0;
+            var duration = 0;
+            if version == 1 && body + 32 <= body_end {
+                timescale = cat3mp4_u32be(data, body + 20);
+                duration = cat3mp4_u64be(data, body + 24);
+            } else {
+                timescale = cat3mp4_u32be(data, body + 12);
+                duration = cat3mp4_u32be(data, body + 16);
+            }
+            if timescale > 0 {
+                info.duration_ms = duration / timescale * 1000
+                    + (duration % timescale) * 1000 / timescale;
+            }
+        } else if tag == "tkhd" && body_end - body >= 8 {
+            // Width/height are the last 8 bytes, 16.16 fixed.
+            let w = cat3mp4_u32be(data, body_end - 8) >> 16;
+            let h = cat3mp4_u32be(data, body_end - 4) >> 16;
+            if w > info.width {
+                info.width = w;
+            }
+            if h > info.height {
+                info.height = h;
+            }
+        } else if tag == "hdlr" && body + 12 <= body_end {
+            let handler = cat3mp4_tag(data, body + 8);
+            if handler == "vide" {
+                kind = 1;
+                info.video_tracks = info.video_tracks + 1;
+            } else if handler == "soun" {
+                kind = 2;
+                info.audio_tracks = info.audio_tracks + 1;
+            } else {
+                kind = 0;
+            }
+        } else if tag == "stsz" && body + 12 <= body_end {
+            let count = cat3mp4_u32be(data, body + 8);
+            if kind == 1 {
+                info.video_samples = count;
+            } else if kind == 2 {
+                info.audio_samples = count;
+            }
+        } else if tag == "stsd" && body + 16 <= body_end {
+            // First sample entry's format fourcc.
+            let format = cat3mp4_tag(data, body + 12);
+            if kind == 1 && info.video_codec.len() == 0 {
+                info.video_codec = format;
+            } else if kind == 2
+                && info.audio_codec.len() == 0 {
+                info.audio_codec = format;
+            }
+        } else if cat3mp4_is_container(&tag) {
+            var child_kind = kind;
+            if tag == "trak" {
+                child_kind = 0;
+            }
+            if !cat3mp4_walk(data, info, body, body_end,
+                             depth + 1, child_kind) {
+                return false;
+            }
+            if tag == "trak" {
+                kind = 0;
+            }
+        }
+        pos = pos + size;
+    }
+    return true;
+}
+fn cat3mp4_finish(info: &Cat3Mp4Info, ok: Bool,
+                   error: &String) -> Cat3Mp4Info {
+    return Cat3Mp4Info {
+        ok: ok, error: error.slice(0, error.len()),
+        major_brand: info.major_brand.slice(
+            0, info.major_brand.len()),
+        duration_ms: info.duration_ms,
+        width: info.width, height: info.height,
+        video_tracks: info.video_tracks,
+        audio_tracks: info.audio_tracks,
+        video_codec: info.video_codec.slice(
+            0, info.video_codec.len()),
+        audio_codec: info.audio_codec.slice(
+            0, info.audio_codec.len()),
+        video_samples: info.video_samples,
+        audio_samples: info.audio_samples,
+        has_faststart: info.has_faststart
+    };
+}
+fn cat3_mp4_probe(data: &String) -> Cat3Mp4Info {
+    var info = cat3mp4_bad(&"");
+    if data.len() < 8 {
+        return cat3mp4_bad(&"file too small");
+    }
+    if cat3mp4_tag(data, 4) != "ftyp" {
+        return cat3mp4_bad(&"missing ftyp box");
+    }
+    // Faststart: moov appears before mdat (streamable layout).
+    var pos = 0;
+    var moov_at = 0 - 1;
+    var mdat_at = 0 - 1;
+    while pos + 8 <= data.len() {
+        var size = cat3mp4_u32be(data, pos);
+        let tag = cat3mp4_tag(data, pos + 4);
+        if size == 1 {
+            size = cat3mp4_u64be(data, pos + 8);
+        } else if size == 0 {
+            size = data.len() - pos;
+        }
+        if size < 8 || pos + size > data.len() {
+            return cat3mp4_bad(
+                &("top-level box out of bounds: " + tag));
+        }
+        if tag == "moov" && moov_at < 0 {
+            moov_at = pos;
+        }
+        if tag == "mdat" && mdat_at < 0 {
+            mdat_at = pos;
+        }
+        pos = pos + size;
+    }
+    if moov_at < 0 {
+        return cat3mp4_bad(&"missing moov box");
+    }
+    info.has_faststart = mdat_at < 0 || moov_at < mdat_at;
+    if !cat3mp4_walk(data, &mut info, 0, data.len(), 0, 0) {
+        return cat3mp4_finish(&info, false, &info.error);
+    }
+    if info.video_tracks == 0 && info.audio_tracks == 0 {
+        return cat3mp4_finish(
+            &info, false, &"no audio or video track");
+    }
+    return cat3mp4_finish(&info, true, &"");
+}

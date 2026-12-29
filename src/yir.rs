@@ -347,7 +347,7 @@ impl YirModule {
             "yev_rt_io_fsync_fd",
             "yev_rt_io_ftruncate",
             "yev_rt_io_thread_id",
-            "yev_rt_io_process_run",
+            "yev_rt_proc_run",
             "yev_rt_fsync_file",
             "yev_rt_fsync_dir",
             "yev_rt_list_dir",
@@ -363,6 +363,8 @@ impl YirModule {
             "yev_rt_list_insert",
             "yev_rt_list_clear",
             "yev_rt_list_resize",
+            "yev_rt_list_copy_int",
+            "yev_rt_list_fill_range",
             "yev_rt_list_contains_int",
             "yev_rt_list_contains_string",
             "yev_rt_string_contains",
@@ -5723,13 +5725,6 @@ impl<'a> Lower<'a> {
                         | (Type::List(elem), "get")
                         | (Type::List(elem), "remove") => Some(Type::Option(elem.clone())),
                         (Type::List(_), "len") | (Type::Str, "len") => Some(Type::Int),
-                        // Closure69-c char API return types.
-                        (Type::Str, "byte_len") | (Type::Str, "char_count") => Some(Type::Int),
-                        (Type::Str, "is_valid_utf8") => Some(Type::Bool),
-                        (Type::Str, "char_at")
-                        | (Type::Str, "first_char")
-                        | (Type::Str, "last_char") => Some(Type::Option(Box::new(Type::Char))),
-                        (Type::Str, "chars") => Some(Type::List(Box::new(Type::Char))),
                         (Type::Str, _) => Some(Type::Str),
                         (other, _) => num_method(method).and_then(|m| num_method_ret(other, m)),
                     }
@@ -8956,693 +8951,6 @@ impl<'a> Lower<'a> {
         (t, Type::Unit)
     }
 
-    // ---- Closure69-c: Arabic-safe String char API ----
-    //
-    // `len`/`slice`/`byte_at` and `for b in s` are
-    // byte-based (kept for compatibility); these methods
-    // count and index by Unicode codepoint ("char"), so
-    // Arabic text is never split inside a multi-byte
-    // character. Decoding mirrors std/text.yev
-    // `text_decode_codepoint` exactly: a valid UTF-8
-    // sequence is one char; any invalid byte (stray
-    // continuation, overlong form, surrogate, value
-    // above U+10FFFF, truncated sequence) is one char
-    // whose codepoint is the byte value itself.
-    // `is_valid_utf8` distinguishes the two cases.
-    // Lowered inline over the existing byte runtime
-    // calls, so x86-64 and AArch64 share one semantics
-    // and no new runtime symbol is needed.
-
-    fn sc_load(&mut self, id: Local) -> Temp {
-        let t = self.temp(Type::Int);
-        self.emit(Inst::LoadLocal(t, id));
-        t
-    }
-
-    fn sc_store(&mut self, id: Local, v: Temp) {
-        self.emit(Inst::StoreLocal(id, v));
-    }
-
-    fn sc_store_const(&mut self, id: Local, v: i64) {
-        let t = self.const_int(v);
-        self.sc_store(id, t);
-    }
-
-    fn sc_bin(&mut self, op: BinOp, a: Temp, b: Temp) -> Temp {
-        let t = self.temp(Type::Int);
-        self.emit(Inst::Bin(t, op, a, b, Type::Int));
-        t
-    }
-
-    fn sc_bin_const(&mut self, op: BinOp, a: Temp, v: i64) -> Temp {
-        let b = self.const_int(v);
-        self.sc_bin(op, a, b)
-    }
-
-    fn sc_cmp(&mut self, op: BinOp, a: Temp, b: Temp) -> Temp {
-        let t = self.temp(Type::Bool);
-        self.emit(Inst::Bin(t, op, a, b, Type::Int));
-        t
-    }
-
-    fn sc_cmp_const(&mut self, op: BinOp, a: Temp, v: i64) -> Temp {
-        let b = self.const_int(v);
-        self.sc_cmp(op, a, b)
-    }
-
-    fn sc_and(&mut self, a: Temp, b: Temp) -> Temp {
-        let t = self.temp(Type::Bool);
-        self.emit(Inst::Bin(t, BinOp::And, a, b, Type::Bool));
-        t
-    }
-
-    fn sc_or(&mut self, a: Temp, b: Temp) -> Temp {
-        let t = self.temp(Type::Bool);
-        self.emit(Inst::Bin(t, BinOp::Or, a, b, Type::Bool));
-        t
-    }
-
-    fn sc_byte_at(&mut self, base_t: Temp, idx_t: Temp) -> Temp {
-        let t = self.temp(Type::Int);
-        self.emit(Inst::RtCall(
-            t,
-            "yev_rt_string_byte_at",
-            vec![base_t, idx_t],
-            Type::Int,
-        ));
-        t
-    }
-
-    fn sc_str_len(&mut self, base_t: Temp) -> Temp {
-        let t = self.temp(Type::Int);
-        self.emit(Inst::RtCall(
-            t,
-            "yev_rt_string_len",
-            vec![base_t],
-            Type::Int,
-        ));
-        t
-    }
-
-    /// Decode the char at byte offset `at_id` (caller
-    /// guarantees `at < len`) into `cp_id` / `step_id` /
-    /// `valid_id`, with std/text.yev semantics above.
-    #[allow(clippy::too_many_arguments)]
-    fn sc_decode(
-        &mut self,
-        base_t: Temp,
-        at_id: Local,
-        len_id: Local,
-        cp_id: Local,
-        step_id: Local,
-        valid_id: Local,
-    ) {
-        let b_id = self.new_local(Type::Int);
-        let want_id = self.new_local(Type::Int);
-        let acc_id = self.new_local(Type::Int);
-        let at_t = self.sc_load(at_id);
-        let b_t = self.sc_byte_at(base_t, at_t);
-        self.sc_store(b_id, b_t);
-        self.sc_store(cp_id, b_t);
-        self.sc_store_const(step_id, 1);
-        let ascii = self.sc_cmp_const(BinOp::Lt, b_t, 128);
-        self.emit(Inst::StoreLocal(valid_id, ascii));
-        self.sc_store_const(want_id, 1);
-        self.sc_store(acc_id, b_t);
-        let done_l = self.label("sc_dec_done");
-        let invalid_l = self.label("sc_dec_invalid");
-        // Classify the leading byte.
-        let cls3_l = self.label("sc_dec_cls3");
-        let cls4_l = self.label("sc_dec_cls4");
-        let cls_done_l = self.label("sc_dec_cls_done");
-        let b_t = self.sc_load(b_id);
-        let ge = self.sc_cmp_const(BinOp::Ge, b_t, 194);
-        let b_t = self.sc_load(b_id);
-        let le = self.sc_cmp_const(BinOp::Le, b_t, 223);
-        let is2 = self.sc_and(ge, le);
-        let set2_l = self.label("sc_dec_set2");
-        self.emit(Inst::BrCond(is2, set2_l.clone(), cls3_l.clone()));
-        self.emit(Inst::Label(set2_l));
-        self.sc_store_const(want_id, 2);
-        let b_t = self.sc_load(b_id);
-        let acc = self.sc_bin_const(BinOp::Sub, b_t, 192);
-        self.sc_store(acc_id, acc);
-        self.emit(Inst::Br(cls_done_l.clone()));
-        self.emit(Inst::Label(cls3_l));
-        let b_t = self.sc_load(b_id);
-        let ge = self.sc_cmp_const(BinOp::Ge, b_t, 224);
-        let b_t = self.sc_load(b_id);
-        let le = self.sc_cmp_const(BinOp::Le, b_t, 239);
-        let is3 = self.sc_and(ge, le);
-        let set3_l = self.label("sc_dec_set3");
-        self.emit(Inst::BrCond(is3, set3_l.clone(), cls4_l.clone()));
-        self.emit(Inst::Label(set3_l));
-        self.sc_store_const(want_id, 3);
-        let b_t = self.sc_load(b_id);
-        let acc = self.sc_bin_const(BinOp::Sub, b_t, 224);
-        self.sc_store(acc_id, acc);
-        self.emit(Inst::Br(cls_done_l.clone()));
-        self.emit(Inst::Label(cls4_l));
-        let b_t = self.sc_load(b_id);
-        let ge = self.sc_cmp_const(BinOp::Ge, b_t, 240);
-        let b_t = self.sc_load(b_id);
-        let le = self.sc_cmp_const(BinOp::Le, b_t, 244);
-        let is4 = self.sc_and(ge, le);
-        let set4_l = self.label("sc_dec_set4");
-        self.emit(Inst::BrCond(is4, set4_l.clone(), cls_done_l.clone()));
-        self.emit(Inst::Label(set4_l));
-        self.sc_store_const(want_id, 4);
-        let b_t = self.sc_load(b_id);
-        let acc = self.sc_bin_const(BinOp::Sub, b_t, 240);
-        self.sc_store(acc_id, acc);
-        self.emit(Inst::Br(cls_done_l.clone()));
-        self.emit(Inst::Label(cls_done_l));
-        // Single-byte char (ASCII or invalid lead): done.
-        let want_t = self.sc_load(want_id);
-        let single = self.sc_cmp_const(BinOp::Eq, want_t, 1);
-        let multi_l = self.label("sc_dec_multi");
-        self.emit(Inst::BrCond(single, done_l.clone(), multi_l.clone()));
-        self.emit(Inst::Label(multi_l));
-        // Truncated sequence at end of string: invalid.
-        let at_t = self.sc_load(at_id);
-        let want_t = self.sc_load(want_id);
-        let end_t = self.sc_bin(BinOp::Add, at_t, want_t);
-        let len_t = self.sc_load(len_id);
-        let trunc = self.sc_cmp(BinOp::Gt, end_t, len_t);
-        let cont_l = self.label("sc_dec_cont");
-        self.emit(Inst::BrCond(trunc, invalid_l.clone(), cont_l.clone()));
-        self.emit(Inst::Label(cont_l));
-        // Continuation bytes.
-        let i_id = self.new_local(Type::Int);
-        self.sc_store_const(i_id, 1);
-        let loop_l = self.label("sc_dec_loop");
-        let body_l = self.label("sc_dec_body");
-        let check_l = self.label("sc_dec_check");
-        self.emit(Inst::Br(loop_l.clone()));
-        self.emit(Inst::Label(loop_l.clone()));
-        let i_t = self.sc_load(i_id);
-        let want_t = self.sc_load(want_id);
-        let more = self.sc_cmp(BinOp::Lt, i_t, want_t);
-        self.emit(Inst::BrCond(more, body_l.clone(), check_l.clone()));
-        self.emit(Inst::Label(body_l));
-        let at_t = self.sc_load(at_id);
-        let i_t = self.sc_load(i_id);
-        let pos = self.sc_bin(BinOp::Add, at_t, i_t);
-        let c_t = self.sc_byte_at(base_t, pos);
-        let lo = self.sc_cmp_const(BinOp::Lt, c_t, 128);
-        let hi = self.sc_cmp_const(BinOp::Gt, c_t, 191);
-        let bad = self.sc_or(lo, hi);
-        let ok_l = self.label("sc_dec_ok");
-        self.emit(Inst::BrCond(bad, invalid_l.clone(), ok_l.clone()));
-        self.emit(Inst::Label(ok_l));
-        let acc_t = self.sc_load(acc_id);
-        let acc64 = self.sc_bin_const(BinOp::Mul, acc_t, 64);
-        let c64 = self.sc_bin_const(BinOp::Sub, c_t, 128);
-        let acc = self.sc_bin(BinOp::Add, acc64, c64);
-        self.sc_store(acc_id, acc);
-        let i_t = self.sc_load(i_id);
-        let i1 = self.sc_bin_const(BinOp::Add, i_t, 1);
-        self.sc_store(i_id, i1);
-        self.emit(Inst::Br(loop_l.clone()));
-        self.emit(Inst::Label(check_l));
-        // Overlong forms, surrogates, out of range.
-        let want_t = self.sc_load(want_id);
-        let w2 = self.sc_cmp_const(BinOp::Eq, want_t, 2);
-        let acc_t = self.sc_load(acc_id);
-        let small = self.sc_cmp_const(BinOp::Lt, acc_t, 128);
-        let bad = self.sc_and(w2, small);
-        let next_l = self.label("sc_dec_next3");
-        self.emit(Inst::BrCond(bad, invalid_l.clone(), next_l.clone()));
-        self.emit(Inst::Label(next_l));
-        let want_t = self.sc_load(want_id);
-        let w3 = self.sc_cmp_const(BinOp::Eq, want_t, 3);
-        let acc_t = self.sc_load(acc_id);
-        let small = self.sc_cmp_const(BinOp::Lt, acc_t, 2048);
-        let bad = self.sc_and(w3, small);
-        let next_l = self.label("sc_dec_next4");
-        self.emit(Inst::BrCond(bad, invalid_l.clone(), next_l.clone()));
-        self.emit(Inst::Label(next_l));
-        let want_t = self.sc_load(want_id);
-        let w4 = self.sc_cmp_const(BinOp::Eq, want_t, 4);
-        let acc_t = self.sc_load(acc_id);
-        let small = self.sc_cmp_const(BinOp::Lt, acc_t, 65536);
-        let bad = self.sc_and(w4, small);
-        let next_l = self.label("sc_dec_next_surr");
-        self.emit(Inst::BrCond(bad, invalid_l.clone(), next_l.clone()));
-        self.emit(Inst::Label(next_l));
-        let acc_t = self.sc_load(acc_id);
-        let ge = self.sc_cmp_const(BinOp::Ge, acc_t, 55296);
-        let acc_t = self.sc_load(acc_id);
-        let le = self.sc_cmp_const(BinOp::Le, acc_t, 57343);
-        let surr = self.sc_and(ge, le);
-        let next_l = self.label("sc_dec_next_range");
-        self.emit(Inst::BrCond(surr, invalid_l.clone(), next_l.clone()));
-        self.emit(Inst::Label(next_l));
-        let acc_t = self.sc_load(acc_id);
-        let big = self.sc_cmp_const(BinOp::Gt, acc_t, 1114111);
-        let good_l = self.label("sc_dec_good");
-        self.emit(Inst::BrCond(big, invalid_l.clone(), good_l.clone()));
-        self.emit(Inst::Label(good_l));
-        let acc_t = self.sc_load(acc_id);
-        self.sc_store(cp_id, acc_t);
-        let want_t = self.sc_load(want_id);
-        self.sc_store(step_id, want_t);
-        let true_t = self.const_bool(true);
-        self.emit(Inst::StoreLocal(valid_id, true_t));
-        self.emit(Inst::Br(done_l.clone()));
-        self.emit(Inst::Label(invalid_l));
-        let b_t = self.sc_load(b_id);
-        self.sc_store(cp_id, b_t);
-        self.sc_store_const(step_id, 1);
-        let false_t = self.const_bool(false);
-        self.emit(Inst::StoreLocal(valid_id, false_t));
-        self.emit(Inst::Br(done_l.clone()));
-        self.emit(Inst::Label(done_l));
-    }
-
-    /// Lower one closure69-c String char method.
-    fn string_char_method(&mut self, base_t: Temp, method: &str, args: &[Expr]) -> (Temp, Type) {
-        let len_id = self.new_local(Type::Int);
-        let len_t = self.sc_str_len(base_t);
-        self.sc_store(len_id, len_t);
-        let at_id = self.new_local(Type::Int);
-        let cp_id = self.new_local(Type::Int);
-        let step_id = self.new_local(Type::Int);
-        let valid_id = self.new_local(Type::Bool);
-        match method {
-            "char_count" | "is_valid_utf8" => {
-                let count_id = self.new_local(Type::Int);
-                self.sc_store_const(count_id, 0);
-                let ok_id = self.new_local(Type::Bool);
-                let true_t = self.const_bool(true);
-                self.emit(Inst::StoreLocal(ok_id, true_t));
-                self.sc_store_const(at_id, 0);
-                let cond_l = self.label("sc_count_cond");
-                let body_l = self.label("sc_count_body");
-                let end_l = self.label("sc_count_end");
-                self.emit(Inst::Br(cond_l.clone()));
-                self.emit(Inst::Label(cond_l.clone()));
-                let at_t = self.sc_load(at_id);
-                let len_t = self.sc_load(len_id);
-                let more = self.sc_cmp(BinOp::Lt, at_t, len_t);
-                self.emit(Inst::BrCond(more, body_l.clone(), end_l.clone()));
-                self.emit(Inst::Label(body_l));
-                self.sc_decode(base_t, at_id, len_id, cp_id, step_id, valid_id);
-                let v_t = self.temp(Type::Bool);
-                self.emit(Inst::LoadLocal(v_t, valid_id));
-                let ok_t = self.temp(Type::Bool);
-                self.emit(Inst::LoadLocal(ok_t, ok_id));
-                let both = self.sc_and(ok_t, v_t);
-                self.emit(Inst::StoreLocal(ok_id, both));
-                let count_t = self.sc_load(count_id);
-                let next = self.sc_bin_const(BinOp::Add, count_t, 1);
-                self.sc_store(count_id, next);
-                let at_t = self.sc_load(at_id);
-                let step_t = self.sc_load(step_id);
-                let at_next = self.sc_bin(BinOp::Add, at_t, step_t);
-                self.sc_store(at_id, at_next);
-                self.emit(Inst::Br(cond_l.clone()));
-                self.emit(Inst::Label(end_l));
-                if method == "char_count" {
-                    let t = self.sc_load(count_id);
-                    (t, Type::Int)
-                } else {
-                    let t = self.temp(Type::Bool);
-                    self.emit(Inst::LoadLocal(t, ok_id));
-                    (t, Type::Bool)
-                }
-            }
-            "chars" => {
-                let list_ty = Type::List(Box::new(Type::Char));
-                let list_t = self.temp(list_ty.clone());
-                self.emit(Inst::RtCall(
-                    list_t,
-                    "yev_rt_list_new",
-                    vec![],
-                    list_ty.clone(),
-                ));
-                let list_id = self.new_local(list_ty.clone());
-                self.emit(Inst::StoreLocal(list_id, list_t));
-                self.sc_store_const(at_id, 0);
-                let cond_l = self.label("sc_chars_cond");
-                let body_l = self.label("sc_chars_body");
-                let end_l = self.label("sc_chars_end");
-                self.emit(Inst::Br(cond_l.clone()));
-                self.emit(Inst::Label(cond_l.clone()));
-                let at_t = self.sc_load(at_id);
-                let len_t = self.sc_load(len_id);
-                let more = self.sc_cmp(BinOp::Lt, at_t, len_t);
-                self.emit(Inst::BrCond(more, body_l.clone(), end_l.clone()));
-                self.emit(Inst::Label(body_l));
-                self.sc_decode(base_t, at_id, len_id, cp_id, step_id, valid_id);
-                let cp_t = self.sc_load(cp_id);
-                let ch_t = self.temp(Type::Char);
-                self.emit(Inst::Convert(ch_t, cp_t, Type::Int, Type::Char));
-                let cur_list = self.temp(list_ty.clone());
-                self.emit(Inst::LoadLocal(cur_list, list_id));
-                let pushed = self.temp(Type::Unit);
-                self.emit(Inst::RtCall(
-                    pushed,
-                    "yev_rt_list_push",
-                    vec![cur_list, ch_t],
-                    Type::Unit,
-                ));
-                let at_t = self.sc_load(at_id);
-                let step_t = self.sc_load(step_id);
-                let at_next = self.sc_bin(BinOp::Add, at_t, step_t);
-                self.sc_store(at_id, at_next);
-                self.emit(Inst::Br(cond_l.clone()));
-                self.emit(Inst::Label(end_l));
-                let t = self.temp(list_ty.clone());
-                self.emit(Inst::LoadLocal(t, list_id));
-                (t, list_ty)
-            }
-            "char_at" | "first_char" | "last_char" => {
-                let want_id = self.new_local(Type::Int);
-                if method == "char_at" {
-                    let (idx_t, _) = self.expr(&args[0], Some(&Type::Int));
-                    self.sc_store(want_id, idx_t);
-                } else {
-                    self.sc_store_const(want_id, 0);
-                }
-                let idx_id = self.new_local(Type::Int);
-                self.sc_store_const(idx_id, 0);
-                let found_id = self.new_local(Type::Int);
-                self.sc_store_const(found_id, 0);
-                let result_id = self.new_local(Type::Int);
-                self.sc_store_const(result_id, 0);
-                self.sc_store_const(at_id, 0);
-                let cond_l = self.label("sc_at_cond");
-                let body_l = self.label("sc_at_body");
-                let end_l = self.label("sc_at_end");
-                self.emit(Inst::Br(cond_l.clone()));
-                self.emit(Inst::Label(cond_l.clone()));
-                let at_t = self.sc_load(at_id);
-                let len_t = self.sc_load(len_id);
-                let more = self.sc_cmp(BinOp::Lt, at_t, len_t);
-                self.emit(Inst::BrCond(more, body_l.clone(), end_l.clone()));
-                self.emit(Inst::Label(body_l));
-                self.sc_decode(base_t, at_id, len_id, cp_id, step_id, valid_id);
-                // Record this char when it is the wanted
-                // index (char_at/first_char) or always
-                // (last_char keeps overwriting).
-                let idx_t = self.sc_load(idx_id);
-                let want_t = self.sc_load(want_id);
-                let hit = self.sc_cmp(BinOp::Eq, idx_t, want_t);
-                let record_l = self.label("sc_at_record");
-                let skip_l = self.label("sc_at_skip");
-                if method == "last_char" {
-                    self.emit(Inst::Br(record_l.clone()));
-                } else {
-                    self.emit(Inst::BrCond(hit, record_l.clone(), skip_l.clone()));
-                }
-                self.emit(Inst::Label(record_l));
-                let cp_t = self.sc_load(cp_id);
-                self.sc_store(result_id, cp_t);
-                self.sc_store_const(found_id, 1);
-                self.emit(Inst::Br(skip_l.clone()));
-                self.emit(Inst::Label(skip_l));
-                let idx_t = self.sc_load(idx_id);
-                let next = self.sc_bin_const(BinOp::Add, idx_t, 1);
-                self.sc_store(idx_id, next);
-                let at_t = self.sc_load(at_id);
-                let step_t = self.sc_load(step_id);
-                let at_next = self.sc_bin(BinOp::Add, at_t, step_t);
-                self.sc_store(at_id, at_next);
-                self.emit(Inst::Br(cond_l.clone()));
-                self.emit(Inst::Label(end_l));
-                let ty = Type::Option(Box::new(Type::Char));
-                let box_t = self.temp(ty.clone());
-                self.emit(Inst::AllocBox(box_t, 2));
-                let tag_t = self.sc_load(found_id);
-                self.emit(Inst::FieldStore(box_t, 0, tag_t));
-                let payload_t = self.sc_load(result_id);
-                self.emit(Inst::FieldStore(box_t, 1, payload_t));
-                (box_t, ty)
-            }
-            "slice_chars" => {
-                let (a_t, _) = self.expr(&args[0], Some(&Type::Int));
-                let (b_t, _) = self.expr(&args[1], Some(&Type::Int));
-                let lo_id = self.new_local(Type::Int);
-                let hi_id = self.new_local(Type::Int);
-                self.sc_store(lo_id, a_t);
-                self.sc_store(hi_id, b_t);
-                // Pass 1: total char count.
-                let total_id = self.new_local(Type::Int);
-                self.sc_store_const(total_id, 0);
-                let all_valid_id = self.new_local(Type::Bool);
-                let true_t = self.const_bool(true);
-                self.emit(Inst::StoreLocal(all_valid_id, true_t));
-                self.sc_store_const(at_id, 0);
-                let cond_l = self.label("sc_slice_cond");
-                let body_l = self.label("sc_slice_body");
-                let norm_l = self.label("sc_slice_norm");
-                self.emit(Inst::Br(cond_l.clone()));
-                self.emit(Inst::Label(cond_l.clone()));
-                let at_t = self.sc_load(at_id);
-                let len_t = self.sc_load(len_id);
-                let more = self.sc_cmp(BinOp::Lt, at_t, len_t);
-                self.emit(Inst::BrCond(more, body_l.clone(), norm_l.clone()));
-                self.emit(Inst::Label(body_l));
-                self.sc_decode(base_t, at_id, len_id, cp_id, step_id, valid_id);
-                let v_t = self.temp(Type::Bool);
-                self.emit(Inst::LoadLocal(v_t, valid_id));
-                let ok_t = self.temp(Type::Bool);
-                self.emit(Inst::LoadLocal(ok_t, all_valid_id));
-                let both = self.sc_and(ok_t, v_t);
-                self.emit(Inst::StoreLocal(all_valid_id, both));
-                let total_t = self.sc_load(total_id);
-                let next = self.sc_bin_const(BinOp::Add, total_t, 1);
-                self.sc_store(total_id, next);
-                let at_t = self.sc_load(at_id);
-                let step_t = self.sc_load(step_id);
-                let at_next = self.sc_bin(BinOp::Add, at_t, step_t);
-                self.sc_store(at_id, at_next);
-                self.emit(Inst::Br(cond_l.clone()));
-                self.emit(Inst::Label(norm_l));
-                // Python-style indices, like
-                // std/text.yev text_slice_codepoints:
-                // negative counts from the end, both
-                // ends clamp, start >= end is "".
-                for id in [lo_id, hi_id] {
-                    let v_t = self.sc_load(id);
-                    let neg = self.sc_cmp_const(BinOp::Lt, v_t, 0);
-                    let fix_l = self.label("sc_slice_neg");
-                    let clamp_l = self.label("sc_slice_clamp");
-                    self.emit(Inst::BrCond(neg, fix_l.clone(), clamp_l.clone()));
-                    self.emit(Inst::Label(fix_l));
-                    let v_t = self.sc_load(id);
-                    let total_t = self.sc_load(total_id);
-                    let fixed = self.sc_bin(BinOp::Add, v_t, total_t);
-                    self.sc_store(id, fixed);
-                    self.emit(Inst::Br(clamp_l.clone()));
-                    self.emit(Inst::Label(clamp_l));
-                    let v_t = self.sc_load(id);
-                    let neg = self.sc_cmp_const(BinOp::Lt, v_t, 0);
-                    let zero_l = self.label("sc_slice_zero");
-                    let hi_check_l = self.label("sc_slice_hicheck");
-                    self.emit(Inst::BrCond(neg, zero_l.clone(), hi_check_l.clone()));
-                    self.emit(Inst::Label(zero_l));
-                    self.sc_store_const(id, 0);
-                    self.emit(Inst::Br(hi_check_l.clone()));
-                    self.emit(Inst::Label(hi_check_l));
-                    let v_t = self.sc_load(id);
-                    let total_t = self.sc_load(total_id);
-                    let over = self.sc_cmp(BinOp::Gt, v_t, total_t);
-                    let cap_l = self.label("sc_slice_cap");
-                    let done_l = self.label("sc_slice_norm_done");
-                    self.emit(Inst::BrCond(over, cap_l.clone(), done_l.clone()));
-                    self.emit(Inst::Label(cap_l));
-                    let total_t = self.sc_load(total_id);
-                    self.sc_store(id, total_t);
-                    self.emit(Inst::Br(done_l.clone()));
-                    self.emit(Inst::Label(done_l));
-                }
-                // Invalid UTF-8: a byte slice at char
-                // offsets can land on a continuation byte
-                // (each invalid byte is its own char) and
-                // the runtime slice would trap. Build the
-                // result byte by byte instead; the bytes
-                // are preserved exactly. Valid strings
-                // take the single-slice path below.
-                let ok_t = self.temp(Type::Bool);
-                self.emit(Inst::LoadLocal(ok_t, all_valid_id));
-                let build_l = self.label("sc_slice_build");
-                let pass2_l = self.label("sc_slice_pass2");
-                self.emit(Inst::BrCond(ok_t, pass2_l.clone(), build_l.clone()));
-                self.emit(Inst::Label(build_l));
-                let done_l = self.label("sc_slice_done");
-                let out_id = self.new_local(Type::Str);
-                let empty_t = self.temp(Type::Str);
-                self.emit(Inst::ConstStr(empty_t, String::new()));
-                self.emit(Inst::StoreLocal(out_id, empty_t));
-                let bidx_id = self.new_local(Type::Int);
-                self.sc_store_const(bidx_id, 0);
-                self.sc_store_const(at_id, 0);
-                let bcond_l = self.label("sc_slice_bcond");
-                let bbody_l = self.label("sc_slice_bbody");
-                let bend_l = self.label("sc_slice_bend");
-                self.emit(Inst::Br(bcond_l.clone()));
-                self.emit(Inst::Label(bcond_l.clone()));
-                let at_t = self.sc_load(at_id);
-                let len_t = self.sc_load(len_id);
-                let more = self.sc_cmp(BinOp::Lt, at_t, len_t);
-                self.emit(Inst::BrCond(more, bbody_l.clone(), bend_l.clone()));
-                self.emit(Inst::Label(bbody_l));
-                self.sc_decode(base_t, at_id, len_id, cp_id, step_id, valid_id);
-                let idx_t = self.sc_load(bidx_id);
-                let lo_t = self.sc_load(lo_id);
-                let ge = self.sc_cmp(BinOp::Ge, idx_t, lo_t);
-                let idx_t = self.sc_load(bidx_id);
-                let hi_t = self.sc_load(hi_id);
-                let lt = self.sc_cmp(BinOp::Lt, idx_t, hi_t);
-                let in_range = self.sc_and(ge, lt);
-                let take_l = self.label("sc_slice_take");
-                let bstep_l = self.label("sc_slice_bstep");
-                self.emit(Inst::BrCond(in_range, take_l.clone(), bstep_l.clone()));
-                self.emit(Inst::Label(take_l));
-                // Append this char's original bytes.
-                let j_id = self.new_local(Type::Int);
-                self.sc_store_const(j_id, 0);
-                let jcond_l = self.label("sc_slice_jcond");
-                let jbody_l = self.label("sc_slice_jbody");
-                self.emit(Inst::Br(jcond_l.clone()));
-                self.emit(Inst::Label(jcond_l.clone()));
-                let j_t = self.sc_load(j_id);
-                let step_t = self.sc_load(step_id);
-                let jmore = self.sc_cmp(BinOp::Lt, j_t, step_t);
-                self.emit(Inst::BrCond(jmore, jbody_l.clone(), bstep_l.clone()));
-                self.emit(Inst::Label(jbody_l));
-                let at_t = self.sc_load(at_id);
-                let j_t = self.sc_load(j_id);
-                let pos = self.sc_bin(BinOp::Add, at_t, j_t);
-                let byte_t = self.sc_byte_at(base_t, pos);
-                let piece_t = self.temp(Type::Str);
-                self.emit(Inst::RtCall(
-                    piece_t,
-                    "yev_rt_byte_string",
-                    vec![byte_t],
-                    Type::Str,
-                ));
-                let cur_t = self.temp(Type::Str);
-                self.emit(Inst::LoadLocal(cur_t, out_id));
-                let joined_t = self.temp(Type::Str);
-                self.emit(Inst::RtCall(
-                    joined_t,
-                    "yev_rt_string_concat",
-                    vec![cur_t, piece_t],
-                    Type::Str,
-                ));
-                self.emit(Inst::StoreLocal(out_id, joined_t));
-                let j_t = self.sc_load(j_id);
-                let j1 = self.sc_bin_const(BinOp::Add, j_t, 1);
-                self.sc_store(j_id, j1);
-                self.emit(Inst::Br(jcond_l.clone()));
-                self.emit(Inst::Label(bstep_l));
-                let idx_t = self.sc_load(bidx_id);
-                let next = self.sc_bin_const(BinOp::Add, idx_t, 1);
-                self.sc_store(bidx_id, next);
-                let at_t = self.sc_load(at_id);
-                let step_t = self.sc_load(step_id);
-                let at_next = self.sc_bin(BinOp::Add, at_t, step_t);
-                self.sc_store(at_id, at_next);
-                self.emit(Inst::Br(bcond_l.clone()));
-                self.emit(Inst::Label(bend_l));
-                self.emit(Inst::Br(done_l.clone()));
-                self.emit(Inst::Label(pass2_l));
-                // Pass 2: byte offsets of lo and hi.
-                let byte_lo_id = self.new_local(Type::Int);
-                let byte_hi_id = self.new_local(Type::Int);
-                self.sc_store_const(byte_lo_id, 0);
-                let len_t = self.sc_load(len_id);
-                self.sc_store(byte_hi_id, len_t);
-                let idx_id = self.new_local(Type::Int);
-                self.sc_store_const(idx_id, 0);
-                self.sc_store_const(at_id, 0);
-                let cond2_l = self.label("sc_slice2_cond");
-                let body2_l = self.label("sc_slice2_body");
-                let make_l = self.label("sc_slice_make");
-                self.emit(Inst::Br(cond2_l.clone()));
-                self.emit(Inst::Label(cond2_l.clone()));
-                let at_t = self.sc_load(at_id);
-                let len_t = self.sc_load(len_id);
-                let more = self.sc_cmp(BinOp::Lt, at_t, len_t);
-                self.emit(Inst::BrCond(more, body2_l.clone(), make_l.clone()));
-                self.emit(Inst::Label(body2_l));
-                let idx_t = self.sc_load(idx_id);
-                let lo_t = self.sc_load(lo_id);
-                let is_lo = self.sc_cmp(BinOp::Eq, idx_t, lo_t);
-                let set_lo_l = self.label("sc_slice_set_lo");
-                let hi_cmp_l = self.label("sc_slice_hi_cmp");
-                self.emit(Inst::BrCond(is_lo, set_lo_l.clone(), hi_cmp_l.clone()));
-                self.emit(Inst::Label(set_lo_l));
-                let at_t = self.sc_load(at_id);
-                self.sc_store(byte_lo_id, at_t);
-                self.emit(Inst::Br(hi_cmp_l.clone()));
-                self.emit(Inst::Label(hi_cmp_l));
-                let idx_t = self.sc_load(idx_id);
-                let hi_t = self.sc_load(hi_id);
-                let is_hi = self.sc_cmp(BinOp::Eq, idx_t, hi_t);
-                let set_hi_l = self.label("sc_slice_set_hi");
-                let step_l = self.label("sc_slice_step");
-                self.emit(Inst::BrCond(is_hi, set_hi_l.clone(), step_l.clone()));
-                self.emit(Inst::Label(set_hi_l));
-                let at_t = self.sc_load(at_id);
-                self.sc_store(byte_hi_id, at_t);
-                self.emit(Inst::Br(step_l.clone()));
-                self.emit(Inst::Label(step_l));
-                self.sc_decode(base_t, at_id, len_id, cp_id, step_id, valid_id);
-                let idx_t = self.sc_load(idx_id);
-                let next = self.sc_bin_const(BinOp::Add, idx_t, 1);
-                self.sc_store(idx_id, next);
-                let at_t = self.sc_load(at_id);
-                let step_t = self.sc_load(step_id);
-                let at_next = self.sc_bin(BinOp::Add, at_t, step_t);
-                self.sc_store(at_id, at_next);
-                self.emit(Inst::Br(cond2_l.clone()));
-                self.emit(Inst::Label(make_l));
-                // Empty range: slice(0, 0) (never traps).
-                let lo_t = self.sc_load(lo_id);
-                let hi_t = self.sc_load(hi_id);
-                let empty = self.sc_cmp(BinOp::Ge, lo_t, hi_t);
-                let empty_l = self.label("sc_slice_empty");
-                let full_l = self.label("sc_slice_full");
-                self.emit(Inst::BrCond(empty, empty_l.clone(), full_l.clone()));
-                self.emit(Inst::Label(empty_l));
-                let zero = self.const_int(0);
-                let t = self.temp(Type::Str);
-                self.emit(Inst::RtCall(
-                    t,
-                    "yev_rt_string_slice",
-                    vec![base_t, zero, zero],
-                    Type::Str,
-                ));
-                self.emit(Inst::StoreLocal(out_id, t));
-                self.emit(Inst::Br(done_l.clone()));
-                self.emit(Inst::Label(full_l));
-                let byte_lo = self.sc_load(byte_lo_id);
-                let byte_hi = self.sc_load(byte_hi_id);
-                let t = self.temp(Type::Str);
-                self.emit(Inst::RtCall(
-                    t,
-                    "yev_rt_string_slice",
-                    vec![base_t, byte_lo, byte_hi],
-                    Type::Str,
-                ));
-                self.emit(Inst::StoreLocal(out_id, t));
-                self.emit(Inst::Br(done_l.clone()));
-                self.emit(Inst::Label(done_l));
-                let t = self.temp(Type::Str);
-                self.emit(Inst::LoadLocal(t, out_id));
-                (t, Type::Str)
-            }
-            _ => {
-                let t = self.const_int(0);
-                (t, Type::Error)
-            }
-        }
-    }
-
     /// Binary-search membership in a sorted UCD range
     /// table, emitted as branching YIR.
     fn ucd_contains(&mut self, value_t: Temp, ranges: &[(i64, i64)]) -> Temp {
@@ -11906,14 +11214,6 @@ impl<'a> Lower<'a> {
                     ));
                     return (t, Type::Unit);
                 }
-                // Closure69-c: Arabic-safe char API,
-                // lowered inline (string_char_method).
-                "char_count" | "char_at" | "first_char" | "last_char" | "chars" | "slice_chars"
-                | "is_valid_utf8"
-                    if base_ty.deref_ty() == Type::Str =>
-                {
-                    return self.string_char_method(base_t, method, args);
-                }
                 "byte_at" => {
                     let (idx_t, _) = self.expr(&args[0], Some(&Type::Int));
                     let t = self.temp(Type::Int);
@@ -11925,7 +11225,7 @@ impl<'a> Lower<'a> {
                     ));
                     return (t, Type::Int);
                 }
-                "slice" | "byte_slice" => {
+                "slice" => {
                     let (a, _) = self.expr(&args[0], Some(&Type::Int));
                     let (b, _) = self.expr(&args[1], Some(&Type::Int));
                     let t = self.temp(Type::Str);
@@ -12034,6 +11334,41 @@ impl<'a> Lower<'a> {
                     ));
                     return (t, Type::Unit);
                 }
+                // List<Int>.copy(): native memcpy clone
+                // (frame buffers are megabytes; a YEV push
+                // loop cost ~47ms per phone frame).
+                "copy"
+                    if matches!(base_ty.deref_ty(),
+                        Type::List(ref e) if **e == Type::Int) =>
+                {
+                    let ty = Type::List(Box::new(Type::Int));
+                    let t = self.temp(ty.clone());
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_list_copy_int",
+                        vec![base_t],
+                        ty.clone(),
+                    ));
+                    return (t, ty);
+                }
+                // List<Int>.fill_range(start, count, value):
+                // native fill, clamped to the list bounds.
+                "fill_range"
+                    if matches!(base_ty.deref_ty(),
+                        Type::List(ref e) if **e == Type::Int) =>
+                {
+                    let a = self.expr(&args[0], Some(&Type::Int)).0;
+                    let b = self.expr(&args[1], Some(&Type::Int)).0;
+                    let v = self.expr(&args[2], Some(&Type::Int)).0;
+                    let t = self.temp(Type::Unit);
+                    self.emit(Inst::RtCall(
+                        t,
+                        "yev_rt_list_fill_range",
+                        vec![base_t, a, b, v],
+                        Type::Unit,
+                    ));
+                    return (t, Type::Unit);
+                }
                 "contains" if matches!(base_ty.deref_ty(), Type::List(_) | Type::Array(_, _)) => {
                     let elem = match base_ty.deref_ty() {
                         Type::List(e) | Type::Array(e, _) => *e,
@@ -12095,7 +11430,7 @@ impl<'a> Lower<'a> {
                     ));
                     return (t, Type::Str);
                 }
-                "len" | "byte_len" => {
+                "len" => {
                     let rt = if base_ty.deref_ty() == Type::Str {
                         "yev_rt_string_len"
                     } else {

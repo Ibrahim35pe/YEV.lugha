@@ -54,7 +54,7 @@ pub fn safe_package_path(path: &str) -> bool {
         && path.len() <= 512
         && !path.starts_with('/')
         && !path.contains('\\')
-        && !path.contains('\0')
+        && !path.chars().any(|c| c.is_control())
         && path.split('/').count() <= 32
         && path
             .split('/')
