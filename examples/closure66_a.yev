@@ -1,0 +1,144 @@
+// Closure66-a: overloaded bound method / associated /
+// free function values resolved by the expected fn
+// type, trait/dyn/class-virtual bound methods, actor
+// handler bound values, and @must_use through a bound
+// value — in Stage 0 and the self-hosted
+// parser/checker/compiler alike.
+struct Counter {
+    n: Int
+}
+impl Counter {
+    fn pick(self: &Self, x: Int) -> Int {
+        return self.n + x;
+    }
+    fn pick(self: &Self, x: String) -> String {
+        return x + "!";
+    }
+    fn of(n: Int) -> Counter {
+        return Counter { n: n };
+    }
+    fn of(s: String) -> Counter {
+        return Counter { n: s.len() };
+    }
+    @must_use fn get(self: &Self) -> Int {
+        return self.n;
+    }
+}
+
+fn pick(x: Int) -> Int {
+    return x + 1;
+}
+fn pick(x: String) -> String {
+    return x + "?";
+}
+fn apply(f: fn(Int) -> Int, x: Int) -> Int {
+    return f(x);
+}
+fn apply_s(f: fn(String) -> String, x: String) -> String {
+    return f(x);
+}
+
+trait Speak {
+    fn speak(self: &Self) -> String;
+}
+struct Dog {
+    n: String
+}
+impl Speak for Dog {
+    fn speak(self: &Self) -> String {
+        return "dog:" + self.n;
+    }
+}
+
+class Animal {
+    name: String,
+    fn speak(self: &Self) -> String {
+        return "animal";
+    }
+    fn speak(self: &Self, x: Int) -> String {
+        return "animal" + to_string(x);
+    }
+}
+class Puppy extends Animal {
+    override fn speak(self: &Self) -> String {
+        return "puppy";
+    }
+}
+
+struct Box<T> {
+    value: T,
+}
+impl Box {
+    fn pick(self: &Self, x: T) -> T {
+        return x;
+    }
+    fn pick(self: &Self, x: String) -> String {
+        return x;
+    }
+}
+
+actor Ledger {
+    total: Int,
+    fn add(self: &mut Self, x: Int) -> Unit {
+        self.total = self.total + x;
+    }
+    fn get(self: &Self) -> Int {
+        return self.total;
+    }
+}
+
+fn main() -> Int {
+    let c = Counter { n: 10 };
+    // Overloaded bound method values, by annotation,
+    // argument, and assignment.
+    let f: fn(Int) -> Int = c.pick;
+    println(to_string(f(5)));
+    let g: fn(String) -> String = c.pick;
+    println(g("hi"));
+    println(to_string(apply(c.pick, 2)));
+    println(apply_s(c.pick, "yo"));
+    var h: fn(Int) -> Int = c.pick;
+    h = c.pick;
+    println(to_string(h(1)));
+    // Overloaded associated-function values.
+    let make: fn(Int) -> Counter = Counter::of;
+    println(to_string(make(7).get()));
+    let make_s: fn(String) -> Counter = Counter::of;
+    println(to_string(make_s("abcd").get()));
+    // Overloaded free-function values.
+    let pf: fn(Int) -> Int = pick;
+    println(to_string(pf(1)));
+    println(apply_s(pick, "hey"));
+    let fs: List<fn(Int) -> Int> = [pick, pick];
+    println(to_string(fs[0](2)));
+    // @must_use through a bound value, used.
+    let get = c.get;
+    println(to_string(get()));
+    // Trait and dyn bound methods.
+    let d = Dog { n: "rex" };
+    let speak = d.speak;
+    println(speak());
+    let dyn_dog: dyn Speak = Dog { n: "fido" };
+    let dyn_speak = dyn_dog.speak;
+    println(dyn_speak());
+    // Class-virtual overloaded bound methods.
+    let a: Animal = Puppy { name: "rex" };
+    let vf: fn() -> String = a.speak;
+    println(vf());
+    let vg: fn(Int) -> String = a.speak;
+    println(vg(3));
+    // Generic receiver overloaded bound method.
+    let b: Box<Int> = Box { value: 1 };
+    let bf: fn(Int) -> Int = b.pick;
+    println(to_string(bf(9)));
+    // Actor handler bound values: tell returns Bool,
+    // ask returns the handler result.
+    let (ledger, task) = Ledger::spawn(8, 10);
+    let add = ledger.add;
+    println(to_string(add(5)));
+    let total = ledger.get;
+    println(to_string(total()));
+    let stop = ledger.stop;
+    println(to_string(stop()));
+    return 0;
+}

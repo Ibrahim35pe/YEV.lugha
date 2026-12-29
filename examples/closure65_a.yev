@@ -1,0 +1,127 @@
+// Closure65-a: bound method values, joint
+// exhaustiveness, sibling/complementary inference,
+// generic alias bounds, const block/match/struct
+// evaluation, local-fn annotations, and UTF-8 slice
+// boundaries — in Stage 0 and the self-hosted
+// parser/checker/compiler alike.
+struct Counter {
+    n: Int
+}
+impl Counter {
+    fn get(self: &Self) -> Int {
+        return self.n;
+    }
+    fn add(self: &mut Self, x: Int) -> Int {
+        self.n = self.n + x;
+        return self.n;
+    }
+    fn doubled(self: Self) -> Int {
+        return self.n * 2;
+    }
+    async fn fetched(self: Self) -> Int {
+        return self.n + 1;
+    }
+    fn id<T>(self: &Self, x: T) -> T {
+        return x;
+    }
+}
+
+trait Speak {
+    fn speak(self: &Self) -> String;
+}
+struct Dog {
+    n: String
+}
+impl Speak for Dog {
+    fn speak(self: &Self) -> String {
+        return self.n + "";
+    }
+}
+struct Pair<T> {
+    v: T
+}
+type Sorted<T: Speak> = Pair<T>;
+
+struct Point {
+    x: Int
+}
+const A: Int = {
+    let a = 3;
+    if a > 2 { a * 2 } else { 1 / 0 }
+};
+const B: Int = match Option::Some(4) {
+    Option::Some(v) => v + 1,
+    Option::None => 1 / 0
+};
+const C: Point = Point { x: 7 };
+
+fn main() -> Int {
+    var c = Counter { n: 40 };
+    let add = c.add;
+    println(to_string(add(2)));
+    let get = c.get;
+    println(to_string(get()));
+    let doubled = c.doubled;
+    println(to_string(doubled()));
+    let fetched = c.fetched;
+    println(to_string(fetched().join()));
+    let idf: fn(String) -> String = c.id;
+    println(idf("hi"));
+    var xs = [1, 2];
+    let push = xs.push;
+    push(3);
+    println(to_string(xs.len()));
+    println("hello".upper());
+    println("héllo".slice(1, 3));
+
+    // Joint exhaustiveness of nested patterns.
+    let o: Option<Option<Int>> =
+        Option::Some(Option::None);
+    let r = match o {
+        Option::Some(Option::Some(v)) => v,
+        Option::Some(Option::None) => 10,
+        Option::None => 20
+    };
+    println(to_string(r));
+    let b: Option<Bool> = Option::Some(true);
+    let r2 = match b {
+        Option::Some(true) => 1,
+        Option::Some(false) => 2,
+        Option::None => 3
+    };
+    println(to_string(r2));
+
+    // Sibling/complementary inference.
+    println(to_string(Option::None == Option::Some(1)));
+    println(to_string(Result::Ok(1) == Result::Err("bad")));
+    let picked = if true {
+        Result::Ok("yes")
+    } else {
+        Result::Err("no")
+    };
+    println(match picked {
+        Result::Ok(v) => v,
+        Result::Err(e) => e
+    });
+    let empty = if true { [] } else { [1, 2] };
+    println(to_string(empty.len()));
+
+    // Generic alias bound, satisfied.
+    let p = Sorted { v: Dog { n: "rex" } };
+    println(p.v.speak());
+
+    println(to_string(A + B + C.x));
+
+    // Local function annotations and siblings.
+    @deprecated("use other") fn old() -> Int {
+        return 1;
+    }
+    @allow(deprecated) fn wrap() -> Int {
+        return old() + 2;
+    }
+    @must_use fn helper(x: Int) -> Int {
+        return x + 1;
+    }
+    println(to_string(wrap() + helper(1)));
+    return 0;
+}
