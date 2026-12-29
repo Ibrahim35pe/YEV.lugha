@@ -1,6 +1,9 @@
 // YEV Stage 1 (M5): a lexer for YEV, written in YEV itself.
 // Usage: lexer <file.yev>  -- prints one token per line: kind:text
 // Kinds: keyword, ident, int, float, string, fstring, symbol.
+// Closure69-a: a raw string r"..." / r#"..."# is one `string`
+// token, printed exactly as written (no escape processing;
+// newlines allowed, CRLF kept as written in the token text).
 // Lexical errors (unterminated string / f-string / block comment,
 // invalid escape, invalid character) print "error: LINE:COL: ..."
 // to stderr and exit 1; tokens already printed stay printed.
@@ -170,7 +173,18 @@ fn scan_fstring_body(source: &String, start: Int, quote_pos: Int) -> Int {
                 i = i + 1;
                 while i < n && depth > 0 {
                     let c: Int = source.byte_at(i);
-                    if c == 34 {
+                    if c == 114
+                        && raw_string_hashes(source, i) >= 0 {
+                        // Closure69-a: raw literal in the hole.
+                        let after: Int = raw_string_end(source, i,
+                            raw_string_hashes(source, i));
+                        if after < 0 {
+                            print_error(source, i,
+                                &"unterminated raw string literal");
+                            return 0 - 1;
+                        }
+                        i = after;
+                    } else if c == 34 {
                         let after: Int = scan_string_body(source, i + 1, i);
                         if after < 0 {
                             return 0 - 1;
@@ -199,6 +213,46 @@ fn scan_fstring_body(source: &String, start: Int, quote_pos: Int) -> Int {
         }
     }
     print_error(source, quote_pos, &"unterminated f-string literal");
+    return 0 - 1;
+}
+
+// Closure69-a: hash count if source[start..] opens a raw
+// string (r, then hashes, then `"`), else -1; and the offset
+// just past its closing quote+hashes, or -1 if unterminated.
+fn raw_string_hashes(source: &String, start: Int) -> Int {
+    let n: Int = source.len();
+    if start >= n || source.byte_at(start) != 114 {
+        return 0 - 1;
+    }
+    var i: Int = start + 1;
+    var hashes: Int = 0;
+    while i < n && source.byte_at(i) == 35 {
+        hashes = hashes + 1;
+        i = i + 1;
+    }
+    if i < n && source.byte_at(i) == 34 {
+        return hashes;
+    }
+    return 0 - 1;
+}
+
+fn raw_string_end(source: &String, start: Int,
+                  hashes: Int) -> Int {
+    let n: Int = source.len();
+    var i: Int = start + 1 + hashes + 1;
+    while i < n {
+        if source.byte_at(i) == 34 {
+            var k: Int = 0;
+            while k < hashes && i + 1 + k < n
+                && source.byte_at(i + 1 + k) == 35 {
+                k = k + 1;
+            }
+            if k == hashes {
+                return i + 1 + hashes;
+            }
+        }
+        i = i + 1;
+    }
     return 0 - 1;
 }
 
@@ -246,6 +300,40 @@ fn main() -> Int {
             if !closed {
                 return fail(&source, start, &"unterminated block comment");
             }
+        } else if b == 114 && raw_string_hashes(&source, i) >= 0 {
+            // Closure69-a: r"..." / r#"..."# raw string, one
+            // token exactly as written.
+            let hashes: Int = raw_string_hashes(&source, i);
+            let end: Int = raw_string_end(&source, i, hashes);
+            if end < 0 {
+                var msg: String =
+                    "unterminated raw string literal: expected closing `\"";
+                var k: Int = 0;
+                while k < hashes {
+                    msg = msg + "#";
+                    k = k + 1;
+                }
+                msg = msg + "`";
+                return fail(&source, i, &msg);
+            }
+            print("string:");
+            println(source.slice(i, end));
+            i = end;
+        } else if ((b == 114 && i + 1 < n
+                && source.byte_at(i + 1) == 102)
+            || (b == 102 && i + 1 < n
+                && source.byte_at(i + 1) == 114))
+            && i + 2 < n
+            && (source.byte_at(i + 2) == 34
+                || source.byte_at(i + 2) == 35) {
+            return fail(&source, i,
+                &"raw interpolated strings (rf\"...\" / fr\"...\") are not supported; use f\"...\" with escapes, or r\"...\" concatenated with to_string(...)");
+        } else if b == 102 && i + 1 < n && source.byte_at(i + 1) == 35 {
+            return fail(&source, i,
+                &"interpolated strings do not take `#` delimiters; write f\"...\" (raw interpolated strings are not supported)");
+        } else if b == 114 && i + 1 < n && source.byte_at(i + 1) == 35 {
+            return fail(&source, i,
+                &"a raw string delimiter is `r`, optional `#`s, then `\"` with no space (e.g. r#\"...\"#)");
         } else if b == 102 && i + 1 < n && source.byte_at(i + 1) == 34 {
             // f"..." interpolated string, one token.
             let end: Int = scan_fstring_body(&source, i + 2, i + 1);
