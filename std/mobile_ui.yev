@@ -2032,6 +2032,17 @@ fn mui_measure(app: &MuiApp, id: Int, avail_w: Int,
         };
         w = size;
         h = size;
+        // Avatar-button touch floor (closure67-c), the
+        // icon-button rule of closure66-c: a clickable
+        // avatar -- the profile-button pattern --
+        // measured 40x40dp, under the 48dp touch token
+        // and the 44dp floor the a11y audit flags. The
+        // disc keeps its own size, centred (render
+        // below); an explicit pref size still overrides.
+        if app.nodes[at].clickable {
+            w = mui_max(w, touch);
+            h = mui_max(h, touch);
+        }
     } else if kind == MUI_BADGE {
         let shown = mui_badge_text(app, id);
         w = mui_max(20, mui_text_width(app, &shown, style) + 12);
@@ -5795,7 +5806,15 @@ fn mui_resolved_fg(app: &MuiApp, id: Int) -> Int {
         return app.scheme.on_surface_variant;
     }
     if kind == MUI_TAB {
-        return app.scheme.primary;
+        // Selected tab label/icon sit on the
+        // primary_container pill (closure67-c):
+        // primary on primary_container measured
+        // 4.24:1 light and 4.07:1 dark, under the
+        // 4.5:1 AA floor for the 12dp caption, and
+        // mui_theme_contrast_ok never audited the pair
+        // it paints. on_primary_container is 8.49:1 on
+        // the pill in both themes and already audited.
+        return app.scheme.on_primary_container;
     }
     return app.scheme.on_surface;
 }
@@ -7528,12 +7547,29 @@ fn mui_render_node_inner(app: &MuiApp, id: Int,
         // Ellipse (closure50-c): radius from w alone spilled
         // a non-square avatar outside its box (80x40 measured
         // 3844 bg px in a 3200px box).
-        let cx = (mui_dp_to_px(app, x) + mui_dp_to_px(app, x + w))
-            / 2;
-        let cy = (mui_dp_to_px(app, y) + mui_dp_to_px(app, y + h))
-            / 2;
-        let rx = mui_max(mui_dp_edge_px(app, x, w) / 2, 1);
-        let ry = mui_max(mui_dp_edge_px(app, y, h) / 2, 1);
+        // A clickable avatar's disc keeps its own size,
+        // centred in the touch target (closure67-c, the
+        // icon-button rule): filling the floored 48dp
+        // box would inflate a 40dp disc to 48dp.
+        var disc_w = w;
+        var disc_h = h;
+        if app.nodes[at].clickable {
+            let size = if app.nodes[at].value2 > 0 {
+                app.nodes[at].value2
+            } else {
+                40
+            };
+            disc_w = mui_min(size, w);
+            disc_h = mui_min(size, h);
+        }
+        let disc_x = x + (w - disc_w) / 2;
+        let disc_y = y + (h - disc_h) / 2;
+        let cx = (mui_dp_to_px(app, disc_x)
+            + mui_dp_to_px(app, disc_x + disc_w)) / 2;
+        let cy = (mui_dp_to_px(app, disc_y)
+            + mui_dp_to_px(app, disc_y + disc_h)) / 2;
+        let rx = mui_max(mui_dp_edge_px(app, disc_x, disc_w) / 2, 1);
+        let ry = mui_max(mui_dp_edge_px(app, disc_y, disc_h) / 2, 1);
         if rx == ry {
             gfx_fill_circle_aa(canvas, cx, cy, rx, bg, 255);
             gfx_draw_circle_aa(canvas, cx, cy, rx, outline, 255);
