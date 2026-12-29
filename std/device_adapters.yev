@@ -123,6 +123,13 @@ const ADP_FACT_BLUETOOTH_HW: Int = 2048;
 const ADP_FACT_NFC_HW: Int = 4096;
 const ADP_FACT_BT_SCAN_PERM: Int = 8192;
 const ADP_FACT_BT_CONNECT_PERM: Int = 16384;
+// closure68-d: install-time manifest grants for the
+// biometric/NFC sessions (bridge YEV_FACT_* mirror,
+// closure67-d). Without these bits the mirrors below
+// assumed both grants and read READY for apps that
+// never declared USE_BIOMETRIC / NFC.
+const ADP_FACT_BIOMETRIC_PERM: Int = 32768;
+const ADP_FACT_NFC_PERM: Int = 65536;
 
 fn adp_copy(s: &String) -> String {
     return s.slice(0, s.len());
@@ -290,11 +297,21 @@ fn adp_capability(adapter: Int, sdk: Int, has_hardware: Bool,
     if !os_enabled {
         return ADP_CAP_OS_DISABLED;
     }
-    if adapter == ADP_BIOMETRIC
-        || adapter == ADP_AUDIO_PLAYBACK
-        || adapter == ADP_NFC {
+    if adapter == ADP_AUDIO_PLAYBACK {
+        // No permission, ever.
         return ADP_CAP_READY;
     }
+    // closure68-d: biometric and NFC have no runtime
+    // permission, but they do have a manifest one
+    // (USE_BIOMETRIC / NFC, install-time). Returning
+    // READY for every perm_state told an app that
+    // never declared either that the session was
+    // ready; the framework then refused it
+    // (enableReaderMode / authenticate throw
+    // SecurityException). A declared install-time
+    // grant reads GRANTED, so requiring it changes
+    // nothing for a correctly declared app. (Mirror
+    // of yev_adapter_capability, closure67-d.)
     if perm_state == ADP_PERM_GRANTED {
         return ADP_CAP_READY;
     }

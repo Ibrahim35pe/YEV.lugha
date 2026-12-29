@@ -1295,7 +1295,16 @@ fn anim_spring_update(spring: &mut AnimSpring, dt_ms: Int) -> Float {
     } else if disc > omega2 * 1.0e-10 {
         // Overdamped: two real exponentials.
         let s = anim_sqrt(disc);
-        let r1 = s - alpha;
+        // Stable slow root (closure68-c): r1 = s - alpha
+        // cancels catastrophically when alpha >> omega --
+        // stiffness 1, damping 2e8 gives alpha 1e8 and a
+        // true slow rate of -5e-9/s, but s rounds to
+        // exactly alpha in double precision, so r1 read 0
+        // and the spring never moved (value 0 after
+        // 1e9 s against the exact 0.993). The product of
+        // the roots is omega2, so r1 = -omega2 / (s +
+        // alpha) keeps every digit.
+        let r1 = (0.0 - omega2) / (s + alpha);
         let r2 = 0.0 - s - alpha;
         let e1 = anim_exp(r1 * t);
         let e2 = anim_exp(r2 * t);

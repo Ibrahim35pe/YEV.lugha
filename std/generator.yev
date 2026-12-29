@@ -33,11 +33,21 @@ lazy generator fn gen_range(start: Int, end: Int, step: Int) -> Int {
     if step > 0 {
         while i < end {
             yield i;
+            // closure68-b: stop instead of overflowing
+            // past INT_MAX (gen_async_range already did;
+            // the sync range trapped after its last value
+            // when end/step reached the edge).
+            if i > 9223372036854775807 - step {
+                return;
+            }
             i = i + step;
         }
     } else {
         while i > end {
             yield i;
+            if i < 0 - 9223372036854775807 - 1 - step {
+                return;
+            }
             i = i + step;
         }
     }
