@@ -10864,6 +10864,15 @@ fn build_script_permission_for(name: &str) -> &'static str {
     if matches!(name, "extern" | "unsafe" | "input") || name.starts_with("device_") {
         return "!";
     }
+    // Closure69-b: process execution is never available
+    // to a build script, under any permission grant.
+    // The Landlock execute confinement is the second
+    // line of defence; this scan is the first, and it
+    // must run before the io_/storage-write rule below
+    // would classify io_process_run as a file write.
+    if name == "io_process_run" || name.starts_with("process_") {
+        return "!";
+    }
     // Closure23 round 2 audit: the std wrapper
     // families over the socket builtins gate the
     // same way, so importing bundled std/http (which

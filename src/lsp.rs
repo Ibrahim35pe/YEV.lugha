@@ -840,6 +840,7 @@ const BUILTINS: &[&str] = &[
     "io_fsync_fd",
     "io_ftruncate",
     "io_thread_id",
+    "io_process_run",
     "fsync_file",
     "fsync_dir",
     "list_dir",
@@ -5753,6 +5754,10 @@ const BUILTIN_SIGS: &[(&str, &str)] = &[
         "fn io_ftruncate(fd: Int, size: Int) -> Int",
     ),
     ("io_thread_id", "fn io_thread_id() -> Int"),
+    (
+        "io_process_run",
+        "fn io_process_run(program: String, args: List<String>, stdin_text: String, env_entries: List<String>, cwd: String, timeout_ms: Int, max_output: Int, flags: Int) -> Result<List<String>, Int>",
+    ),
     ("fsync_file", "fn fsync_file(path: String) -> Bool"),
     ("fsync_dir", "fn fsync_dir(path: String) -> Bool"),
     (
