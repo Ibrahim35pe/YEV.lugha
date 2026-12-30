@@ -1,4 +1,7 @@
 // YEV cat3 playlist library (written in YEV, group3 sweep).
+// Public name: `playlist` (closure70-b alias; the file
+// and API keep their historical `cat3_playlist` names for
+// compatibility -- import `std/cat3_playlist.yev`).
 //
 // std/audio.yev + std/sound.yev synthesise and analyse sound;
 // a music app above them still needs the queue every large

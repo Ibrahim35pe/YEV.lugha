@@ -1,4 +1,7 @@
 // cat2: notifications + background jobs (written in YEV, group2 sweep).
+// Public name: `notifications` (closure70-b alias; the file
+// and API keep their historical `cat2_notify` names for
+// compatibility -- import `std/cat2_notify.yev`).
 // Scheduling decisions only: due selection, quiet hours, de-duplication,
 // retry backoff. Posting to the OS is the platform bridge's job; the
 // Android permission/FGS decisions live in std/android_decisions.yev.

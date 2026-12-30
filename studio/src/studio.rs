@@ -2802,6 +2802,75 @@ fn packages_json_verify(manifest: &str, lock: &str, verify: &[VerifyPackage]) ->
 /// in the source with literal geometry/text, which the UI
 /// renders as boxes. Non-literal arguments are reported as
 /// dynamic (null) instead of being guessed.
+/// App identity for ui_add_* previews: name from the first
+/// `// name | ...` header comment (else first panel/screen),
+/// accents from the same table+hash as studio_identity_for
+/// in std/studio_ui.yev.
+fn studio_ui_identity_theme(source: &str, screens: &[String]) -> String {
+    let mut name = String::new();
+    for line in source.lines().take(4) {
+        let t = line.trim().trim_start_matches('/').trim();
+        if let Some((head, _)) = t.split_once('|') {
+            let head = head.trim();
+            if !head.is_empty() && head.chars().count() <= 24 {
+                name = head.to_string();
+                break;
+            }
+        }
+    }
+    if name.is_empty() {
+        if let Some(at) = source.find("ui_add_panel(") {
+            if let Some(q1) = source[at..].find('"') {
+                let rest = &source[at + q1 + 1..];
+                if let Some(q2) = rest.find('"') {
+                    name = rest[..q2]
+                        .split(['—', '-', '📦'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                }
+            }
+        }
+    }
+    if name.is_empty() {
+        name = screens.first().cloned().unwrap_or_default();
+    }
+    let (accent, accent2, icon_style) = if name.contains("نبض") {
+        ("#8b5cf6", "#d946ef", 0)
+    } else if name.contains("سوق") {
+        ("#ff9600", "#ff463c", 1)
+    } else if name.contains("طقس") {
+        ("#ff5e3a", "#db2777", 5)
+    } else if name.contains("صرف") {
+        ("#7c3aed", "#d946ef", 6)
+    } else if name.contains("مكتب") {
+        ("#05a05a", "#eab308", 7)
+    } else if name.contains("لياق") || name.contains("صحت") {
+        ("#e11d48", "#f97316", 8)
+    } else {
+        let mut hash: i64 = 0;
+        for b in name.bytes() {
+            hash = hash.wrapping_mul(31).wrapping_add(b as i64);
+        }
+        match hash.unsigned_abs() % 6 {
+            0 => ("#8b5cf6", "#ec4899", 2),
+            1 => ("#22c55e", "#84cc16", 3),
+            2 => ("#0ea5e9", "#6366f1", 4),
+            3 => ("#f43f5e", "#f97316", 2),
+            4 => ("#14b8a6", "#3b82f6", 0),
+            _ => ("#eab308", "#f97316", 1),
+        }
+    };
+    format!(
+        "{{\"engine\":\"studio-ui\",\"name\":{},\"accent\":{},\"accent2\":{},\"icon_style\":{}}}",
+        json::quoted(&name),
+        json::quoted(accent),
+        json::quoted(accent2),
+        icon_style
+    )
+}
+
 fn preview_json(source: &str) -> String {
     preview_json_computed(source, &[], "")
 }
@@ -2825,6 +2894,13 @@ fn preview_json_computed(
     let mut widgets: Vec<String> = Vec::new();
     let mut screens: Vec<String> = Vec::new();
     let mut current_screen = String::new();
+    // Bottom-nav buttons (y >= 560, the studio_ui nav rule)
+    // belong to every screen: apps author them once in a
+    // nav_bar() helper before the first ui_screen (Makhzouni)
+    // or repeat them per screen. Emit each label once with
+    // screen "*" so the preview tab bar is always present
+    // instead of being filtered out with the "" screen.
+    let mut seen_nav: Vec<String> = Vec::new();
     for (line_no, line) in source.lines().enumerate() {
         // Function definitions of ui_add_* themselves are
         // not widgets.
@@ -2908,6 +2984,17 @@ fn preview_json_computed(
                 .last()
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "null".to_string());
+            let y_val: i64 = args
+                .get(2)
+                .and_then(|a| a.parse::<i64>().ok())
+                .unwrap_or(0);
+            let is_nav = *kind == "button" && y_val >= 560;
+            if is_nav {
+                if seen_nav.contains(&text) {
+                    continue;
+                }
+                seen_nav.push(text.clone());
+            }
             widgets.push(format!(
                 "{{\"kind\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"text\":{},\"line\":{},\"screen\":{},\"value\":{}}}",
                 json::quoted(kind),
@@ -2917,7 +3004,7 @@ fn preview_json_computed(
                 num(4),
                 json::quoted(&text),
                 line_no + 1,
-                json::quoted(&current_screen),
+                json::quoted(if is_nav { "*" } else { &current_screen }),
                 value
             ));
         }
@@ -2995,6 +3082,27 @@ fn preview_json_computed(
             ));
         }
     }
+    // mui_* apps (adati/hisabati): closure72-c measure/arrange
+    // layout preview (studio/src/mui_preview.rs) — the literal
+    // mui tree with container nesting, flex/row/column/grid/
+    // scroll arrangement, engine theme/RTL and design-parity
+    // contract documented there. Replaces the closure71-c
+    // static source-order stacking.
+    let mut mui_theme = String::from("null");
+    if !widgets.is_empty() {
+        // ui_add_* identity, mirroring studio_identity_for in
+        // std/studio_ui.yev (the phone renderer): the preview
+        // must carry the app's own accent colours, not a fixed
+        // studio purple, so Makhzouni previews rose/orange
+        // exactly as its APK draws.
+        mui_theme = studio_ui_identity_theme(source, &screens);
+    }
+    if widgets.is_empty() && source.contains("mui_") {
+        let (mui_widgets, theme) =
+            crate::mui_preview::mui_preview(source, computed);
+        widgets.extend(mui_widgets);
+        mui_theme = theme;
+    }
     let screens_json: Vec<String> =
         screens.iter().map(|name| json::quoted(name)).collect();
     let computed_json: Vec<String> = computed
@@ -3002,11 +3110,12 @@ fn preview_json_computed(
         .map(|(k, v)| format!("{}:{}", json::quoted(k), json::quoted(v)))
         .collect();
     format!(
-        "{{\"ok\":true,\"phase\":\"preview\",\"widgets\":[{}],\"screens\":[{}],\"computed\":{{{}}},\"computed_error\":{},\"diagnostics\":[]}}\n",
+        "{{\"ok\":true,\"phase\":\"preview\",\"widgets\":[{}],\"screens\":[{}],\"computed\":{{{}}},\"computed_error\":{},\"theme\":{},\"diagnostics\":[]}}\n",
         widgets.join(","),
         screens_json.join(","),
         computed_json.join(","),
-        json::quoted(computed_error)
+        json::quoted(computed_error),
+        mui_theme
     )
 }
 
@@ -3076,6 +3185,187 @@ mod tests {
         let json = preview_json_computed(source, &computed, "");
         assert!(json.contains("أنجزت 2 من 3"), "{json}");
         assert!(json.contains("\"computed\":{\"done\":\"2\",\"total\":\"3\"}"), "{json}");
+    }
+
+    #[test]
+    fn preview_mui_extracts_all_kinds_theme_and_colors() {
+        // Closure71-c: mui_input/mui_switch/mui_app_bar were
+        // invisible to the preview; theme + literal colours
+        // never reached it; duplicate labels were dropped.
+        let source = "fn main() -> Int {\n\
+            var app = mui_app_new(360, 640);\n\
+            mui_set_rtl(&mut app, true);\n\
+            mui_set_dark_mode(&mut app, true);\n\
+            let root = mui_root(&mut app);\n\
+            mui_app_bar(&mut app, root, &\"مخزوني\");\n\
+            mui_input(&mut app, root, &\"اسم المنتج\", &\"\");\n\
+            mui_switch(&mut app, root, &\"تنبيهات المخزون\", true);\n\
+            mui_slider(&mut app, root, &\"حد التنبيه\", 0, 100, 20);\n\
+            var save = mui_button(&mut app, root, &\"حفظ\");\n\
+            mui_set_background(&mut app, save, gfx_rgb(13, 148, 136));\n\
+            mui_button(&mut app, root, &\"حفظ\");\n\
+            mui_tab(&mut app, root, &\"الرئيسية\", true);\n\
+            mui_tab(&mut app, root, &\"المنتجات\", false);\n\
+            return 0;\n}\n";
+        let json = preview_json(source);
+        for needle in ["\"kind\":\"appbar\"", "\"kind\":\"textfield\"",
+                       "\"kind\":\"switch\"", "\"kind\":\"slider\"",
+                       "\"bg\":\"#0d9488\"",
+                       "\"engine\":\"mui\"", "\"dark\":true",
+                       "\"rtl\":true", "\"background\":\"#020617\"",
+                       "\"primary\":\"#60a5fa\""] {
+            assert!(json.contains(needle), "missing {needle}: {json}");
+        }
+        // Both identical save buttons survive.
+        assert_eq!(json.matches("حفظ").count(), 2, "{json}");
+        // Tabs pin to the bottom row, RTL-mirrored.
+        assert!(json.contains("\"y\":576"), "{json}");
+        assert!(json.contains("\"x\":180"), "{json}");
+    }
+
+    #[test]
+    fn preview_mui_light_theme_and_studio_ui_identity_for_ui_add() {
+        let mui = preview_json(
+            "mui_text(&mut app, root, &\"مرحبًا\");\n");
+        assert!(mui.contains("\"dark\":false"), "{mui}");
+        assert!(mui.contains("\"background\":\"#f8fafc\""),
+                "{mui}");
+        let ui = preview_json(
+            "ui_add_label(app, 16, 16, 328, 30, &\"مرحبًا\");\n");
+        assert!(ui.contains("\"engine\":\"studio-ui\""), "{ui}");
+    }
+
+    #[test]
+    fn preview_ui_add_nav_on_every_screen_and_app_identity() {
+        // Makhzouni shape: nav authored once before the first
+        // screen must reach every screen (screen "*"), once
+        // per label, and the identity theme carries the app's
+        // own rose/orange accents (studio_identity_for hash).
+        let source = "// مخزوني | Makhzouni\nfn nav_bar(app: &mut UiApp) -> Int {\n    ui_add_button(app, 16, 578, 76, 46, &\"الرئيسية\");\n    ui_add_button(app, 100, 578, 76, 46, &\"المنتجات\");\n    return 1;\n}\nfn home(app: &mut UiApp) -> Int {\n    ui_screen(app, &\"الرئيسية\");\n    ui_add_button(app, 16, 578, 76, 46, &\"الرئيسية\");\n    ui_add_label(app, 16, 16, 328, 30, &\"أهلًا بك في مخزوني\");\n    return 1;\n}\n";
+        let json = preview_json(source);
+        assert_eq!(json.matches("\"screen\":\"*\"").count(), 2, "{json}");
+        assert!(json.contains("\"name\":\"مخزوني\""), "{json}");
+        assert!(json.contains("\"accent\":\"#f43f5e\""), "{json}");
+        assert!(json.contains("\"accent2\":\"#f97316\""), "{json}");
+    }
+
+    #[test]
+    fn preview_mui_layout_row_flex_rtl_and_tab_bar_flow() {
+        // Closure72-c: row children share width by flex and
+        // mirror in RTL (input flex 3 at the right, button
+        // flex 1 at the left); a real mui_tab_bar flows in
+        // column order at the 64dp token height instead of
+        // being pinned to the bottom.
+        let source = "fn build() -> Int {\n\
+            var app = mui_app_new(360, 640);\n\
+            mui_set_rtl(&mut app, true);\n\
+            let root = mui_root(&mut app);\n\
+            mui_app_bar(&mut app, root, &\"عاداتي\");\n\
+            let input_row = mui_row(&mut app, root);\n\
+            mui_set_margin(&mut app, input_row, 16, 0, 16, 0);\n\
+            mui_set_gap(&mut app, input_row, 8);\n\
+            let name_id = mui_input(&mut app, input_row, &\"عادة جديدة\", &\"\");\n\
+            mui_set_flex(&mut app, name_id, 3);\n\
+            let add_id = mui_button(&mut app, input_row, &\"إضافة\");\n\
+            mui_set_flex(&mut app, add_id, 1);\n\
+            let bar = mui_tab_bar(&mut app, root);\n\
+            mui_tab(&mut app, bar, &\"الكل\", MUI_ICON_HOME);\n\
+            mui_tab(&mut app, bar, &\"اليوم\", MUI_ICON_CLOCK);\n\
+            mui_select_tab(&mut app, bar, 0);\n\
+            return 0;\n}\n";
+        let json = preview_json(source);
+        // Appbar full-bleed 56, row at y=64 (gap 8), input
+        // 240 wide at x=104 (59 high at 1.6x Arabic leading),
+        // button 80 wide at x=16, centred in the row.
+        for needle in [
+            "\"kind\":\"appbar\",\"x\":0,\"y\":0,\"w\":360,\"h\":56",
+            "\"kind\":\"textfield\",\"x\":104,\"y\":64,\"w\":240",
+            "\"label\":\"عادة جديدة\"",
+            "\"kind\":\"button\",\"x\":16,\"y\":69,\"w\":80,\"h\":48",
+            "\"layout\":\"measure-arrange\"",
+        ] {
+            assert!(json.contains(needle), "missing {needle}: {json}");
+        }
+        // Tab bar below the row (64+59+8=131), tabs equal
+        // 180 wide, RTL first tab at the right, selected.
+        assert!(json.contains("\"kind\":\"tabbar\",\"x\":0,\"y\":131,\"w\":360,\"h\":64"), "{json}");
+        assert!(json.contains("\"kind\":\"tab\",\"x\":180,\"y\":131,\"w\":180,\"h\":64"), "{json}");
+        assert!(json.contains("\"text\":\"الكل\""), "{json}");
+    }
+
+    #[test]
+    fn preview_mui_layout_grid_scroll_card_and_branches() {
+        // Grid remainder columns + RTL mirror, card padding,
+        // scroll clipping/content height, and default-state
+        // branches (keyboard closed -> else branch only).
+        let source = "fn build() -> Int {\n\
+            var app = mui_app_new(360, 640);\n\
+            mui_set_rtl(&mut app, true);\n\
+            let root = mui_root(&mut app);\n\
+            let grid = mui_grid(&mut app, root, 2);\n\
+            mui_set_margin(&mut app, grid, 16, 0, 16, 0);\n\
+            mui_button(&mut app, grid, &\"أ\");\n\
+            mui_button(&mut app, grid, &\"ب\");\n\
+            mui_button(&mut app, grid, &\"ج\");\n\
+            let card = mui_card(&mut app, root);\n\
+            mui_set_margin(&mut app, card, 16, 0, 16, 0);\n\
+            mui_text(&mut app, card, &\"داخل البطاقة\");\n\
+            mui_divider(&mut app, card);\n\
+            let scroll = mui_scroll(&mut app, root);\n\
+            mui_set_flex(&mut app, scroll, 1);\n\
+            mui_button(&mut app, scroll, &\"صف واحد\");\n\
+            let empty = mui_empty_state(&mut app, scroll, &\"فارغ\", &\"لا شيء هنا\");\n\
+            mui_set_pref_size(&mut app, empty, 0, 500);\n\
+            if app.keyboard_open {\n\
+                mui_button(&mut app, root, &\"مفاتيح\");\n\
+            } else {\n\
+                mui_button(&mut app, root, &\"لوحة المفاتيح\");\n\
+            }\n\
+            return 0;\n}\n";
+        let json = preview_json(source);
+        // Grid cells (328-8)/2=160, RTL first at x=184.
+        assert!(json.contains("\"x\":184,\"y\":0,\"w\":160,\"h\":48"), "{json}");
+        assert!(json.contains("\"x\":16,\"y\":0,\"w\":160,\"h\":48"), "{json}");
+        // Card child inset by 16 padding.
+        assert!(json.contains("\"text\":\"داخل البطاقة\""), "{json}");
+        assert!(json.contains("\"kind\":\"divider\""), "{json}");
+        // Scroll content taller than viewport: clipped
+        // empty state + scroll_max in theme.
+        assert!(json.contains("\"kind\":\"scroll\""), "{json}");
+        assert!(json.contains("\"clipped\":true"), "{json}");
+        assert!(json.contains("\"scroll_content_h\":548"), "{json}");
+        // Default branch: keyboard button, not the keys.
+        assert!(json.contains("لوحة المفاتيح"), "{json}");
+        assert!(!json.contains("\"text\":\"مفاتيح\""), "{json}");
+    }
+
+    #[test]
+    fn preview_mui_layout_loop_template_and_dynamic_text() {
+        // Literal loop bounds replicate the template; dynamic
+        // text keeps its box instead of collapsing layout.
+        let source = "fn build() -> Int {\n\
+            var app = mui_app_new(360, 640);\n\
+            mui_set_rtl(&mut app, true);\n\
+            let root = mui_root(&mut app);\n\
+            let chip_row = mui_row(&mut app, root);\n\
+            mui_set_margin(&mut app, chip_row, 16, 0, 16, 0);\n\
+            mui_set_gap(&mut app, chip_row, 4);\n\
+            var col = 0;\n\
+            while col < 4 {\n\
+                let chip = mui_button(&mut app, chip_row, &chip_text);\n\
+                mui_set_pref_size(&mut app, chip, 0, 40);\n\
+                mui_set_flex(&mut app, chip, 1);\n\
+                col = col + 1;\n\
+            }\n\
+            mui_text(&mut app, root, &summary);\n\
+            mui_button(&mut app, root, &\"بعد الملخص\");\n\
+            return 0;\n}\n";
+        let json = preview_json(source);
+        // Four chips of (328-12)/4=79.
+        assert_eq!(json.matches("\"w\":79,\"h\":40").count(), 4, "{json}");
+        // Dynamic label box (22 high) pushes the button down.
+        assert!(json.contains("\"dynamic\":true"), "{json}");
+        assert!(json.contains("\"text\":\"بعد الملخص\""), "{json}");
     }
 
     fn diagnostics_parse_error_and_warning_lines() {

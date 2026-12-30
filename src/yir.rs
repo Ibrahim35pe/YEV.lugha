@@ -749,6 +749,12 @@ struct Lower<'a> {
     /// literal: its captures cross a thread boundary and Copy
     /// composites are deep-copied (see `copy_for_thread_boundary`).
     boundary_captures: bool,
+    /// Closure72-a: owned method-receiver temporaries to
+    /// destroy once the call that borrowed them has
+    /// produced its result, keyed by the call span so a
+    /// nested call in an argument flushes only its own
+    /// receiver. See `register_temp_receiver_drop`.
+    pending_temp_drops: Vec<((usize, usize), Temp, Type)>,
 }
 
 /// Body of an async spawn wrapper: direct-call `key` (a function or
@@ -1209,6 +1215,7 @@ fn lower_fn(
         super_value: None,
         const_depth: 0,
         boundary_captures: false,
+        pending_temp_drops: Vec::new(),
     };
     lo.emit(Inst::Label("entry".into()));
     let mut params = Vec::new();
@@ -1462,6 +1469,16 @@ impl<'a> Lower<'a> {
     /// is freed by the caller's `DropLocal` (or leaks as a
     /// field box, like every nested box today).
     fn emit_destructors(&mut self, t: Temp, ty: &Type) {
+        self.emit_destructors_skip(t, ty, None);
+    }
+
+    /// `emit_destructors`, optionally sparing one field
+    /// slot (closure72-a): a field moved out of an owned
+    /// temporary (`outer().inner`) is owned by the reader
+    /// now, so the temporary's own destructor and its
+    /// remaining fields run, but the extracted field is
+    /// not destroyed a second time here.
+    fn emit_destructors_skip(&mut self, t: Temp, ty: &Type, skip: Option<usize>) {
         let mut visiting = Vec::new();
         if !self.type_has_destructor(ty, &mut visiting) {
             return;
@@ -1507,6 +1524,9 @@ impl<'a> Lower<'a> {
                 }
                 if let Some(info) = self.checker.structs.get(name).cloned() {
                     for (i, (_, fty)) in info.fields.iter().enumerate().rev() {
+                        if skip == Some(i) {
+                            continue;
+                        }
                         let mut visiting = Vec::new();
                         if self.type_has_destructor(fty, &mut visiting) {
                             let ft = self.temp(fty.clone());
@@ -1562,6 +1582,13 @@ impl<'a> Lower<'a> {
                 let payload = self.temp(inner.clone());
                 self.emit(Inst::FieldLoad(payload, t, 1, inner.clone()));
                 self.emit_destructors(payload, &inner);
+                // Closure71-a: the Some arm must terminate
+                // with a branch to the end label, like the
+                // Result/enum arms; without it an unused
+                // Option<drop-type> local/parameter failed
+                // YIR validation ("block without terminator
+                // before label") instead of dropping.
+                self.emit(Inst::Br(end_l.clone()));
                 self.emit(Inst::Label(end_l));
             }
             Type::Result(a, b) => {
@@ -1589,6 +1616,9 @@ impl<'a> Lower<'a> {
             }
             Type::Tuple(ts) => {
                 for (i, fty) in ts.clone().iter().enumerate().rev() {
+                    if skip == Some(i) {
+                        continue;
+                    }
                     let mut visiting = Vec::new();
                     if self.type_has_destructor(fty, &mut visiting) {
                         let ft = self.temp(fty.clone());
@@ -1681,6 +1711,113 @@ impl<'a> Lower<'a> {
         };
         if !shared_handle {
             self.emit(Inst::DropLocal(id, ty.clone()));
+        }
+    }
+
+    /// Closure72-a: is this expression a freshly produced
+    /// owned value (a temporary), rather than a place
+    /// aliasing an existing owner? A field/index read is
+    /// a temporary only when its own base is one
+    /// (`outer().inner`, `[make(1)][0]`): the extracted
+    /// value was moved or cloned out of the temporary, so
+    /// destroying it after the next field/method use is
+    /// exactly-once. The same read from a named place
+    /// (`o.inner`, `xs[0]`) stays the owner's, whose own
+    /// drop accounts for it.
+    fn is_owned_temp_expr(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Call(..)
+            | ExprKind::GenericCall(..)
+            | ExprKind::StructLit(..)
+            | ExprKind::ListLit(..)
+            | ExprKind::TupleLit(..)
+            | ExprKind::Match(..)
+            | ExprKind::If(..)
+            | ExprKind::Block(..)
+            | ExprKind::Try(..)
+            | ExprKind::Await(..)
+            | ExprKind::Binary(..) => true,
+            ExprKind::Unary(op, _) => {
+                matches!(op, UnOp::Neg | UnOp::Not | UnOp::BitNot)
+            }
+            ExprKind::Field(base, _) | ExprKind::Index(base, _) => Self::is_owned_temp_expr(base),
+            _ => false,
+        }
+    }
+
+    /// Closure72-a: destroy an owned receiver/base
+    /// temporary now that the field value or method
+    /// result has been produced (`make(7).n`,
+    /// `make(7).get()`), exactly once, before the
+    /// surrounding expression continues. `skip` spares a
+    /// moved-out field slot (see `emit_destructors_skip`).
+    /// Borrowed receivers, shared-handle temps and
+    /// non-destructor types are left alone, as before.
+    fn drop_temp_receiver(
+        &mut self,
+        base: &Expr,
+        base_t: Temp,
+        base_ty: &Type,
+        skip: Option<usize>,
+    ) {
+        if !Self::is_owned_temp_expr(base)
+            || matches!(base_ty, Type::Ref(_, _))
+            || self.shared_temps.contains(&base_t)
+        {
+            return;
+        }
+        let ty = base_ty.deref_ty();
+        let mut visiting = Vec::new();
+        if !self.type_has_destructor(&ty, &mut visiting) {
+            return;
+        }
+        let id = self.new_local(ty.clone());
+        self.emit(Inst::StoreLocal(id, base_t));
+        // Destructors first (sparing `skip`), then the
+        // box free `emit_drop_local` would do, without
+        // running the destructors a second time.
+        let t = self.temp(ty.clone());
+        self.emit(Inst::LoadLocal(t, id));
+        self.emit_destructors_skip(t, &ty, skip);
+        let shared_handle = match &ty {
+            Type::Fn(_, _, _) | Type::Dyn(_, _) => true,
+            Type::Named(name) => {
+                self.checker.classes.contains_key(name)
+                    || self
+                        .checker
+                        .classes
+                        .contains_key(&crate::checker::Checker::base_owner_name(name))
+            }
+            _ => false,
+        };
+        if !shared_handle {
+            self.emit(Inst::DropLocal(id, ty));
+        }
+    }
+
+    /// Closure72-a: queue an owned method-receiver
+    /// temporary for destruction when the borrowing call
+    /// at `span` returns. Owning-`self` and async
+    /// receivers are never queued: the callee (or the
+    /// spawned task) owns and drops those.
+    fn register_temp_receiver_drop(
+        &mut self,
+        span: Span,
+        base: &Expr,
+        base_t: Temp,
+        base_ty: &Type,
+    ) {
+        if !Self::is_owned_temp_expr(base)
+            || matches!(base_ty, Type::Ref(_, _))
+            || self.shared_temps.contains(&base_t)
+        {
+            return;
+        }
+        let ty = base_ty.deref_ty();
+        let mut visiting = Vec::new();
+        if self.type_has_destructor(&ty, &mut visiting) {
+            self.pending_temp_drops
+                .push(((span.line, span.col), base_t, ty));
         }
     }
 
@@ -2690,7 +2827,49 @@ impl<'a> Lower<'a> {
                     self.emit(Inst::Label(end_l));
                 }
                 _ => {
-                    self.expr(e, None);
+                    let (temp, ty) = self.expr(e, None);
+                    // Closure71-a: a bare owned temporary
+                    // (`make(3);`, `Res { .. };`,
+                    // `[make(1)];`) is destroyed at the end
+                    // of its statement, so its destructor
+                    // runs exactly once, immediately. Name
+                    // places are excluded: they alias an
+                    // existing owner, whose own drop (or
+                    // move) already accounts for the value.
+                    // Closure72-a: a bare field/index read
+                    // (`outer().inner;`, `xs[0];`) yields a
+                    // moved/cloned owned value, so it drops
+                    // here too; its base temporary was
+                    // already destroyed at the extraction.
+                    // Only destructor-bearing types are
+                    // dropped here; plain heap values stay
+                    // with the GC, as before.
+                    let owned_temp = matches!(
+                        e.kind,
+                        ExprKind::Call(..)
+                            | ExprKind::GenericCall(..)
+                            | ExprKind::StructLit(..)
+                            | ExprKind::ListLit(..)
+                            | ExprKind::TupleLit(..)
+                            | ExprKind::Match(..)
+                            | ExprKind::If(..)
+                            | ExprKind::Block(..)
+                            | ExprKind::Try(..)
+                            | ExprKind::Await(..)
+                            | ExprKind::Field(..)
+                            | ExprKind::Index(..)
+                    );
+                    if owned_temp
+                        && !matches!(ty, Type::Ref(_, _))
+                        && !self.shared_temps.contains(&temp)
+                    {
+                        let mut visiting = Vec::new();
+                        if self.type_has_destructor(&ty, &mut visiting) {
+                            let id = self.new_local(ty.clone());
+                            self.emit(Inst::StoreLocal(id, temp));
+                            self.emit_drop_local(id, &ty);
+                        }
+                    }
                 }
             },
             Stmt::GuardLet { .. }
@@ -4021,6 +4200,13 @@ impl<'a> Lower<'a> {
                         if let Some(fty) = ts.get(idx).cloned() {
                             let t = self.temp(fty.clone());
                             self.emit(Inst::FieldLoad(t, base_t, idx, fty.clone()));
+                            // Closure72-a: an owned base
+                            // temporary dies at the
+                            // extraction, sparing a
+                            // moved-out field.
+                            if !matches!(fty, Type::Ref(_, _)) {
+                                self.drop_temp_receiver(base, base_t, &base_ty, Some(idx));
+                            }
                             return (t, fty);
                         }
                     }
@@ -4036,6 +4222,9 @@ impl<'a> Lower<'a> {
                             let fty = fty.clone();
                             let t = self.temp(fty.clone());
                             self.emit(Inst::FieldLoad(t, base_t, idx, fty.clone()));
+                            if !matches!(fty, Type::Ref(_, _)) {
+                                self.drop_temp_receiver(base, base_t, &base_ty, Some(idx));
+                            }
                             return (t, fty);
                         }
                     }
@@ -4044,6 +4233,12 @@ impl<'a> Lower<'a> {
                 if let Some(result) =
                     self.property_call_direct(base_t, &base_ty, field, false, None, direct)
                 {
+                    // Closure72-a: property getter on an
+                    // owned temporary; the getter borrows
+                    // it, so it dies once the value exists.
+                    if !matches!(result.1, Type::Ref(_, _)) {
+                        self.drop_temp_receiver(base, base_t, &base_ty, None);
+                    }
                     return result;
                 }
                 self.expr(e, None)
@@ -4099,6 +4294,17 @@ impl<'a> Lower<'a> {
                     vec![base_t, idx_t],
                     elem.clone(),
                 ));
+                // Closure72-a: indexing an owned list
+                // temporary (`[make(1)][0].n`): the reader
+                // owns a deep copy (as in value position),
+                // then the list temporary and its original
+                // elements are destroyed exactly once. A
+                // named list keeps sharing, as before.
+                if Self::is_owned_temp_expr(base) && !matches!(base_ty, Type::Ref(_, _)) {
+                    let t = self.clone_owned(t, &elem, e.span);
+                    self.drop_temp_receiver(base, base_t, &base_ty, None);
+                    return (t, elem);
+                }
                 (t, elem)
             }
             _ => self.expr(e, None),
@@ -4786,6 +4992,14 @@ impl<'a> Lower<'a> {
                                     self.mark_moved(&root);
                                 }
                             }
+                            // Closure72-a: an owned base
+                            // temporary (`make(7).n`,
+                            // `outer().inner`) is destroyed
+                            // at the extraction, sparing a
+                            // moved-out field slot.
+                            if !matches!(fty, Type::Ref(_, _)) {
+                                self.drop_temp_receiver(base, base_t, &base_ty, Some(idx));
+                            }
                             return (t, fty);
                         }
                     }
@@ -4812,6 +5026,14 @@ impl<'a> Lower<'a> {
                                     self.mark_moved(&root);
                                 }
                             }
+                            // Closure72-a: an owned base
+                            // temporary (`make(7).n`,
+                            // `outer().inner`) is destroyed
+                            // at the extraction, sparing a
+                            // moved-out field slot.
+                            if !matches!(fty, Type::Ref(_, _)) {
+                                self.drop_temp_receiver(base, base_t, &base_ty, Some(idx));
+                            }
                             return (t, fty);
                         }
                     }
@@ -4822,6 +5044,11 @@ impl<'a> Lower<'a> {
                 if let Some(result) =
                     self.property_call_direct(base_t, &base_ty, field, false, None, direct)
                 {
+                    // Closure72-a: property getter on an
+                    // owned temporary (`make_shape(3).area`).
+                    if !matches!(result.1, Type::Ref(_, _)) {
+                        self.drop_temp_receiver(base, base_t, &base_ty, None);
+                    }
                     return result;
                 }
                 // Closure59-a: bound method value. The
@@ -5012,6 +5239,10 @@ impl<'a> Lower<'a> {
                 // owns an independent deep copy (a shallow
                 // copy double-freed heap fields on drop).
                 let t = self.clone_owned(t, &elem, e.span);
+                // Closure72-a: an owned list temporary
+                // (`[make(1)][0]`) is destroyed once the
+                // element copy exists.
+                self.drop_temp_receiver(base, base_t, &base_ty, None);
                 (t, elem)
             }
             ExprKind::StructLit(name, fields) => {
@@ -11249,7 +11480,39 @@ impl<'a> Lower<'a> {
             }
         }
     }
+    /// Closure72-a: every call goes through here so an
+    /// owned receiver temporary queued by `call_inner`
+    /// (borrowed-`self` method on a temporary, builtin
+    /// method on a `List<drop>` temporary, operator or
+    /// index-`get` receiver) is destroyed exactly once
+    /// after the result exists, before the surrounding
+    /// expression continues. Entries are keyed by call
+    /// span: a nested call in an argument flushes only
+    /// its own receiver, never the outer one whose
+    /// arguments are still being evaluated.
     fn call(
+        &mut self,
+        span: Span,
+        callee: &Expr,
+        args: &[Expr],
+        expected: Option<&Type>,
+    ) -> (Temp, Type) {
+        let result = self.call_inner(span, callee, args, expected);
+        let mut i = 0;
+        while i < self.pending_temp_drops.len() {
+            if self.pending_temp_drops[i].0 == (span.line, span.col) {
+                let (_, temp, ty) = self.pending_temp_drops.remove(i);
+                let id = self.new_local(ty.clone());
+                self.emit(Inst::StoreLocal(id, temp));
+                self.emit_drop_local(id, &ty);
+            } else {
+                i += 1;
+            }
+        }
+        result
+    }
+
+    fn call_inner(
         &mut self,
         span: Span,
         callee: &Expr,
@@ -11511,6 +11774,15 @@ impl<'a> Lower<'a> {
                                 }
                                 let sig = self.checker.fns.get(&mangled).cloned().unwrap();
                                 let self_ty = sig.params.first().cloned().unwrap_or(Type::Unit);
+                                // Closure72-a: borrowed-self
+                                // generic method on an owned
+                                // receiver temporary.
+                                if !sig.is_async
+                                    && matches!(self_ty, Type::Ref(_, _))
+                                    && !matches!(sig.ret, Type::Ref(_, _))
+                                {
+                                    self.register_temp_receiver_drop(span, base, base_t, &base_ty);
+                                }
                                 self.temp_types.insert(base_t, self_ty);
                                 let mut arg_temps = vec![base_t];
                                 for (arg, pty) in args.iter().zip(sig.params.iter().skip(1)) {
@@ -11589,6 +11861,16 @@ impl<'a> Lower<'a> {
                                     direct_call_expr(&key, names)
                                 });
                             }
+                            // Closure72-a: borrowed-self
+                            // method on an owned receiver
+                            // temporary (`make(7).get()`);
+                            // owning-self and async receivers
+                            // are the callee's/task's to drop.
+                            if matches!(self_ty, Type::Ref(_, _))
+                                && !matches!(sig.ret, Type::Ref(_, _))
+                            {
+                                self.register_temp_receiver_drop(span, base, base_t, &base_ty);
+                            }
                             // Dynamic dispatch: a virtual call
                             // through a base class selects the
                             // override for the object's actual
@@ -11619,6 +11901,13 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // Closure72-a: builtin method on an owned
+            // destructor-bearing temporary (a
+            // `List<Res>`/`Option<Res>` literal or call
+            // result: `[make(1)].len()`). The gate inside
+            // leaves Char/numeric/String/channel/task
+            // receivers untouched.
+            self.register_temp_receiver_drop(span, base, base_t, &base_ty);
             // Builtin Char classification/conversion over
             // the full Unicode Character Database tables
             // in src/ucd.rs (binary search, not a

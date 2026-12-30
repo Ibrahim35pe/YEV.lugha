@@ -108,6 +108,38 @@ fn nav_starts_with(s: &String, prefix: &String) -> Bool {
     }
     return true;
 }
+// Byte-wise suffix test and byte-range copy: slicing
+// to compare, or cutting at a length taken from
+// untrusted snapshot text, traps when the cut splits
+// a character of valid (e.g. Arabic) text.
+fn nav_ends_with(s: &String, suffix: &String) -> Bool {
+    if suffix.len() > s.len() {
+        return false;
+    }
+    let at = s.len() - suffix.len();
+    var i = 0;
+    while i < suffix.len() {
+        if s.byte_at(at + i) != suffix.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn nav_byte_slice(s: &String, start: Int,
+                   end: Int) -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > s.len() { hi = s.len(); }
+    var pieces: List<String> = [];
+    var i = lo;
+    while i < hi {
+        pieces.push(byte_string(s.byte_at(i)));
+        i = i + 1;
+    }
+    return nav_join_pieces(pieces);
+}
 fn nav_index_of(s: &String, needle: &String) -> Int {
     if needle.len() == 0 {
         return 0;
@@ -214,14 +246,14 @@ fn nav_url_decode(s: &String, plus_as_space: Bool) -> String {
                 pieces.push(byte_string(hi * 16 + lo));
                 i = i + 3;
             } else {
-                pieces.push(s.slice(i, i + 1));
+                pieces.push(byte_string(s.byte_at(i)));
                 i = i + 1;
             }
         } else if b == 43 && plus_as_space {
             pieces.push(" ");
             i = i + 1;
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
             i = i + 1;
         }
     }
@@ -240,7 +272,7 @@ fn nav_url_encode(s: &String, keep_slash: Bool) -> String {
             || b == 45 || b == 95 || b == 46 || b == 126
             || (keep_slash && b == 47);
         if unreserved {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         } else {
             var esc = "%";
             esc += hex.slice(b / 16, b / 16 + 1);
@@ -286,7 +318,7 @@ fn nav_encode_segment(decoded: &String) -> String {
             || b == 42 || b == 43 || b == 44 || b == 59
             || b == 61 || b == 58 || b == 64;
         if keep {
-            pieces.push(decoded.slice(i, i + 1));
+            pieces.push(byte_string(decoded.byte_at(i)));
         } else {
             var esc = "%";
             esc += hex.slice(b / 16, b / 16 + 1);
@@ -398,10 +430,10 @@ fn nav_constraint_parse(pat: &String) -> NavConstraint {
                 if e == 100 || e == 119 || e == 115
                     || e == 68 || e == 87 || e == 83 {
                     kind = 3;
-                    spec = pat.slice(i + 1, i + 2);
+                    spec = byte_string(pat.byte_at(i + 1));
                 } else {
                     kind = 0;
-                    spec = pat.slice(i + 1, i + 2);
+                    spec = byte_string(pat.byte_at(i + 1));
                 }
                 i = i + 2;
             }
@@ -439,7 +471,7 @@ fn nav_constraint_parse(pat: &String) -> NavConstraint {
             i = i + 1;
         } else {
             kind = 0;
-            spec = pat.slice(i, i + 1);
+            spec = byte_string(pat.byte_at(i));
             i = i + 1;
         }
         if valid {
@@ -679,7 +711,7 @@ fn nav_class_match(spec: &String, b: Int) -> Bool {
             if e == 100 || e == 119 || e == 115
                 || e == 68 || e == 87 || e == 83 {
                 lo_is_escape_class = true;
-                lo_spec = spec.slice(i + 1, i + 2);
+                lo_spec = byte_string(spec.byte_at(i + 1));
             }
             lo = e;
             i = i + 2;
@@ -1812,7 +1844,7 @@ fn nav_lowercase(s: &String) -> String {
         if b >= 65 && b <= 90 {
             pieces.push(byte_string(b + 32));
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         }
         i = i + 1;
     }
@@ -2320,7 +2352,7 @@ fn nav_stack_restore(nav: &mut Navigator,
     if snapshot.len() < 4 {
         return false;
     }
-    let version = snapshot.slice(0, 4);
+    let version = nav_byte_slice(snapshot, 0, 4);
     if version != "NAV1" && version != "NAV2" {
         return false;
     }
@@ -2347,7 +2379,7 @@ fn nav_stack_restore(nav: &mut Navigator,
             || after_path_len + path_len > snapshot.len() {
             return false;
         }
-        let path = snapshot.slice(after_path_len,
+        let path = nav_byte_slice(snapshot, after_path_len,
                                   after_path_len + path_len);
         let (name_len, after_name_len) = nav_read_length(
             snapshot, after_path_len + path_len);
@@ -2355,7 +2387,7 @@ fn nav_stack_restore(nav: &mut Navigator,
             || after_name_len + name_len > snapshot.len() {
             return false;
         }
-        let name = snapshot.slice(after_name_len,
+        let name = nav_byte_slice(snapshot, after_name_len,
                                   after_name_len + name_len);
         var url = path.slice(0, path.len());
         var next_at = after_name_len + name_len;
@@ -2366,7 +2398,7 @@ fn nav_stack_restore(nav: &mut Navigator,
                 || after_url_len + url_len > snapshot.len() {
                 return false;
             }
-            url = snapshot.slice(after_url_len,
+            url = nav_byte_slice(snapshot, after_url_len,
                                  after_url_len + url_len);
             next_at = after_url_len + url_len;
         }
@@ -2537,7 +2569,7 @@ fn nav_query_encode(s: &String, plus_for_space: Bool) -> String {
             pieces.push("+");
             i = i + 3;
         } else {
-            pieces.push(encoded.slice(i, i + 1));
+            pieces.push(byte_string(encoded.byte_at(i)));
             i = i + 1;
         }
     }
@@ -2556,7 +2588,7 @@ fn nav_encode_component(s: &String) -> String {
             || b == 46 || b == 33 || b == 126 || b == 42
             || b == 39 || b == 40 || b == 41;
         if keep {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         } else {
             var esc = "%";
             esc += hex.slice(b / 16, b / 16 + 1);
@@ -2767,7 +2799,7 @@ fn nav_uri_parse(uri: &String) -> NavUri {
         out.scheme = rest.slice(0, scheme_end);
         rest = rest.slice(scheme_end + 1, rest.len());
     }
-    if rest.len() >= 2 && rest.slice(0, 2) == "//" {
+    if nav_starts_with(&rest, &"//") {
         out.has_authority = true;
         var end = 2;
         while end < rest.len() && rest.byte_at(end) != 47
@@ -2965,7 +2997,7 @@ fn nav_key_sensitive(key: &String) -> Bool {
         var suffix = "_";
         suffix += words[i].slice(0, words[i].len());
         if k.len() > suffix.len()
-            && k.slice(k.len() - suffix.len(), k.len()) == suffix {
+            && nav_ends_with(&k, &suffix) {
             return true;
         }
         i = i + 1;
@@ -3450,8 +3482,7 @@ fn nav_link_trust(url: &String,
         var suffix = ".";
         suffix += host.slice(0, host.len());
         if link.host.len() > suffix.len()
-            && link.host.slice(link.host.len() - suffix.len(),
-                               link.host.len()) == suffix {
+            && nav_ends_with(&link.host, &suffix) {
             return if os_verified {
                 NAV_LINK_VERIFIED_HTTPS
             } else {
@@ -3619,7 +3650,8 @@ fn nav_tabs_snapshot(tabs: &NavTabs) -> String {
 
 fn nav_tabs_restore(tabs: &mut NavTabs,
                     snapshot: &String) -> Bool {
-    if snapshot.len() < 6 || snapshot.slice(0, 4) != "TAB1" {
+    if snapshot.len() < 6
+        || !nav_starts_with(snapshot, &"TAB1") {
         return false;
     }
     var at = 4;
@@ -3646,7 +3678,7 @@ fn nav_tabs_restore(tabs: &mut NavTabs,
             || after_name_len + name_len > snapshot.len() {
             return false;
         }
-        let name = snapshot.slice(after_name_len,
+        let name = nav_byte_slice(snapshot, after_name_len,
                                   after_name_len + name_len);
         if name != tabs.names[ti] {
             return false;
@@ -3678,8 +3710,9 @@ fn nav_tabs_restore(tabs: &mut NavTabs,
                 || after_path_len + path_len > snapshot.len() {
                 return false;
             }
-            let path = snapshot.slice(
-                after_path_len, after_path_len + path_len);
+            let path = nav_byte_slice(
+                snapshot, after_path_len,
+                after_path_len + path_len);
             stack.push(nav_normalize_path(&path));
             at = after_path_len + path_len;
             ei = ei + 1;

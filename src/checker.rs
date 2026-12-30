@@ -23230,11 +23230,7 @@ impl Checker {
             (Type::List(elem), "fill_range") if **elem == Type::Int => {
                 self.check_mutable_base(span, base, &bt, "fill_range", true);
                 if args.len() != 3 {
-                    self.err(
-                        span,
-                        "E102",
-                        "`fill_range` takes start, count and value",
-                    );
+                    self.err(span, "E102", "`fill_range` takes start, count and value");
                 }
                 for a in args.iter().take(3) {
                     self.check_arg(a, &Type::Int);

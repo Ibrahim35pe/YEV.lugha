@@ -15918,10 +15918,7 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8], private: bool) -> Result<(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        tmp = path.with_extension(format!(
-            "tmp-{}-{unique}-{nanos}",
-            std::process::id()
-        ));
+        tmp = path.with_extension(format!("tmp-{}-{unique}-{nanos}", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -15940,7 +15937,10 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8], private: bool) -> Result<(
         }
     }
     let Some(mut file) = opened else {
-        return Err(format!("cannot create a unique temp file beside {}", path.display()));
+        return Err(format!(
+            "cannot create a unique temp file beside {}",
+            path.display()
+        ));
     };
     {
         use std::io::Write;

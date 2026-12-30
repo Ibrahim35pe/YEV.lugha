@@ -1,6 +1,9 @@
 # `std/android_transport15.yev`
 
 YEV standard library: Android GATT and hot-reload
+Public name: `android_transport` (closure70-b alias; the file
+and API keep their historical `android_transport15` names for
+compatibility -- import `std/android_transport15.yev`).
 transport decisions (written in YEV) -- closure
 batch 15 track D, stages 12-13.
 

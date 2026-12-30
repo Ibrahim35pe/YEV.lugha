@@ -1,0 +1,276 @@
+// closure71-b probe: libraries track. Self-tests plus
+// oracle fixtures built by scripts/check_closure71_b.py
+// (PIL TGA files, a Python-zlib PDF with Flate/ASCII85/
+// ToUnicode, an FFmpeg H.264 stream) in the directory
+// given as arg(1). Prints "closure71_b fails=N".
+//
+// Bare (no arg) it runs only the self-contained tests
+// and says the oracle fixtures were skipped: they are
+// external files only the check script builds, so a
+// bare run must not fail on their absence -- and must
+// not claim oracle verification either. With a
+// directory arg the oracle files are required exactly
+// as before (missing/unreadable is a failure), which
+// is how check_closure71_b.py verifies them.
+import "../std/pdf.yev";
+import "../std/image.yev";
+import "../std/font_world.yev";
+import "../std/h264.yev";
+
+fn checksum(canvas: &GfxCanvas) -> Int {
+    var sum = 0;
+    var i = 0;
+    while i < canvas.pixels.len() {
+        let c = canvas.pixels[i];
+        sum = sum + gfx_red_of(c) * 3 + gfx_green_of(c) * 5
+            + gfx_blue_of(c) * 7;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() -> Int {
+    var fails = 0;
+    let has_dir = arg_count() > 1;
+    let dir = if has_dir { arg(1) } else { "/tmp" };
+    if !has_dir {
+        println("note oracle fixtures skipped (no "
+            + "directory arg; run "
+            + "scripts/check_closure71_b.py for oracle "
+            + "verification)");
+    }
+
+    // ---- pdf: compressed writer round-trip ----
+    var doc = pdf_new(&"Invoice 71");
+    pdf_add_page(&mut doc,
+        &"Total (paid) \\ done\nSecond line");
+    pdf_add_page(&mut doc, &"Page two");
+    let plain = pdf_render(&doc);
+    let packed = pdf_render_compressed(&doc);
+    if pdf_extract_text(&packed) != pdf_extract_text(&plain) {
+        fails = fails + 1;
+        println("FAIL pdf compressed round-trip: "
+            + pdf_extract_text(&packed));
+    }
+    if pdf_probe(&packed).has_compressed_streams != true {
+        fails = fails + 1;
+        println("FAIL pdf compressed flag");
+    }
+    if packed.len() >= plain.len() {
+        // Small doc: only report, compression of two tiny
+        // pages is not guaranteed smaller. (Not a failure.)
+        println("note pdf packed not smaller (tiny doc)");
+    }
+    if has_dir {
+        write_file(&(dir + "/yev71_out.pdf"), &packed);
+    }
+
+    // ---- pdf: oracle fixture (python zlib/ASCII85) ----
+    if has_dir {
+        match read_file(&(dir + "/oracle.pdf")) {
+            Ok(data) => {
+                println("oracle_pdf_text_begin");
+                println(pdf_extract_text(&data));
+                println("oracle_pdf_text_end");
+                println("oracle_pdf_pages="
+                    + to_string(pdf_probe(&data).page_count));
+            },
+            Err(e) => {
+                fails = fails + 1;
+                println("FAIL oracle.pdf unreadable");
+            },
+        };
+    }
+    // Encrypted / garbage inputs yield no invented text.
+    if pdf_extract_text(&"%PDF-1.4 /Encrypt (x) Tj").len()
+        != 0 {
+        fails = fails + 1;
+        println("FAIL pdf encrypted refusal");
+    }
+
+    // ---- image: TGA round-trip + oracle files ----
+    let pattern = img_test_pattern(37, 23);
+    let tga = img_encode(&pattern, IMG_FORMAT_TGA, 0);
+    if img_sniff(&tga) != IMG_FORMAT_TGA {
+        fails = fails + 1;
+        println("FAIL tga sniff");
+    }
+    match img_decode(&tga) {
+        Some(back) => {
+            if checksum(&back) != checksum(&pattern) {
+                fails = fails + 1;
+                println("FAIL tga round-trip checksum");
+            }
+        },
+        None => {
+            fails = fails + 1;
+            println("FAIL tga round-trip decode");
+        },
+    };
+    if has_dir {
+        write_file(&(dir + "/yev71_out.tga"), &tga);
+    }
+    println("pattern_checksum="
+        + to_string(checksum(&pattern)));
+    if has_dir {
+        let names = ["pil_raw.tga", "pil_rle.tga",
+                     "pil_palette.tga", "pil_grey.tga"];
+        var n = 0;
+        while n < names.len() {
+            match read_file(&(dir + "/" + names[n])) {
+                Ok(data) => {
+                    match img_decode(&data) {
+                        Some(canvas) => println(names[n] + " "
+                            + to_string(canvas.w) + "x"
+                            + to_string(canvas.h) + " "
+                            + to_string(checksum(&canvas))),
+                        None => {
+                            fails = fails + 1;
+                            println("FAIL decode " + names[n]);
+                        },
+                    };
+                },
+                Err(e) => {
+                    fails = fails + 1;
+                    println("FAIL read " + names[n]);
+                },
+            };
+            n = n + 1;
+        }
+    }
+    // Random-ish data must not sniff as TGA/HEIC/AVIF.
+    if img_sniff(&"hello world, not an image at all!!")
+        != IMG_FORMAT_UNKNOWN {
+        fails = fails + 1;
+        println("FAIL sniff false positive");
+    }
+    if img_format_from_extension(&".HEIC")
+            != IMG_FORMAT_HEIC
+        || img_format_from_extension(&"avif")
+            != IMG_FORMAT_AVIF
+        || img_format_from_extension(&".tga")
+            != IMG_FORMAT_TGA {
+        fails = fails + 1;
+        println("FAIL extension routing");
+    }
+    // HEIC decode refuses honestly.
+    let heic = byte_string(0) + byte_string(0)
+        + byte_string(0) + byte_string(24)
+        + "ftypheic" + byte_string(0) + byte_string(0)
+        + byte_string(0) + byte_string(0) + "mif1heic";
+    match img_decode(&heic) {
+        Some(c) => {
+            fails = fails + 1;
+            println("FAIL heic decode must refuse");
+        },
+        None => {},
+    };
+
+    // ---- font_world: detection + direction ----
+    let cases = [2565, 2693, 2965, 3077, 3205, 3333,
+                 3461, 3717, 3845, 4101, 4613, 6021];
+    var names_out = "";
+    var c = 0;
+    while c < cases.len() {
+        if c > 0 { names_out = names_out + ","; }
+        names_out = names_out
+            + world_script_name(world_script_of(cases[c]));
+        c = c + 1;
+    }
+    println("scripts=" + names_out);
+    if !world_is_rtl(&"123 مرحبا")
+        || world_is_rtl(&"hello مرحبا")
+        || world_base_direction(&"123 !?")
+            != WORLD_DIR_NEUTRAL
+        || !world_is_rtl(&"שלום world") {
+        fails = fails + 1;
+        println("FAIL base direction");
+    }
+
+    // ---- h264: oracle stream (ffmpeg) ----
+    if has_dir {
+        match read_file(&(dir + "/oracle.h264")) {
+            Ok(data) => {
+                let nals = h264_split_annex_b(&data);
+                var sps_at = 0 - 1;
+                var sei_count = 0;
+                var sei_has_x264 = false;
+                var aud_type = 0 - 1;
+                var i = 0;
+                while i < nals.len() {
+                    let t = h264_nal_type(&nals[i]);
+                    if t == 7 && sps_at < 0 { sps_at = i; }
+                    if t == 9 {
+                        aud_type = h264_aud_primary_pic_type(
+                            &nals[i]);
+                    }
+                    if t == 6 {
+                        let msgs = h264_parse_sei(&nals[i]);
+                        var m = 0;
+                        while m < msgs.len() {
+                            sei_count = sei_count + 1;
+                            println("sei_type="
+                                + to_string(
+                                    msgs[m].payload_type)
+                                + " uuid="
+                                + h264_sei_unregistered_uuid(
+                                    &msgs[m]));
+                            if pdf_find(&msgs[m].payload,
+                                        &"x264", 0) >= 0 {
+                                sei_has_x264 = true;
+                            }
+                            m = m + 1;
+                        }
+                    }
+                    i = i + 1;
+                }
+                if sps_at < 0 {
+                    fails = fails + 1;
+                    println("FAIL no SPS in oracle stream");
+                } else {
+                    let sps = h264_parse_sps(&nals[sps_at]);
+                    println("h264_profile="
+                        + h264_profile_name(sps.profile_idc));
+                    println("h264_level="
+                        + h264_level_name(sps.level_idc));
+                    println("h264_codec="
+                        + h264_codec_string(&sps));
+                    println("h264_size=" + to_string(sps.width)
+                        + "x" + to_string(sps.height));
+                    println("h264_display="
+                        + to_string(h264_display_width(&sps))
+                        + "x"
+                        + to_string(h264_display_height(&sps)));
+                }
+                println("sei_count=" + to_string(sei_count));
+                println("sei_has_x264="
+                    + to_string(sei_has_x264));
+                println("aud_type=" + to_string(aud_type));
+            },
+            Err(e) => {
+                fails = fails + 1;
+                println("FAIL oracle.h264 unreadable");
+            },
+        };
+    }
+    // Crafted SEI recovery_point + AUD negatives.
+    let sei = byte_string(6) + byte_string(6)
+        + byte_string(2) + byte_string(128 + 64)
+        + byte_string(128);
+    let msgs = h264_parse_sei(&sei);
+    if msgs.len() != 1
+        || h264_sei_recovery_frame_cnt(&msgs[0]) != 0 {
+        fails = fails + 1;
+        println("FAIL sei recovery point");
+    }
+    if h264_aud_primary_pic_type(&sei) != 0 - 1 {
+        fails = fails + 1;
+        println("FAIL aud negative");
+    }
+
+    println("closure71_b fails=" + to_string(fails));
+    if fails == 0 {
+        return 0;
+    }
+    return 1;
+}

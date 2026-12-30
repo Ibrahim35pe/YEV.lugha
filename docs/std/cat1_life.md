@@ -1,6 +1,9 @@
 # `std/cat1_life.yev`
 
 YEV standard library: cat1_life (written in YEV).
+Public name: `life` (closure70-b alias; the file
+and API keep their historical `cat1_life` names for
+compatibility -- import `std/cat1_life.yev`).
 Productivity / education / health / fitness calculations.
 Added by category-sweep group1: none of these domain helpers
 (priority, pomodoro, GPA, SM-2, BMI/BMR/TDEE, pace, 1RM,
@@ -22,7 +25,40 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat1_life.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat1_life.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat1_life.yev (see docs/std/cat1_life.md).
+// Build and run: yevc run examples/std/cat1_life.yev
+// Expected stdout:
+// priority=175
+// focus=100
+// grade=A
+// quiz=90
+// bmi_category=normal
+// pace=5:00
+import "../../std/cat1_life.yev";
+fn main() -> Int {
+    println("priority=" + to_string(cat1_task_priority(5, 5, 0)));
+    println("focus=" + to_string(cat1_pomodoro_focus_minutes(4, 25)));
+    println("grade=" + cat1_grade_letter(92));
+    println("quiz=" + to_string(cat1_quiz_percent(18, 20)));
+    println("bmi_category=" + cat1_bmi_category(cat1_bmi(70.0, 1.75)));
+    println("pace=" + cat1_pace_format(cat1_pace_sec_per_km(10.0, 3000)));
+    return 0;
+}
+```
+
+Output:
+
+```output
+priority=175
+focus=100
+grade=A
+quiz=90
+bmi_category=normal
+pace=5:00
+```
 
 ## Functions
 

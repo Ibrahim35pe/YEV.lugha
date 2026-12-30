@@ -1,0 +1,15 @@
+// Runnable example for std/cat2_news.yev (see docs/std/cat2_news.md).
+// Build and run: yevc run examples/std/cat2_news.yev
+// Expected stdout:
+// items=2
+// first=YEV ships
+// filtered=1
+import "../../std/cat2_news.yev";
+fn main() -> Int {
+    let feed = "<rss version=\"2.0\"><channel><item><title>YEV ships</title><link>https://example.test/1</link><pubDate>today</pubDate></item><item><title>Other</title><link>https://example.test/2</link></item></channel></rss>";
+    let items = cat2_news_parse_feed(&feed, &"wire");
+    println("items=" + to_string(items.len()));
+    println("first=" + items[0].title);
+    println("filtered=" + to_string(cat2_news_filter_keyword(&items, &"YEV").len()));
+    return 0;
+}

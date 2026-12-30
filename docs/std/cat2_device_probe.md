@@ -1,6 +1,9 @@
 # `std/cat2_device_probe.yev`
 
 cat2: host device-capability probe (written in YEV, group2 sweep).
+Public name: `device_probe` (closure70-b alias; the file
+and API keep their historical `cat2_device_probe` names for
+compatibility -- import `std/cat2_device_probe.yev`).
 Reads Linux /proc + /sys facts through the language's read_file
 builtin and reports honestly what THIS host exposes. Absence here
 proves nothing about a phone: Android capabilities need the bridge
@@ -23,7 +26,37 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_device_probe.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_device_probe.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_device_probe.yev (see docs/std/cat2_device_probe.md).
+// Build and run: yevc run examples/std/cat2_device_probe.yev
+// Expected stdout:
+// interfaces=2
+// first=eth0
+// trim=yev
+// contains=true
+import "../../std/cat2_device_probe.yev";
+fn main() -> Int {
+    // Deterministic: parse synthetic /proc text, never this host.
+    let dev = "Inter-| Receive | Transmit\n face |bytes packets|bytes packets\n  eth0: 1 2 0 0 0 0 0 0 3 4 0 0 0 0 0 0\n    lo: 5 6 0 0 0 0 0 0 5 6 0 0 0 0 0 0\n";
+    let ifaces = cat2_probe_interfaces(&dev);
+    println("interfaces=" + to_string(ifaces.len()));
+    println("first=" + ifaces[0]);
+    println("trim=" + cat2_probe_trim(&"  yev  "));
+    println("contains=" + to_string(cat2_probe_contains(&"hello yev", &"yev")));
+    return 0;
+}
+```
+
+Output:
+
+```output
+interfaces=2
+first=eth0
+trim=yev
+contains=true
+```
 
 ## Functions
 

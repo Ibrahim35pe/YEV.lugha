@@ -1,0 +1,18 @@
+// Runnable example for std/cat4_a11y.yev (see docs/std/cat4_a11y.md).
+// Build and run: yevc run examples/std/cat4_a11y.yev
+// Expected stdout:
+// found=true
+// contains=true
+// is_secret_label=true
+// scrubbed=token=*** ok
+import "../../std/cat4_a11y.yev";
+fn main() -> Int {
+    var tree = a11y_new();
+    let root = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_MAIN, &"الرئيسية");
+    let btn = a11y_add(&mut tree, root, A11Y_ROLE_BUTTON, &"حفظ التغييرات");
+    println("found=" + to_string(cat4_find_by_label(&tree, &"حفظ") == btn));
+    println("contains=" + to_string(cat4_contains(&"مرحبا بالعالم", &"بالعالم")));
+    println("is_secret_label=" + to_string(cat4_label_is_secret(&"Password")));
+    println("scrubbed=" + cat4_scrub_text(&"token=abc123 ok"));
+    return 0;
+}

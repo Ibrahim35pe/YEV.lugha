@@ -3,16 +3,47 @@
 // Expected stdout:
 // pdf_valid=true
 // pages=2
-// has_title=true
+// title=تقرير YEV
+// xref_valid=true
+// text=Hello from YEV
+// Second line (ok)
+// Page two
+// compressed_text=Hello from YEV
+// Second line (ok)
+// Page two
+// lzw=hello
+// runlength=aaaab
 import "../../std/pdf.yev";
 
 fn main() -> Int {
-    var doc = pdf_new(&"YEV Report");
+    var doc = pdf_new(&"تقرير YEV");
     pdf_add_page(&mut doc, &"Hello from YEV\nSecond line (ok)");
     pdf_add_page(&mut doc, &"Page two");
     let rendered = pdf_render(&doc);
+    let info = pdf_probe(&rendered);
     println("pdf_valid=" + to_string(pdf_is_valid_header(&rendered)));
-    println("pages=" + to_string(doc.pages.len()));
-    println("has_title=" + to_string(rendered.len() > 400));
+    println("pages=" + to_string(info.page_count));
+    println("title=" + info.title);
+    println("xref_valid=" + to_string(info.xref_valid));
+    println("text=" + pdf_extract_text(&rendered));
+    let packed = pdf_render_compressed(&doc);
+    println("compressed_text=" + pdf_extract_text(&packed));
+    // LZWDecode codes for "hello" (clear, h, e, l, l, o,
+    // end-of-data), 9-bit MSB-first packed.
+    let lzw = byte_string(128) + byte_string(26)
+        + byte_string(12) + byte_string(166)
+        + byte_string(195) + byte_string(97)
+        + byte_string(190) + byte_string(2);
+    match pdf_lzw_decode(&lzw, 1) {
+        Some(text) => println("lzw=" + text),
+        None => println("lzw=failed"),
+    };
+    // RunLengthDecode: repeat 'a' 4 times, copy "b", EOD.
+    let rl = byte_string(253) + "a" + byte_string(0)
+        + "b" + byte_string(128);
+    match pdf_runlength_decode(&rl) {
+        Some(text) => println("runlength=" + text),
+        None => println("runlength=failed"),
+    };
     return 0;
 }

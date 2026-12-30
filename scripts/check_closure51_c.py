@@ -166,8 +166,10 @@ fn main() -> Int {
     var app2 = ui_app_new(1200, 100);
     let s = ui_add_slider(&mut app2, 0, 0, 1001, 20, 0);
     ui_slider_set_from_x(&mut app2, s, 5);
+    kv(&"slider_inset", ui_get_value(&app2, s));
+    ui_slider_set_from_x(&mut app2, s, 12);
     kv(&"slider_half", ui_get_value(&app2, s));
-    ui_slider_set_from_x(&mut app2, s, 15);
+    ui_slider_set_from_x(&mut app2, s, 22);
     kv(&"slider_1p5", ui_get_value(&app2, s));
     var app3 = ui_app_new(200, 100);
     let b3 = ui_add_button(&mut app3, 0, 0, 10, 10, &"x");
@@ -201,7 +203,11 @@ EXPECT = {
     "ed_cluster_len": 0, "ed_word_left_comma": 6,
     "ed_move_left_cluster": 1,
     "hit_hidden_panel_btn": -1, "hidden_render_diff": 0,
-    "slider_half": 1, "slider_1p5": 2, "center_x": 46,
+    # closure54-c inset the track by the knob radius (r=7 here,
+    # travel=986), so the rounding taps moved +7px: dx=5 is
+    # 0.51% -> 1, dx=15 is 1.52% -> 2; a tap inside the inset
+    # (x=5) is the minimum. Batch70-d stale-probe fix.
+    "slider_inset": 0, "slider_half": 1, "slider_1p5": 2, "center_x": 46,
 }
 TEXT_EXPECT = {
     "vis_geo": "ملاع აბგ ابحرم",
@@ -215,7 +221,6 @@ def find_yevc():
     env = os.environ.get("YEVC")
     cands = [env] if env else []
     cands += [ROOT / "target" / "release" / "yevc",
-              ROOT.parent / "yev" / "target" / "release" / "yevc",
               ROOT / "target" / "debug" / "yevc"]
     for cand in cands:
         if cand and pathlib.Path(cand).exists():
@@ -258,7 +263,7 @@ if yevc:
                 check(f"{k} == {want!r}",
                       text_got.get(k) == want)
 else:
-    print("skip - yevc not built")
+    check("yevc built (probe must not skip)", False)
 
 print(f"closure51-c checks: {len(fails)} failures")
 sys.exit(1 if fails else 0)

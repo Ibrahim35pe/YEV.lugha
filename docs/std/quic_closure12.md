@@ -1,6 +1,9 @@
 # `std/quic_closure12.yev`
 
 YEV standard library: QUIC congestion-control execution
+Public name: `quic_congestion` (closure70-b alias; the file
+and API keep their historical `quic_closure12` names for
+compatibility -- import `std/quic_closure12.yev`).
 layer (written in YEV) -- closure batch 12, stages 12-13.
 
 Batch 11 (std/quic_cc.yev) closed CUBIC, the pacing token

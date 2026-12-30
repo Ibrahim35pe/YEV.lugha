@@ -88,7 +88,7 @@ valid=true
 
 ## Functions
 
-158 top-level functions. Methods on the types above are documented by their declarations in `std/accessibility.yev` and by `yevc doc std/accessibility.yev`.
+160 top-level functions. Methods on the types above are documented by their declarations in `std/accessibility.yev` and by `yevc doc std/accessibility.yev`.
 
 ```text
 fn a11y_new() -> A11yTree
@@ -180,6 +180,7 @@ fn a11y_min_touch_target_milli(settings: &A11ySettings) -> Int
 fn a11y_lower_text(s: &String) -> String
 fn a11y_byte_text(bytes: &List<Int>) -> String
 fn a11y_join_text(pieces: List<String>) -> String
+fn a11y_starts_with_at(s: &String, at: Int, needle: &String) -> Bool
 fn a11y_contains_text(s: &String, needle: &String) -> Bool
 fn a11y_label_is_secret(label: &String) -> Bool
 fn a11y_scrub_auth_scheme(text: &String) -> String
@@ -211,6 +212,7 @@ fn a11y_exp(x: Float) -> Float
 fn a11y_powf(x: Float, y: Float) -> Float
 fn a11y_apca_luminance(color: Int) -> Float
 fn a11y_apca_clamp_black(y: Float) -> Float
+fn a11y_apca_lc(text_color: Int, bg_color: Int) -> Float
 fn a11y_apca_lc_milli(text_color: Int, bg_color: Int) -> Int
 fn a11y_apca_required_lc_milli(size_pt_milli: Int, bold: Bool) -> Int
 fn a11y_apca_meets(text_color: Int, bg_color: Int, size_pt_milli: Int, bold: Bool) -> Bool

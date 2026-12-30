@@ -85,7 +85,7 @@ edges=5
 
 ## Functions
 
-47 top-level functions. Methods on the types above are documented by their declarations in `std/proptest.yev` and by `yevc doc std/proptest.yev`.
+51 top-level functions. Methods on the types above are documented by their declarations in `std/proptest.yev` and by `yevc doc std/proptest.yev`.
 
 ```text
 fn prop_config(seed: Int) -> PropConfig
@@ -97,6 +97,8 @@ fn prop_copy_list(xs: &List<Int>) -> List<Int>
 fn prop_fail_result(name: &String, cfg: &PropConfig, cases_run: Int, discarded: Int, failure_case: Int, original: String, counterexample: String, shrink_steps: Int, replay: String) -> PropResult
 fn prop_pass_result(name: &String, cfg: &PropConfig, cases_run: Int, discarded: Int) -> PropResult
 fn prop_gave_up_result(name: &String, cfg: &PropConfig, cases_run: Int, discarded: Int, reason: &String) -> PropResult
+fn prop_int_midpoint(a: Int, b: Int) -> Int
+fn prop_int_adjacent(a: Int, b: Int) -> Bool
 fn prop_int_edges(lo: Int, hi: Int) -> List<Int>
 fn prop_gen_int(rng: &mut TestkitRng, lo: Int, hi: Int, case_index: Int) -> Int
 fn prop_gen_bool(rng: &mut TestkitRng, case_index: Int) -> Bool
@@ -130,6 +132,8 @@ fn prop_stateful_fails(model: &PropStateful, initial: Int, commands: &List<Int>)
 fn prop_commands_text(commands: &List<Int>) -> String
 fn prop_shrink_commands(model: &PropStateful, initial: Int, commands: &List<Int>, max_steps: Int) -> List<Int>
 fn prop_run_stateful(name: &String, cfg: &PropConfig, initial: Int, command_kinds: Int, max_commands: Int, model: &PropStateful) -> PropResult
+fn prop_db_escape(s: &String) -> String
+fn prop_db_unescape(s: &String) -> String
 fn prop_failure_db_save(path: &String, result: &PropResult) -> Bool
 fn prop_parse_int_text(s: &String) -> Int
 fn prop_failure_db_load(path: &String) -> List<PropFailure>

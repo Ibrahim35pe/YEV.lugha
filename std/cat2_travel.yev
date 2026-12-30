@@ -1,4 +1,7 @@
 // cat2: travel domain library (written in YEV, category sweep group2).
+// Public name: `travel` (closure70-b alias; the file
+// and API keep their historical `cat2_travel` names for
+// compatibility -- import `std/cat2_travel.yev`).
 // Itinerary legs, connections, budget, currency conversion, check-in
 // window. Money is integer cents; times are epoch milliseconds.
 // No network here: callers fetch rates/schedules via std/api_client.

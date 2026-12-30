@@ -1,0 +1,18 @@
+// Runnable example for std/cat3_avi_audio.yev (see docs/std/cat3_avi_audio.md).
+// Build and run: yevc run examples/std/cat3_avi_audio.yev
+// Expected stdout:
+// riff=true
+// video_chunks=1
+// audio_chunks=1
+import "../../std/cat3_avi_audio.yev";
+fn main() -> Int {
+    var clip = vf_clip_new(16, 16, 10);
+    var frame = gfx_canvas_new(16, 16, gfx_rgb(200, 40, 40));
+    let _ok = vf_clip_add_canvas(&mut clip, &frame, 85);
+    let tone = audio_tone(440.0, 100, 8000, 500, 0);
+    let avi = cat3_avi_encode_with_audio(&clip, &tone);
+    println("riff=" + to_string(avi.len() > 100));
+    println("video_chunks=" + to_string(cat3_avi_video_chunks(&avi)));
+    println("audio_chunks=" + to_string(cat3_avi_audio_chunks(&avi)));
+    return 0;
+}

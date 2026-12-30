@@ -114,10 +114,10 @@ fn main() -> Int {
 ```
 
 ```output
-<a href="x">\d+</a>
 C:\Users\ibrahim\file.txt
 ^\d{3}-\w+$
 she said "سلام" \o/
 a\nb
 4
+<a href="x">\d+</a>
 ```

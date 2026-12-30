@@ -1,6 +1,9 @@
 # `std/cat4_ai_text.yev`
 
 YEV category-sweep group 4 (AI): text retrieval --
+Public name: `ai_text_search` (closure70-b alias; the file
+and API keep their historical `cat4_ai_text` names for
+compatibility -- import `std/cat4_ai_text.yev`).
 TF-IDF vectorisation + cosine search and BM25 ranking,
 the capability scikit-learn's TfidfVectorizer and
 search engines (Elasticsearch/Lucene) provide and YEV
@@ -45,7 +48,41 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat4_ai_text.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat4_ai_text.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat4_ai_text.yev (see docs/std/cat4_ai_text.md).
+// Build and run: yevc run examples/std/cat4_ai_text.yev
+// Expected stdout:
+// hits=2
+// top_is_compiler_doc=true
+// bm25_top=1
+// tokens=2
+import "../../std/cat4_ai_text.yev";
+fn main() -> Int {
+    var docs: List<String> = [];
+    docs.push("yev language compiler native");
+    docs.push("cooking recipes kitchen food");
+    docs.push("native compiler performance language");
+    let index = cat4_text_index(&docs);
+    let hits = cat4_tfidf_search(&index, &"native compiler", 2);
+    println("hits=" + to_string(hits.len()));
+    println("top_is_compiler_doc=" + to_string(hits[0].doc != 1));
+    let bm = cat4_bm25_search(&index, &"cooking", 1);
+    println("bm25_top=" + to_string(bm[0].doc));
+    println("tokens=" + to_string(cat4_tokenize(&"المدرسة جميلة").len()));
+    return 0;
+}
+```
+
+Output:
+
+```output
+hits=2
+top_is_compiler_doc=true
+bm25_top=1
+tokens=2
+```
 
 ## Types
 

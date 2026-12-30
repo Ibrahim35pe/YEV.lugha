@@ -1,0 +1,75 @@
+// Closure batch 72 track A outside trial: owned
+// field/method-receiver temporaries, in one program.
+// Runs byte-identically under Stage 0 and the
+// self-host compiler (scripts/check_closure72_a.py).
+//
+// A guard opened as a temporary is closed exactly
+// once, as soon as the field value or method result
+// it produced exists -- not leaked, and not closed
+// twice. A field moved out of a temporary guard
+// holder keeps living until its own owner drops it;
+// the holder's other parts close at the extraction.
+struct Guard {
+    id: Int,
+}
+
+impl Guard {
+    fn drop(self: &mut Self) -> Unit {
+        println("close " + &to_string(self.id));
+    }
+    fn get(self: &Self) -> Int {
+        return self.id;
+    }
+    fn reopen(self: &Self) -> Guard {
+        return open_guard(self.id + 100);
+    }
+}
+
+struct Session {
+    lock: Guard,
+    room: Int,
+}
+
+impl Session {
+    fn drop(self: &mut Self) -> Unit {
+        println("end session " + &to_string(self.room));
+    }
+}
+
+fn open_guard(id: Int) -> Guard {
+    return Guard { id: id };
+}
+
+fn open_session(id: Int) -> Session {
+    return Session {
+        lock: open_guard(id),
+        room: id + 1
+    };
+}
+
+fn main() -> Int {
+    // Field of a temporary: close 1, then the value.
+    println(open_guard(1).id);
+    println("after field");
+    // Method on a temporary: close 2, then the value.
+    println(open_guard(2).get());
+    println("after method");
+    // Two temporaries in one expression, left to right.
+    println(open_guard(3).id + open_guard(4).id);
+    println("after sum");
+    // Chained: the first guard closes once the reopened
+    // guard exists; the reopened guard closes once its
+    // id has been read.
+    println(open_guard(5).reopen().id);
+    println("after chain");
+    // A field moved out of a temporary session: the
+    // session ends at the extraction, the guard lives
+    // until the end of main.
+    let held = open_session(6).lock;
+    println("held " + &to_string(held.id));
+    // Reading a plain field of a temporary session
+    // closes the whole session, guard included.
+    println(open_session(7).room);
+    println("after session");
+    return 0;
+}

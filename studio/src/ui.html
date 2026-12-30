@@ -278,7 +278,7 @@ const STRINGS = {
     propName: "الاسم", propText: "النص", propWidth: "العرض",
     propHeight: "الارتفاع", propValue: "القيمة", propChecked: "مُعلّم",
     propParent: "الأب", parentPlaceholder: "panel name / فارغ",
-    livePreview: "معاينة حية", projectFiles: "ملفات المشروع",
+    projectFiles: "ملفات المشروع",
     codeEditor: "محرر كود YEV",
     stdinLabel: "إدخال البرنامج (stdin):", stdinPlaceholder: "نص يقرأه input()",
     expectedLabel: "الخرج المتوقع للاختبار:",
@@ -378,7 +378,7 @@ const STRINGS = {
     propName: "Name", propText: "Text", propWidth: "Width",
     propHeight: "Height", propValue: "Value", propChecked: "Checked",
     propParent: "Parent", parentPlaceholder: "panel name / empty",
-    livePreview: "Live preview", projectFiles: "Project files",
+    projectFiles: "Project files",
     codeEditor: "YEV code editor",
     stdinLabel: "Program input (stdin):", stdinPlaceholder: "Text read by input()",
     expectedLabel: "Expected output for the test:",
@@ -1109,7 +1109,7 @@ document.getElementById("btn-profile").addEventListener("click", profileSession)
 
 document.getElementById("ui-lang")
   .addEventListener("change", (e) => {
-    applyLanguage(e.target.value);
+    applyLanguage(e.target.value); if(typeof applyLang==="function")applyLang(e.target.value);
     try {
       const url = new URL(location.href);
       url.searchParams.set("lang", uiLang);
@@ -1497,10 +1497,9 @@ replaced:["تم الاستبدال","Replaced","Remplacé","Reemplazado","Ersetz
 diagOk:["لا أخطاء","No errors","Aucune erreur","Sin errores","Keine Fehler","Hata yok","کوئی غلطی نہیں","Tidak ada kesalahan"],
 editorLabel:["محرر كود YEV","YEV code editor","Éditeur de code YEV","Editor de código YEV","YEV-Codeeditor","YEV kod düzenleyici","YEV کوڈ ایڈیٹر","Editor kode YEV"],
 diagLabel:["الأخطاء والتحذيرات","Errors and warnings","Erreurs et avertissements","Errores y advertencias","Fehler und Warnungen","Hatalar ve uyarılar","غلطیاں اور انتباہات","Kesalahan dan peringatan"],
-livePreview:["معاينة حية","Live preview","Aperçu en direct","Vista previa en vivo","Live-Vorschau","Canlı önizleme","لائیو پیش نظارہ","Pratinjau langsung"]
 };
 let curLang="ar";
-function t(k){const v=I18N[k];return v?v[LANG_ORDER.indexOf(curLang)]||v[1]:k;}
+function t(k,vars){const v=I18N[k];let text=v?(v[LANG_ORDER.indexOf(curLang)]||v[1]):((STRINGS[curLang]&&STRINGS[curLang][k])||STRINGS.ar[k]||k);if(vars)for(const n of Object.keys(vars))text=text.split("{"+n+"}").join(String(vars[n]));return text;}
 const STATUS_MAP=[
 [/^جارٍ البناء والتشغيل…$/,"runBusy"],["^جارٍ الفحص…$","checkBusy"],["^جارٍ البناء…$","buildBusy"],["^جارٍ تشغيل الاختبار…$","testBusy"],["^جارٍ التنسيق…$","formatBusy"],["^جارٍ قراءة الحزم…$","packagesBusy"],["^جارٍ بناء المعاينة…$","previewBusy"],["^جارٍ جلسة التصحيح…$","debugBusy"],["^جارٍ قياس الأداء…$","profileBusy"],["^جارٍ الإيقاف…$","stopping"],["^تم التنسيق$","formatted"],["^خطأ في الاتصال بالخادم$","connError"],["^تم حفظ التصميم$","designSaved"],["^تم تحميل التصميم$","designLoaded"],["^ملف تصميم غير صالح$","designInvalid"],["^اسم ملف غير صالح$","badFileName"],["^خطأ في طلب الخطة$","planError"],["^خطأ في المعاينة$","previewError"],["^خطأ في قراءة الحزم$","packagesError"],["^الخطة جاهزة للبناء$","planReady"],["^الخطة فيها عوائق — انظر blockers$","planBlocked"]];
 Object.assign(I18N,{
@@ -1802,6 +1801,8 @@ function applyLang(code){
   document.documentElement.lang=curLang;
   document.documentElement.dir=LANGS[curLang].dir;
   langSel.value=curLang;const ls2=document.getElementById("lang-select-2");if(ls2)ls2.value=curLang;
+  uiLang=(curLang==="en"?"en":"ar");const uiSel=document.getElementById("ui-lang");if(uiSel&&(curLang==="ar"||curLang==="en"))uiSel.value=curLang;
+  try{localStorage.setItem("yev-studio-lang",uiLang);}catch(e){}
   for(const [sel,key] of Object.entries(TEXT_MAP)){const el=document.querySelector(sel);if(el)el.textContent=t(key);}
   document.querySelectorAll("[data-i18n]").forEach(el=>el.textContent=t(el.dataset.i18n));
   const ex=document.getElementById("examples");
@@ -1872,17 +1873,18 @@ if(qs.get("settings")==="1")settings.hidden=false;
   #workbench #editor-wrap{flex:1;min-width:0}
   #live-splitter{flex:none;width:7px;cursor:col-resize;background:#2e3d6e}
   #live-splitter:hover{background:#27a367}
-  #live-pane{flex:none;width:400px;display:flex;flex-direction:column;min-height:0;
+  #live-pane{flex:none;width:540px;display:flex;flex-direction:column;min-height:0;
     background:#0a0f26;border-left:1px solid #2e3d6e}
-  #live-head{display:flex;align-items:center;gap:8px;padding:8px 12px;
-    border-bottom:1px solid #2e3d6e;font-size:13px;color:#93a4c4}
-  #live-head strong{color:#e6ebf5;font-size:14px}
-  #live-status{margin-inline-start:auto;font-size:12px}
-  #live-status.err{color:#f87171} #live-status.ok{color:#4ade80}
-  #live-screens{display:flex;gap:6px;flex-wrap:wrap;padding:8px 12px 0}
-  #live-screens button{padding:4px 12px;font-size:12.5px;border-radius:999px}
-  #live-screens button.active{background:#1d7a4f;border-color:#27a367;color:#fff}
-  #live-stage{flex:1;overflow:auto;padding:14px 10px;position:relative}
+  /* Preview pane shows the app only: no title, count, status
+     or screen-name text around the phone. Screen switching
+     is the app's own nav plus wordless dots (below). */
+  #live-dots{display:flex;gap:7px;justify-content:center;align-items:center;
+    padding:7px 0 1px;flex:none}
+  #live-dots:empty{display:none}
+  #live-dots button{width:9px;height:9px;min-width:9px;padding:0;border-radius:50%;
+    border:0;background:#3b4a73;cursor:pointer}
+  #live-dots button.active{background:#27a367;transform:scale(1.35)}
+  #live-stage{flex:1;overflow:auto;padding:6px;position:relative}
   /* Shared design tokens with the phone renderer
      (studio/scripts/build_apk.py adapter): navy gradient
      #04061a/#0d0b38/#2b0f54, card white 7% + border
@@ -1895,44 +1897,110 @@ if(qs.get("settings")==="1")settings.hidden=false;
     border:3px solid #4c3a8f;box-shadow:0 18px 44px rgba(0,0,0,.5)}
   #live-canvas{position:absolute;top:0;left:0;width:360px;height:640px;
     transform-origin:top left}
-  .lw{position:absolute;box-sizing:border-box;overflow:hidden;color:#faf8ff;
+  .lw{position:absolute;box-sizing:border-box;overflow:hidden;color:#ffffff;
     font-family:system-ui,"Segoe UI",Tahoma,sans-serif}
-  .lw.panel{background:rgba(32,29,79,.74);border:1px solid rgba(167,139,250,.44);
-    border-radius:18px;padding:10px 14px;font-size:13px;color:#cdc5ff}
-  .lw.label{display:flex;align-items:center;font-size:16px;font-weight:600;padding:0 2px}
-  .lw.button{display:flex;align-items:center;justify-content:center;border-radius:14px;
-    background:rgba(43,39,96,.78);border:1px solid rgba(167,139,250,.42);
-    font-size:14.5px;font-weight:600;cursor:pointer;text-align:center}
-  .lw.button.primary{background:linear-gradient(120deg,#7c3aed,#d946ef);
-    border:0;color:#fff;font-size:16px}
-  .lw.button.nav{background:rgba(8,7,31,.95);border:0;border-top:1px solid rgba(167,139,250,.34);
-    border-radius:0;font-size:13px;color:#cdc5ff}
-  .lw.button.nav.active{color:#e879f9}
-  .lw.textfield{display:flex;align-items:center;background:rgba(20,18,51,.82);
-    border:1px solid rgba(167,139,250,.48);border-radius:14px;padding:0 14px;
-    color:#b5ace8;font-size:14.5px}
-  .lw.checkbox{display:flex;align-items:center;gap:10px;background:rgba(27,25,66,.78);
-    border:1px solid rgba(167,139,250,.36);border-radius:14px;padding:0 14px;font-size:14.5px}
-  .lw.checkbox .box{flex:none;width:22px;height:22px;border-radius:7px;
-    border:2px solid #c084fc;display:flex;align-items:center;justify-content:center;
-    color:#fff;font-size:14px}
-  .lw.checkbox.on .box{background:#7c3aed;border-color:#c084fc}
-  .lw.checkbox.on .txt{color:#b5ace8;text-decoration:line-through}
+  .lw.panel{background:linear-gradient(160deg,rgba(42,38,102,.97),rgba(23,21,66,.97));
+    border:1px solid color-mix(in srgb,var(--acc,#8b5cf6) 48%,transparent);
+    border-radius:20px;padding:10px 14px;font-size:14px;color:#e6e2ff;
+    box-shadow:0 10px 26px rgba(0,0,0,.38)}
+  .lw.panel .motif{position:absolute;left:16px;top:10px;font-size:36px;line-height:1;
+    color:#fbbf24;text-shadow:0 4px 16px rgba(251,191,36,.55)}
+  .lw.label{display:flex;align-items:center;font-size:15px;font-weight:650;
+    padding:0 2px;white-space:normal;line-height:1.6;color:#ffffff;overflow:visible}
+  .lw.label.big{font-size:19px;font-weight:800}
+  .lw.label.warn{color:#fbbf24;font-weight:800}
+  .lw.label.small{font-size:12.5px;white-space:nowrap}
+  .lw.button{display:flex;align-items:center;justify-content:center;border-radius:16px;
+    background:linear-gradient(160deg,rgba(48,44,112,.97),rgba(32,29,84,.97));
+    border:1px solid color-mix(in srgb,var(--acc,#8b5cf6) 46%,transparent);
+    font-size:15px;font-weight:700;cursor:pointer;text-align:center;color:#ffffff;
+    box-shadow:0 6px 18px rgba(0,0,0,.32);padding:2px 8px;line-height:1.45}
+  .lw.button.primary{background:linear-gradient(120deg,var(--acc,#7c3aed),var(--acc2,#d946ef));
+    border:0;color:#fff;font-size:17px;font-weight:800;
+    box-shadow:0 12px 28px color-mix(in srgb,var(--acc,#7c3aed) 55%,transparent)}
+  .lw.button.chip{border-radius:999px;font-size:14.5px}
+  .lw.textfield{display:flex;align-items:center;gap:8px;background:rgba(18,16,54,.96);
+    border:1.5px solid color-mix(in srgb,var(--acc,#8b5cf6) 55%,transparent);
+    border-radius:16px;padding:0 14px;color:#eef1ff;font-size:15px;font-weight:600}
+  .lw.textfield .sic{color:var(--acc2,#d946ef);font-size:19px;font-weight:800}
+  .lw.checkbox,.lw.switch{display:flex;align-items:center;gap:10px;
+    background:linear-gradient(160deg,rgba(40,36,96,.97),rgba(27,25,70,.97));
+    border:1px solid color-mix(in srgb,var(--acc,#8b5cf6) 40%,transparent);
+    border-radius:16px;padding:0 14px;font-size:15px;font-weight:650;color:#ffffff;
+    box-shadow:0 6px 18px rgba(0,0,0,.28)}
+  .lw.checkbox .box{flex:none;width:24px;height:24px;border-radius:8px;
+    border:2.5px solid var(--acc2,#d946ef);display:flex;align-items:center;
+    justify-content:center;color:#fff;font-size:15px;font-weight:900}
+  .lw.checkbox.on .box{background:var(--acc,#7c3aed);border-color:var(--acc,#7c3aed)}
+  .lw.checkbox .txt,.lw.switch .txt{line-height:1.5}
   .lw.image,.lw.video{border-radius:16px;border:1px solid rgba(167,139,250,.5);
     background:#0d0b38}
   .lw.image img,.lw.video video{width:100%;height:100%;object-fit:cover;display:block}
-  .lw.bar{display:flex;flex-direction:column;justify-content:center;gap:5px;font-size:12.5px;color:#cdc5ff}
-  .lw.bar .track{height:9px;border-radius:99px;background:rgba(255,255,255,.12);overflow:hidden}
-  .lw.bar .fill{height:100%;border-radius:99px;
-    background:linear-gradient(90deg,#7c3aed,#d946ef,#38bdf8)}
-  #live-diag{display:none;margin:0 12px 12px;padding:10px 12px;border-radius:12px;
-    background:#2a1220;border:1px solid #7f1d3a;color:#fca5a5;font-size:12.5px;
-    white-space:pre-wrap;direction:ltr;text-align:left;
-    font-family:ui-monospace,Consolas,monospace;max-height:130px;overflow:auto}
-  #live-empty{color:#8fa3c7;font-size:13.5px;text-align:center;padding:26px 18px;line-height:1.9}
+  .lw.appbar{display:flex;align-items:center;padding:0 18px;font-size:20px;
+    font-weight:800;color:#fff;box-shadow:0 10px 24px rgba(0,0,0,.28)}
+  .lw.switch .box{flex:none;width:46px;height:26px;border-radius:99px;
+    border:2.5px solid currentColor;position:relative;opacity:1}
+  .lw.switch.on .box::after{content:"";position:absolute;top:2px;
+    inset-inline-end:2px;width:17px;height:17px;border-radius:50%;
+    background:currentColor}
+  .lw.bar{display:flex;flex-direction:column;justify-content:center;gap:6px;
+    font-size:14px;font-weight:700;color:#ffffff}
+  .lw.bar .track{height:10px;border-radius:99px;background:rgba(255,255,255,.16);
+    overflow:visible;display:flex}
+  .lw.bar .fill{height:100%;border-radius:99px;position:relative;
+    background:linear-gradient(90deg,var(--acc2,#d946ef),var(--acc,#7c3aed))}
+  .lw.bar .knob{position:absolute;left:-8px;top:50%;transform:translateY(-50%);
+    width:19px;height:19px;border-radius:50%;background:var(--acc,#7c3aed);
+    border:3px solid #fff;box-shadow:0 3px 10px rgba(0,0,0,.4)}
+  /* mui kinds: same strong treatment in the engine theme.
+     Label/button sizes match mui_preview measure (14px,
+     1.6 leading) so wrapped Arabic never overlaps the
+     next widget. */
+  #live-phone.mui .lw.label{font-size:14px}
+  #live-phone.mui .lw.button{font-size:14.5px}
+  .lw.tabbar{box-shadow:0 -8px 24px rgba(15,23,42,.16)}
+  .lw.tab{display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:1px;font-size:12.5px;font-weight:750;text-align:center;cursor:pointer;
+    line-height:1.35}
+  .lw.tab .tic{font-size:20px;line-height:1.1}
+  .lw.tab.on{border-radius:16px;box-shadow:0 8px 20px rgba(37,99,235,.4)}
+  .lw.divider{border-radius:99px}
+  .lw.scroll{background:transparent;border:0;pointer-events:none}
+  .lw.avatar{display:flex;align-items:center;justify-content:center;
+    border-radius:50%;font-weight:800}
+  .lw.badge{display:flex;align-items:center;justify-content:center;
+    border-radius:99px;font-size:11px;font-weight:800}
+  .lw.icon{display:flex;align-items:center;justify-content:center;font-size:20px}
+  .lw.textfield .fld{display:flex;flex-direction:column;justify-content:center;gap:1px;min-width:0}
+  .lw.textfield .fld small{font-size:11.5px;font-weight:700;opacity:.85;white-space:nowrap;overflow:hidden}
+  .lw.textfield .fld span{white-space:nowrap;overflow:hidden;font-weight:650}
+  .lw.panel .empty{display:flex;flex-direction:column;align-items:center;
+    justify-content:center;height:100%;gap:6px;text-align:center;padding:8px}
+  .lw.panel .empty strong{font-size:16px}
+  .lw.panel .empty span{font-size:13px;opacity:.9;line-height:1.65}
+  /* Dynamic runtime text with no known value renders
+     nothing: no placeholder bar, dots or helper text
+     inside the phone — the app only. */
+  /* ui_add bottom navigation: one real tab bar with icons,
+     matching the phone renderer (authored order, active
+     pill + accent icon badge). */
+  .lw.tabbar-ui{left:0;right:0;top:572px;width:360px;height:68px;display:flex;
+    direction:ltr;background:rgba(8,7,31,.98);
+    border-top:1px solid color-mix(in srgb,var(--acc,#8b5cf6) 42%,transparent);
+    box-shadow:0 -10px 28px rgba(0,0,0,.45)}
+  .lw.tabbar-ui .cell{flex:1;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;gap:2px;cursor:pointer;color:#aeb9dc;
+    font-size:12.5px;font-weight:700;line-height:1.3;margin:6px 5px;border-radius:16px}
+  .lw.tabbar-ui .cell .tic{font-size:21px;line-height:1.05}
+  .lw.tabbar-ui .cell.active{color:#ffffff;
+    background:color-mix(in srgb,var(--acc,#7c3aed) 34%,transparent)}
+  .lw.tabbar-ui .cell.active .tic{background:var(--acc,#7c3aed);color:#fff;
+    width:34px;height:34px;border-radius:50%;display:flex;align-items:center;
+    justify-content:center;font-size:19px;box-shadow:0 6px 16px
+    color-mix(in srgb,var(--acc,#7c3aed) 60%,transparent)}
   html[data-theme="light"] #live-pane{background:#eef2f9;border-color:#cfd9ec}
-  html[data-theme="light"] #live-head{border-color:#cfd9ec;color:#5a6c92}
-  html[data-theme="light"] #live-head strong{color:#14213d}
+  html[data-theme="light"] #live-dots button{background:#b9c6de}
+  html[data-theme="light"] #live-dots button.active{background:#1d7a4f}
   html[data-theme="light"] #live-splitter{background:#cfd9ec}
   @media(max-width:900px){#live-pane{width:300px}}
 </style>
@@ -1942,8 +2010,6 @@ if(qs.get("settings")==="1")settings.hidden=false;
 Object.assign(I18N,{
 demoApp:["تطبيق نبض","Nabdh app","App Nabdh","App Nabdh","Nabdh-App","Nabdh uygulaması","نبض ایپ","Aplikasi Nabdh"],
 liveOn:["المعاينة الحية ظاهرة جنب الكود — عدّل وشوف النتيجة فورًا","Live preview is beside the code — edit and see it instantly","Aperçu en direct à côté du code — modifiez et voyez aussitôt","Vista previa en vivo junto al código: edita y míralo al instante","Live-Vorschau neben dem Code — bearbeiten und sofort sehen","Canlı önizleme kodun yanında — düzenleyin ve anında görün","لائیو پیش نظارہ کوڈ کے ساتھ ہے — بدلیں اور فوراً دیکھیں","Pratinjau langsung di samping kode — edit dan lihat seketika"],
-liveEmpty:["لا عناصر واجهة في الكود بعد. افتح «تطبيق نبض» أو أضف عناصر ui_add_* وستظهر هنا فورًا.","No UI widgets in the code yet. Open the Nabdh app or add ui_add_* widgets and they appear here instantly.","Aucun élément d'interface pour l'instant. Ouvrez l'app Nabdh ou ajoutez des ui_add_*.","Aún no hay widgets. Abre la app Nabdh o añade ui_add_*.","Noch keine UI-Elemente. Nabdh-App öffnen oder ui_add_* hinzufügen.","Henüz arayüz öğesi yok. Nabdh uygulamasını açın veya ui_add_* ekleyin.","ابھی انٹرفیس عناصر نہیں۔ نبض ایپ کھولیں یا ui_add_* شامل کریں۔","Belum ada widget UI. Buka aplikasi Nabdh atau tambah ui_add_*."],
-liveWidgets:["عنصر واجهة","widgets","éléments","widgets","Elemente","öğe","عناصر","widget"],
 demoLoaded:["تم فتح تطبيق «نبض» — الكود قدامك والمعاينة جنبه، اضغط تشغيل لتجربته","Nabdh app opened — code in front of you, preview beside it; press Run to try it","App Nabdh ouverte — code devant vous, aperçu à côté ; Exécuter pour essayer","App Nabdh abierta: código delante, vista previa al lado; pulsa Ejecutar","Nabdh-App geöffnet — Code vor Ihnen, Vorschau daneben; Ausführen zum Testen","Nabdh uygulaması açıldı — kod önünüzde, önizleme yanında; denemek için Çalıştır","نبض ایپ کھل گئی — کوڈ سامنے، پیش نظارہ ساتھ؛ آزمانے کے لیے چلائیں","Aplikasi Nabdh terbuka — kode di depan, pratinjau di samping; tekan Jalankan"],
 demoApp2:["تطبيق سوقنا","Souqna app","App Souqna","App Souqna","Souqna-App","Souqna uygulaması","سوقنا ایپ","Aplikasi Souqna"],
 demoLoaded2:["تم فتح تطبيق «سوقنا» — الكود قدامك والمعاينة جنبه، اضغط تشغيل لتجربته","Souqna app opened — code in front of you, preview beside it; press Run to try it","App Souqna ouverte — code devant vous, aperçu à côté ; Exécuter pour essayer","App Souqna abierta: código delante, vista previa al lado; pulsa Ejecutar","Souqna-App geöffnet — Code vor Ihnen, Vorschau daneben; Ausführen zum Testen","Souqna uygulaması açıldı — kod önünüzde, önizleme yanında; denemek için Çalıştır","سوقنا ایپ کھل گئی — کوڈ سامنے، پیش نظارہ ساتھ؛ آزمانے کے لیے چلائیں","Aplikasi Souqna terbuka — kode di depan, pratinjau di samping; tekan Jalankan"]
@@ -1955,12 +2021,8 @@ workbench.appendChild(editorWrap);
 const splitter=document.createElement("div");splitter.id="live-splitter";
 splitter.title="↔";workbench.appendChild(splitter);
 const livePane=document.createElement("aside");livePane.id="live-pane";
-livePane.innerHTML='<div id="live-head"><strong data-i18n="livePreview"></strong>'+
- '<span id="live-status"></span></div>'+
- '<div id="live-screens"></div>'+
- '<div id="live-stage"><div id="live-phone" dir="rtl"><div id="live-canvas"></div></div>'+
- '<div id="live-empty" hidden></div></div>'+
- '<div id="live-diag"></div>';
+livePane.innerHTML='<div id="live-dots"></div>'+
+ '<div id="live-stage"><div id="live-phone" dir="rtl"><div id="live-canvas"></div></div></div>';
 workbench.appendChild(livePane);
 /* preview pane text follows UI language direction, position stays right */
 const syncLiveDir=()=>{livePane.dir=document.documentElement.dir||"ltr";};
@@ -1968,12 +2030,9 @@ syncLiveDir();
 new MutationObserver(syncLiveDir).observe(document.documentElement,{attributes:true,attributeFilter:["dir"]});
 const liveCanvas=document.getElementById("live-canvas");
 const livePhone=document.getElementById("live-phone");
-const liveScreens=document.getElementById("live-screens");
-const liveStatus=document.getElementById("live-status");
-const liveDiag=document.getElementById("live-diag");
-const liveEmpty=document.getElementById("live-empty");
+const liveDots=document.getElementById("live-dots");
 let liveData={widgets:[],screens:[]},liveScreen="",liveVisible=true;
-if(!localStorage.getItem('yev-live-width'))livePane.style.width='440px';
+if(!localStorage.getItem('yev-live-width'))livePane.style.width='540px';
 try{const w=+localStorage.getItem("yev-live-width");if(w>=260&&w<=760)livePane.style.width=w+"px";
   if(localStorage.getItem("yev-live-visible")==="0")liveVisible=false;}catch(e){}
 function applyLiveVisible(){
@@ -1994,41 +2053,131 @@ splitter.addEventListener("pointerdown",e=>{
   addEventListener("pointermove",move);addEventListener("pointerup",up);
 });
 function renderLive(){
+  const screens=liveData.screens&&liveData.screens.length?liveData.screens:[""];
+  if(!screens.includes(liveScreen))liveScreen=screens[0];
+  liveDots.textContent="";
+  if(screens.length>1)for(const name of screens){
+    const b=document.createElement("button");
+    b.setAttribute("aria-label",name);
+    if(name===liveScreen)b.className="active";
+    b.addEventListener("click",()=>{liveScreen=name;renderLive();});
+    liveDots.appendChild(b);
+  }
   const stage=document.getElementById("live-stage");
-  const avail=Math.max(240,stage.clientWidth-24);
-  const scale=Math.min(1,avail/360,Math.max(.4,(stage.clientHeight-30)/640));
+  const avail=Math.max(240,stage.clientWidth-12);
+  /* The phone fills the pane (no 1x cap): opening an app
+     shows its real design large, not a small pale sketch.
+     Fit the *visible* stage: the shell can extend behind
+     the bottom-tools panel, which clipped the tab bar. */
+  const bp=document.getElementById("bottom-panel");
+  const visibleH=Math.min(stage.clientHeight,
+    (bp?bp.getBoundingClientRect().top:innerHeight)-
+    stage.getBoundingClientRect().top);
+  const scale=Math.min(avail/360,Math.max(.4,(visibleH-12)/640));
   livePhone.style.width=(360*scale)+"px";
   livePhone.style.height=(640*scale)+"px";
   liveCanvas.style.transform="scale("+scale+")";
-  const screens=liveData.screens&&liveData.screens.length?liveData.screens:[""];
-  if(!screens.includes(liveScreen))liveScreen=screens[0];
-  liveScreens.textContent="";
-  if(screens.length>1||screens[0])for(const name of screens){
-    const b=document.createElement("button");b.textContent=name||t("livePreview");
-    if(name===liveScreen)b.className="active";
-    b.addEventListener("click",()=>{liveScreen=name;renderLive();});
-    liveScreens.appendChild(b);
-  }
   liveCanvas.textContent="";
-  const widgets=(liveData.widgets||[]).filter(w=>(w.screen||"")===liveScreen);
-  liveEmpty.hidden=widgets.length>0;
-  livePhone.hidden=widgets.length===0;
-  if(!widgets.length){liveEmpty.textContent=t("liveEmpty");return;}
+  /* mui apps preview in the engine theme; ui_add_* apps in
+     their own identity accents (server theme, mirroring
+     studio_identity_for on the phone) over a tinted navy
+     ground — the same design the APK draws. */
+  const theme=liveData.theme&&liveData.theme.engine==="mui"?liveData.theme:null;
+  const ident=liveData.theme&&liveData.theme.engine==="studio-ui"?liveData.theme:null;
+  const acc=theme?theme.primary:(ident?ident.accent:"#8b5cf6");
+  const acc2=theme?theme.primary:(ident?ident.accent2:"#d946ef");
+  livePhone.classList.toggle("mui",!!theme);
+  livePhone.style.setProperty("--acc",acc);
+  livePhone.style.setProperty("--acc2",acc2);
+  if(theme){
+    livePhone.style.background=theme.background;
+    livePhone.dir=theme.rtl?"rtl":"ltr";
+  }else{
+    livePhone.style.background=
+      "radial-gradient(circle at 88% 0%,"+
+      "color-mix(in srgb,"+acc2+" 40%,transparent),transparent 46%),"+
+      "radial-gradient(circle at 2% 100%,"+
+      "color-mix(in srgb,"+acc+" 36%,transparent),transparent 48%),"+
+      "linear-gradient(165deg,#07051f 0%,"+
+      "color-mix(in srgb,"+acc+" 30%,#0d0b38) 55%,"+
+      "color-mix(in srgb,"+acc2+" 26%,#1c0b38) 100%)";
+    livePhone.dir="rtl";
+  }
+  const all=liveData.widgets||[];
+  const widgets=all.filter(w=>(w.screen||"")===liveScreen||w.screen==="*");
+  if(!widgets.length)return; /* blank phone: no helper text */
+  const clean=s=>(s||"").replace(/\{[A-Za-z0-9_]+\}/g,"").replace(/\s{2,}/g," ").trim();
+  const navIcon=name=>{
+    if(/رئيس|home/i.test(name))return "⌂";
+    if(/منتج|مخزون|سوق|متجر|box|shop/i.test(name))return "▦";
+    if(/تقارير|إحصاء|chart|report/i.test(name))return "☰";
+    if(/إعداد|settings/i.test(name))return "⚙";
+    if(/اليوم|clock|today/i.test(name))return "◷";
+    if(/منجزة|done|check/i.test(name))return "✓";
+    if(/الكل|all/i.test(name))return "✦";
+    return "●";
+  };
+  const isNav=w=>!theme&&w.kind==="button"&&(w.y||0)>=560;
+  const navWidgets=widgets.filter(isNav)
+    .slice().sort((a,b)=>(a.x||0)-(b.x||0));
+  let heroDone=false;
   for(const w of widgets){
+    if(isNav(w))continue;
     const el=document.createElement("div");
     el.className="lw "+w.kind;
     el.style.left=(w.x==null?16:w.x)+"px";el.style.top=(w.y==null?16:w.y)+"px";
     el.style.width=(w.w==null?160:w.w)+"px";el.style.height=(w.h==null?36:w.h)+"px";
-    el.title=w.kind+" — line "+w.line;
-    const text=w.text||"";
-    if(w.kind==="checkbox"){
+    const text=clean(w.text);
+    if(theme){
+      /* Engine colours at full strength: appbar/button are
+         solid primary, cards/fields solid surface with
+         shadow, selected tab a solid primary pill — never
+         a washed-out sketch of the app. */
+      el.style.color=w.fg||theme.on_surface;
+      if(w.clip_top||w.clip_bottom)
+        el.style.clipPath="inset("+(w.clip_top||0)+"px 0 "+(w.clip_bottom||0)+"px 0)";
+      if(w.bg)el.style.background=w.bg;
+      else if(w.kind==="appbar"){
+        el.style.background="linear-gradient(120deg,"+theme.primary+
+          ",color-mix(in srgb,"+theme.primary+" 55%,#7c3aed))";
+        el.style.color=w.fg||theme.on_primary;}
+      else if(w.kind==="tabbar"||w.kind==="panel"||w.kind==="textfield"){
+        el.style.background=theme.surface;el.style.borderColor=theme.outline;
+        if(w.kind==="panel")el.style.boxShadow="0 10px 26px rgba(15,23,42,.14)";}
+      else if(w.kind==="button"){
+        el.style.background="linear-gradient(120deg,"+theme.primary+
+          ",color-mix(in srgb,"+theme.primary+" 60%,#7c3aed))";
+        el.style.color=w.fg||theme.on_primary;el.style.borderColor="transparent";}
+      else if(w.kind==="tab"){
+        if(w.value){el.classList.add("on");el.style.background=theme.primary;
+          el.style.color=w.fg||theme.on_primary;}
+        else{el.style.background="transparent";el.style.color=w.fg||theme.on_surface;}}
+      else if(w.kind==="checkbox"||w.kind==="switch"){
+        el.style.background="color-mix(in srgb,"+theme.surface_variant+
+          " 55%,"+theme.surface+")";
+        el.style.borderColor=theme.outline;el.style.color=w.fg||theme.on_surface;}
+      else if(w.kind==="label"||w.kind==="icon"){
+        el.style.background="transparent";el.style.borderColor="transparent";
+        el.style.color=w.fg||theme.on_background;}
+      else if(w.kind==="divider"){el.style.background=theme.outline;}
+      else if(w.kind==="scroll"){el.style.background="transparent";}
+      else if(w.kind==="avatar"){el.style.background=theme.primary_container;
+        el.style.color=w.fg||theme.on_primary_container;}
+      else if(w.kind==="badge"){el.style.background=theme.error;el.style.color=w.fg||"#fff";}
+      else if(w.kind==="image"){el.style.background=theme.surface_variant;el.style.borderColor=theme.outline;}
+    }else if(w.bg||w.fg){
+      if(w.bg)el.style.background=w.bg;
+      if(w.fg)el.style.color=w.fg;
+    }
+    if(w.kind==="checkbox"||w.kind==="switch"){
       if(w.value)el.classList.add("on");
-      el.innerHTML='<span class="box">'+(w.value?"✓":"")+'</span><span class="txt"></span>';
+      el.innerHTML='<span class="box">'+(w.kind==="checkbox"&&w.value?"✓":"")+'</span><span class="txt"></span>';
       el.querySelector(".txt").textContent=text;
     }else if(w.kind==="slider"||w.kind==="progress"){
       el.classList.add("bar");
       const v=w.value==null?50:Math.max(0,Math.min(100,w.value));
-      el.innerHTML='<span class="txt"></span><div class="track"><div class="fill" style="width:'+v+'%"></div></div>';
+      el.innerHTML='<span class="txt"></span><div class="track"><div class="fill" style="width:'+v+'%">'+
+        (w.kind==="slider"?'<span class="knob"></span>':"")+"</div></div>";
       el.querySelector(".txt").textContent=text;
     }else if(w.kind==="image"||w.kind==="video"){
       /* Real media inside the one phone preview: remote
@@ -2071,21 +2220,77 @@ function renderLive(){
             .then(r=>{if(!r.ok)throw new Error(r.status);return r.blob();})
             .then(b=>{cache[text]=URL.createObjectURL(b);media.src=cache[text];
               if(w.kind==="video")media.play().catch(()=>{});})
-            .catch(()=>{el.textContent="⚠ "+text;});
+            .catch(()=>{});
         }
       }
     }else if(w.kind==="panel"){
-      el.title=text+" — line "+w.line;
+      if(theme&&text&&w.label){
+        el.innerHTML='<div class="empty"><strong></strong><span></span></div>';
+        el.querySelector("strong").textContent=text;
+        el.querySelector("span").textContent=w.label;
+      }else{
+        /* A panel is a card: inner labels draw themselves
+           (phone renderer rule). Drawing the panel's title
+           text too overlapped them with designer words. */
+        const hasInner=widgets.some(o=>o!==w&&o.kind!=="panel"&&
+          (o.x||0)+(o.w||0)/2>=(w.x||0)&&(o.x||0)+(o.w||0)/2<=(w.x||0)+(w.w||0)&&
+          (o.y||0)+(o.h||0)/2>=(w.y||0)&&(o.y||0)+(o.h||0)/2<=(w.y||0)+(w.h||0));
+        if(!theme&&!heroDone&&(w.w||0)>200&&liveScreen===screens[0]){
+          heroDone=true;
+          const motifs=["∿","▤","★","❀","≈","☀","●","▦","♥"];
+          const m=document.createElement("span");m.className="motif";
+          m.textContent=motifs[(ident?ident.icon_style:2)%motifs.length];
+          el.appendChild(m);
+        }
+        if(text&&!hasInner){
+          const t=document.createElement("span");t.textContent=text;
+          el.appendChild(t);
+        }
+      }
+    }else if(w.kind==="textfield"&&theme&&w.label&&w.label!=="Search"){
+      el.innerHTML='<div class="fld"><small></small><span></span></div>';
+      el.querySelector("small").textContent=w.label;
+      el.querySelector("span").textContent=text;
+    }else if(w.kind==="scroll"){
+    }else if(w.kind==="tab"){
+      el.innerHTML='<span class="tic"></span><span class="txt"></span>';
+      el.querySelector(".tic").textContent=navIcon(text);
+      el.querySelector(".txt").textContent=text;
     }else{
-      el.textContent=text;
+      if(text)el.textContent=text; /* dynamic w/o value: blank */
+      if(w.kind==="label"){
+        if((w.h||0)>=28)el.classList.add("big");
+        else if((w.w||999)<=140)el.classList.add("small");
+        if(text.startsWith("⚠"))el.classList.add("warn");
+        el.style.minHeight=(w.h==null?36:w.h)+"px";
+        el.style.height="auto";
+      }
+      if(w.kind==="textfield"&&/ابحث|search/i.test(text)){
+        el.innerHTML='<span class="sic">⌕</span><span class="txt"></span>';
+        el.querySelector(".txt").textContent=text;
+      }
       if(w.kind==="button"){
-        if((w.y||0)>=560){el.classList.add("nav");
-          if(text===liveScreen)el.classList.add("active");
-          el.addEventListener("click",()=>{if(screens.includes(text)){liveScreen=text;renderLive();}});}
-        else if(text.startsWith("+")||text.includes("حفظ"))el.classList.add("primary");
+        if(/\+|حفظ|تأكيد|ابدأ|حوّل|حدّث/.test(text))el.classList.add("primary");
+        else if((w.h||99)<=44&&(w.w||999)<=130)el.classList.add("chip");
       }
     }
     liveCanvas.appendChild(el);
+  }
+  if(navWidgets.length){
+    const bar=document.createElement("div");
+    bar.className="lw tabbar-ui";
+    for(const w of navWidgets){
+      const name=clean(w.text);
+      const cell=document.createElement("div");
+      cell.className="cell"+(name===liveScreen?" active":"");
+      cell.innerHTML='<span class="tic"></span><span class="txt"></span>';
+      cell.querySelector(".tic").textContent=navIcon(name);
+      cell.querySelector(".txt").textContent=name;
+      cell.addEventListener("click",()=>{
+        if(screens.includes(name)){liveScreen=name;renderLive();}});
+      bar.appendChild(cell);
+    }
+    liveCanvas.appendChild(bar);
   }
 }
 let liveTimer=null,liveSeq=0;
@@ -2097,29 +2302,26 @@ async function updateLive(){
       body:JSON.stringify({source:editor.value})});
     const data=await r.json();if(seq!==liveSeq)return;
     liveData=data;renderLive();
-    liveStatus.textContent=(data.widgets||[]).length+" "+t("liveWidgets");
-    liveStatus.className="ok";
-  }catch(e){liveStatus.textContent=t("previewError");liveStatus.className="err";}
+  }catch(e){setStatus(t("previewError"),"err");}
 }
 function queueLive(){clearTimeout(liveTimer);liveTimer=setTimeout(updateLive,320);}
 editor.addEventListener("input",queueLive);
 document.getElementById("file-tabs").addEventListener("click",()=>setTimeout(queueLive,60));
 document.getElementById("examples").addEventListener("change",()=>setTimeout(queueLive,60));
 addEventListener("resize",renderLive);
-/* diagnostics also appear inside the preview pane */
-const _showDiagnostics=showDiagnostics;
-showDiagnostics=function(diagnostics){
-  _showDiagnostics(diagnostics);
-  const errs=(diagnostics||[]).filter(d=>d.severity!=="warning");
-  if(errs.length){
-    liveDiag.style.display="block";
-    liveDiag.textContent=errs.slice(0,4).map(d=>
-      "line "+(d.line||"?")+": "+(d.message||d.code||"error")).join("\n");
-    liveCanvas.style.opacity=".45";
-  }else{
-    liveDiag.style.display="none";liveCanvas.style.opacity="1";
-  }
-};
+/* The bottom-tools/debug bars are built by later scripts and
+   shrink the stage after the first render; refit the phone
+   whenever the stage itself changes size so the tab bar is
+   never clipped behind them. */
+if(window.ResizeObserver){
+  let refitQueued=false;
+  new ResizeObserver(()=>{
+    if(refitQueued)return;refitQueued=true;
+    requestAnimationFrame(()=>{refitQueued=false;renderLive();});
+  }).observe(document.getElementById("live-stage"));
+}
+/* Diagnostics stay in the bottom output/problems box;
+   nothing but the app is drawn in the preview pane. */
 /* bundled professional demo app buttons */
 const demoBtn=document.createElement("button");
 demoBtn.id="btn-demo-app";demoBtn.dataset.i18n="demoApp";
@@ -2593,7 +2795,6 @@ apkBuild:["بناء APK للهاتف","Build phone APK","Construire l'APK","Crea
 symDef:["تعريف F12","Definition F12","Définition F12","Definición F12","Definition F12","Tanım F12","تعریف F12","Definisi F12"],
 symRefs:["مراجع ⇧F12","References ⇧F12","Références ⇧F12","Referencias ⇧F12","Referenzen ⇧F12","Başvurular ⇧F12","حوالے ⇧F12","Referensi ⇧F12"],
 symRename:["إعادة تسمية F2","Rename F2","Renommer F2","Renombrar F2","Umbenennen F2","Yeniden adlandır F2","نام بدلیں F2","Ganti nama F2"],
-computedBadge:["قيم محسوبة من التشغيل الحقيقي","computed from the real run","calculé par l'exécution réelle","calculado de la ejecución real","aus echtem Lauf berechnet","gerçek çalıştırmadan hesaplandı","اصل چلانے سے حسابی","dihitung dari jalannya nyata"],
 dbgEval:["تقييم DAP","Evaluate (DAP)","Évaluer (DAP)","Evaluar (DAP)","Auswerten (DAP)","Değerlendir (DAP)","جائزہ (DAP)","Evaluasi (DAP)"],
 regPublish:["نشر الحزمة","Publish package","Publier","Publicar","Veröffentlichen","Yayınla","شائع کریں","Terbitkan"],
 regAudit:["تدقيق السجل","Audit registry","Auditer","Auditar","Prüfen","Denetle","آڈٹ","Audit"],
@@ -2748,18 +2949,8 @@ regUnyank:["إلغاء السحب","Unyank","Rétablir","Restaurar","Wiederherst
     document.getElementById("breakpoints").value=dbgHook;renderGutter();
     document.getElementById("dbg-start").click();},2600);}
 
-  /* ---- computed preview badge ---- */
-  const prevUpdateLive=updateLive;
-  updateLive=async function(){
-    await prevUpdateLive();
-    if(liveData&&liveData.computed&&Object.keys(liveData.computed).length){
-      liveStatus.textContent+=" · "+t("computedBadge")+" ("+
-        Object.entries(liveData.computed).map(([k,v])=>k+"="+v).join(", ")+")";
-    }else if(liveData&&liveData.computed_error){
-      liveStatus.textContent+=" · ⚠ "+liveData.computed_error;
-      liveStatus.className="err";
-    }
-  };
+  /* Computed preview values render inside the app itself;
+     no count/badge/status text around the phone. */
 
   /* ---- local registry: search / install / remove / publish /
      yank / audit / local TLS. Search covers the real local

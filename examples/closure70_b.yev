@@ -1,0 +1,124 @@
+// closure70-b probe: pdf reader negatives, image QOI/WebP
+// routing, font runs, h264 capability refusal reasons.
+import "../std/pdf.yev";
+import "../std/image.yev";
+import "../std/font_world.yev";
+import "../std/h264.yev";
+
+fn main() -> Int {
+    var fails = 0;
+    // PDF: Arabic title + text round-trip, xref validity,
+    // and honest negatives.
+    var doc = pdf_new(&"فاتورة 42");
+    pdf_add_page(&mut doc, &"Total (paid) \\ done");
+    let rendered = pdf_render(&doc);
+    let info = pdf_probe(&rendered);
+    if !info.ok || info.page_count != 1
+        || info.title != "فاتورة 42" || !info.xref_valid
+        || info.encrypted || info.has_compressed_streams {
+        fails = fails + 1;
+        println("FAIL pdf info");
+    }
+    if pdf_extract_text(&rendered) != "Total (paid) \\ done" {
+        fails = fails + 1;
+        println("FAIL pdf text: " + pdf_extract_text(&rendered));
+    }
+    let bad = pdf_probe(&"not a pdf");
+    if bad.ok || bad.error.len() == 0 {
+        fails = fails + 1;
+        println("FAIL pdf bad accepted");
+    }
+    let fake = "%PDF-1.7\n1 0 obj\n<< /Type /Page >>\nendobj\n"
+        + "trailer\n<< /Encrypt 2 0 R >>\nstartxref\n9\n%%EOF\n";
+    let fake_info = pdf_probe(&fake);
+    if !fake_info.encrypted || fake_info.xref_valid
+        || fake_info.version != "1.7" {
+        fails = fails + 1;
+        println("FAIL pdf fake probe");
+    }
+    if pdf_extract_text(&fake).len() != 0 {
+        fails = fails + 1;
+        println("FAIL pdf fake text invented");
+    }
+    // Image: QOI pixel-exact round-trip through dispatch,
+    // WebP recognised but not decoded, extension routing.
+    let pattern = img_test_pattern(24, 18);
+    let qoi = img_encode(&pattern, IMG_FORMAT_QOI, 0);
+    if img_sniff(&qoi) != IMG_FORMAT_QOI {
+        fails = fails + 1;
+        println("FAIL qoi sniff");
+    }
+    match img_decode(&qoi) {
+        Some(back) => {
+            var same = back.w == 24 && back.h == 18;
+            var k = 0;
+            while k < pattern.pixels.len() {
+                if back.pixels[k] != pattern.pixels[k] {
+                    same = false;
+                }
+                k = k + 1;
+            }
+            if !same {
+                fails = fails + 1;
+                println("FAIL qoi pixels");
+            }
+        },
+        None => {
+            fails = fails + 1;
+            println("FAIL qoi decode");
+        },
+    };
+    let webp = "RIFFxxxxWEBPVP8 ";
+    if img_sniff(&webp) != IMG_FORMAT_WEBP
+        || img_format_name(IMG_FORMAT_WEBP) != "webp" {
+        fails = fails + 1;
+        println("FAIL webp sniff");
+    }
+    match img_decode(&webp) {
+        Some(_) => {
+            fails = fails + 1;
+            println("FAIL webp fake decode");
+        },
+        None => println("webp decode refused honestly"),
+    };
+    if img_format_from_extension(&"photo.QOI")
+        != IMG_FORMAT_UNKNOWN
+        || img_format_from_extension(&".qoi")
+            != IMG_FORMAT_QOI {
+        fails = fails + 1;
+        println("FAIL extension routing");
+    }
+    // Font: runs, dominant script, readiness honesty.
+    let mixed = "Hello مرحبا world";
+    let runs = world_runs(&mixed);
+    if runs.len() != 3
+        || world_dominant_script(&mixed)
+            != WORLD_SCRIPT_LATIN
+        || !world_text_ready(&mixed) {
+        fails = fails + 1;
+        println("FAIL font runs");
+    }
+    if world_script_of(1040) != WORLD_SCRIPT_CYRILLIC
+        || world_script_name(WORLD_SCRIPT_HEBREW) != "hebrew" {
+        fails = fails + 1;
+        println("FAIL font script ids");
+    }
+    // H264: capability refusal names CABAC, level format.
+    var sps = h264_parse_sps(&"");
+    var pps = h264_parse_pps(&"", &sps);
+    let cap_bad = h264_intra_capability(&sps, &pps);
+    if cap_bad.intra_decodable || cap_bad.reason.len() == 0 {
+        fails = fails + 1;
+        println("FAIL h264 bad capability");
+    }
+    if h264_level_name(41) != "4.1"
+        || h264_level_name(9) != "1b" {
+        fails = fails + 1;
+        println("FAIL h264 level");
+    }
+    println("closure70_b fails=" + to_string(fails));
+    if fails == 0 {
+        return 0;
+    }
+    return 1;
+}

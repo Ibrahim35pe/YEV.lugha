@@ -92,7 +92,7 @@ blank=true
 
 ## Functions
 
-62 top-level functions. Methods on the types above are documented by their declarations in `std/location.yev` and by `yevc doc std/location.yev`.
+68 top-level functions. Methods on the types above are documented by their declarations in `std/location.yev` and by `yevc doc std/location.yev`.
 
 ```text
 fn loc_copy(s: &String) -> String
@@ -104,12 +104,18 @@ fn loc_is_nan(x: Float) -> Bool
 fn loc_is_finite(x: Float) -> Bool
 fn loc_abs(x: Float) -> Float
 fn loc_sqrt(x: Float) -> Float
+fn loc_ph_two_over_pi() -> List<Int>
+fn loc_reduce_pi2_huge(x: Float) -> (Float, Int)
+fn loc_sin_kernel67(x: Float) -> Float
+fn loc_cos_kernel67(x: Float) -> Float
+fn loc_sin_cos_huge(x: Float) -> (Float, Float)
 fn loc_sin(x: Float) -> Float
 fn loc_cos(x: Float) -> Float
 fn loc_atan(x: Float) -> Float
 fn loc_atan2(y: Float, x: Float) -> Float
 fn loc_deg_to_rad(deg: Float) -> Float
 fn loc_rad_to_deg(rad: Float) -> Float
+fn loc_fmod_360(x: Float) -> Float
 fn loc_normalize_lon(lon: Float) -> Float
 fn loc_fix_new(lat: Float, lon: Float, accuracy_m: Float, altitude_m: Float, has_altitude: Bool, speed_mps: Float, bearing_deg: Float, time_ms: Int, provider: Int, is_mock: Bool) -> LocFix
 fn loc_fix_is_valid(f: &LocFix) -> Bool

@@ -76,7 +76,7 @@ gcd=12
 
 ## Functions
 
-88 top-level functions. Methods on the types above are documented by their declarations in `std/math.yev` and by `yevc doc std/math.yev`.
+91 top-level functions. Methods on the types above are documented by their declarations in `std/math.yev` and by `yevc doc std/math.yev`.
 
 ```text
 fn abs(x: Int) -> Int
@@ -132,6 +132,9 @@ fn exp_float(x: Float) -> Float
 fn math_sin_kernel(x: Float) -> Float
 fn math_cos_kernel(x: Float) -> Float
 fn math_reduce_pi2(x: Float) -> (Float, Int)
+fn math_ph_two_over_pi() -> List<Int>
+fn math_reduce_pi2_huge(x: Float) -> (Float, Int)
+fn math_reduce_pi2_any(x: Float) -> (Float, Int)
 fn sin_float(x: Float) -> Float
 fn cos_float(x: Float) -> Float
 fn tan_float(x: Float) -> Float

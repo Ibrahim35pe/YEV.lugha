@@ -6,6 +6,13 @@
 // han coverage=1000 missing=0
 // kana coverage=1000 missing=0
 // hangul coverage=1000 missing=0
+// runs=2
+// dominant=arabic
+// ready=true
+// greek=greek
+// tamil=tamil
+// rtl=true
+// base_dir=rtl
 import "../../std/font_world.yev";
 
 fn report(script: Int) -> Int {
@@ -21,5 +28,19 @@ fn main() -> Int {
     report(WORLD_SCRIPT_HAN);
     report(WORLD_SCRIPT_KANA);
     report(WORLD_SCRIPT_HANGUL);
+    let mixed = "مرحبا world";
+    println("runs=" + to_string(world_runs(&mixed).len()));
+    println("dominant=" + world_script_name(
+        world_dominant_script(&mixed)));
+    println("ready=" + to_string(world_text_ready(&mixed)));
+    println("greek=" + world_script_name(
+        world_script_of(945)));
+    println("tamil=" + world_script_name(
+        world_script_of(2965)));
+    println("rtl=" + to_string(world_is_rtl(&"123 مرحبا")));
+    println("base_dir=" + if world_base_direction(
+            &"مرحبا world") == WORLD_DIR_RTL {
+        "rtl"
+    } else { "ltr" });
     return 0;
 }

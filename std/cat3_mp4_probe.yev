@@ -1,4 +1,7 @@
 // YEV cat3 MP4 probe (written in YEV, group3 sweep).
+// Public name: `mp4_probe` (closure70-b alias; the file
+// and API keep their historical `cat3_mp4_probe` names for
+// compatibility -- import `std/cat3_mp4_probe.yev`).
 //
 // std/video.yev models playback/HLS/DASH and std/video_frames
 // .yev writes real MJPEG-AVI/GIF, but nothing in YEV could even

@@ -1,4 +1,7 @@
 // YEV standard library: root recursion decision layer
+// Public name: `dns_root` (closure70-b alias; the file
+// and API keep their historical `dns_root15` names for
+// compatibility -- import `std/dns_root15.yev`).
 // (written in YEV) -- closure batch 15 track D,
 // stages 12-13.
 //
