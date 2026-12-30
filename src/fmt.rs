@@ -312,9 +312,7 @@ fn line_state_after(
                 let mut j = i;
                 while j < end.min(chars.len()) {
                     if chars[j] == 'r'
-                        && (j == 0
-                            || !(chars[j - 1].is_alphanumeric()
-                                || chars[j - 1] == '_'))
+                        && (j == 0 || !(chars[j - 1].is_alphanumeric() || chars[j - 1] == '_'))
                     {
                         if let Some(hashes) = raw_string_hashes(&chars, j) {
                             touched_raw = true;
@@ -328,11 +326,7 @@ fn line_state_after(
                 i = end;
             }
             '\'' if chars.get(i + 2) == Some(&'\'') => i += 3,
-            '\'' if chars.get(i + 1) == Some(&'\\')
-                && chars.get(i + 3) == Some(&'\'') =>
-            {
-                i += 4
-            }
+            '\'' if chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'') => i += 4,
             '/' if chars.get(i + 1) == Some(&'/') => break,
             '/' if chars.get(i + 1) == Some(&'*') => {
                 depth = 1;
@@ -8049,7 +8043,10 @@ mod tests {
         // survives. Re-formatting is byte-identical.
         let src = "fn main()->Int{let h=r#\"<a href=\"x\">// not a comment\n<b>\\n</b>\"#;println(h);return 0;} // tail\n";
         let once = fmt(src);
-        assert!(once.contains("r#\"<a href=\"x\">// not a comment"), "{once}");
+        assert!(
+            once.contains("r#\"<a href=\"x\">// not a comment"),
+            "{once}"
+        );
         assert!(once.contains("<b>\\n</b>\"#;"), "{once}");
         assert!(once.contains("// tail"), "{once}");
         assert_eq!(fmt(&once), once);

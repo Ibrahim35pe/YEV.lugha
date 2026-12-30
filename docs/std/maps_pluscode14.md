@@ -1,6 +1,9 @@
 # `std/maps_pluscode14.yev`
 
 YEV standard library: Plus Code short codes --
+Public name: `maps_pluscode` (closure70-b alias; the file
+and API keep their historical `maps_pluscode14` names for
+compatibility -- import `std/maps_pluscode14.yev`).
 shortening and nearest recovery (written in YEV) --
 closure batch 14, stages 12-13.
 

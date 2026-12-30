@@ -85,7 +85,7 @@ greeting=hello
 
 ## Functions
 
-93 top-level functions. Methods on the types above are documented by their declarations in `std/resource.yev` and by `yevc doc std/resource.yev`.
+95 top-level functions. Methods on the types above are documented by their declarations in `std/resource.yev` and by `yevc doc std/resource.yev`.
 
 ```text
 fn resource_copy(s: &String) -> String
@@ -143,6 +143,8 @@ fn resource_variant_name(bundle: &ResourceBundle, name: &String, locale: &String
 fn resource_get_variant(bundle: &ResourceBundle, name: &String, locale: &String) -> Option<String>
 fn resource_name_safe_path(name: &String) -> Bool
 fn resource_extract_all(bundle: &ResourceBundle, dir: &String) -> ResourceExtractResult
+fn resource_bytes_at(data: &String, at: Int, text: &String) -> Bool
+fn resource_byte_slice(data: &String, start: Int, end: Int) -> String
 fn resource_starts_bytes(data: &String, magic: &List<Int>) -> Bool
 fn resource_contains_svg(data: &String) -> Bool
 fn resource_detect_kind(data: &String) -> String

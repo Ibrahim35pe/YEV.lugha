@@ -36,8 +36,8 @@ Runnable as `yevc run examples/std/studio_theme.yev` (verified by `scripts/check
 // Runnable example for std/studio_theme.yev (see docs/std/studio_theme.md).
 // Build and run: yevc run examples/std/studio_theme.yev
 // Expected stdout:
-// dark-bg=11
-// accent=52
+// dark-bg=4
+// accent=192
 // radius=18
 import "../../std/studio_theme.yev";
 
@@ -52,8 +52,8 @@ fn main() -> Int {
 Output:
 
 ```output
-dark-bg=11
-accent=52
+dark-bg=4
+accent=192
 radius=18
 ```
 

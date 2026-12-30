@@ -61,6 +61,7 @@ MUI
     wrap as the measure pass.
 """
 import os
+import re
 import pathlib
 import subprocess
 import sys
@@ -101,7 +102,12 @@ for sig in ("fn gfx_draw_arc(canvas: &mut GfxCanvas, cx: Int, cy: Int, r: Int,",
             "fn mui_wrap_lines(app: &MuiApp, text: &String, style: Int,",
             "fn mui_render_node(app: &MuiApp, id: Int, canvas: &mut GfxCanvas,"):
     check(f"old signature kept: {sig[:44]}", sig in gfx + mui)
-check("font glyph count 1477", "1477 glyphs" in gfx)
+# Batch70-d: the embedded font later grew past the 1477 glyphs
+# of batch50 (3619 at batch70), so assert coverage never drops
+# below the batch50 floor instead of an exact stale count.
+_m = re.search(r"(\d+) glyphs,", gfx)
+check("font glyph count >= 1477",
+      _m is not None and int(_m.group(1)) >= 1477)
 check("app bar RTL lead avoidance",
       "Title sits after any leading action children" in mui
       and "in both directions (closure50-c" in mui)
@@ -297,7 +303,7 @@ EXPECT = {
     "thick_alpha_centre": 127, "stroke_alpha_centre": 127,
     "stroke_alpha_join": 127, "stroke_aa_centre": 127,
     "hsv_rt_maxerr": 0, "hsl_lerp_red_blue_mid": 16711935,
-    "hex4_r": 255, "hex4_a": 136, "big_curve_len": 1996,
+    "hex4_r": 255, "hex4_a": 136, "big_curve_len": 2000,  # exact; was 1996 before closure52-c milli-px accumulation
     "grad_first": 1, "grad_last": 254, "bitmap_1x2_mid": 128,
     "drawimage_checker0": 128, "drawimage_checker3": 128,
     "ctx_path_clip_x50": 255, "ctx_path_centre": 127,
@@ -328,7 +334,6 @@ def find_yevc():
     env = os.environ.get("YEVC")
     cands = [env] if env else []
     cands += [ROOT / "target" / "release" / "yevc",
-              ROOT.parent / "yev" / "target" / "release" / "yevc",
               ROOT / "target" / "debug" / "yevc"]
     for cand in cands:
         if cand and pathlib.Path(cand).exists():
@@ -376,7 +381,7 @@ if yevc:
             check("atan2(3,7) within 0.05deg",
                   abs(got.get("atan2_3_7", [0])[0] - 23199) <= 50)
 else:
-    print("skip - yevc not built")
+    check("yevc built (probe must not skip)", False)
 
 print(f"closure50-c checks: {len(fails)} failures")
 sys.exit(1 if fails else 0)

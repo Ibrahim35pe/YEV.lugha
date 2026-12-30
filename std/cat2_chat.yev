@@ -1,4 +1,7 @@
 // cat2: chat domain library (written in YEV, category sweep group2).
+// Public name: `chat` (closure70-b alias; the file
+// and API keep their historical `cat2_chat` names for
+// compatibility -- import `std/cat2_chat.yev`).
 // Messages, unread counts, presence and typing expiry, ordering and
 // previews. Transport is the caller's job (std/websocket, std/mqtt).
 

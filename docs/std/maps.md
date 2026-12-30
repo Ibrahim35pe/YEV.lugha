@@ -93,7 +93,7 @@ blank=true
 
 ## Functions
 
-157 top-level functions. Methods on the types above are documented by their declarations in `std/maps.yev` and by `yevc doc std/maps.yev`.
+166 top-level functions. Methods on the types above are documented by their declarations in `std/maps.yev` and by `yevc doc std/maps.yev`.
 
 ```text
 fn maps_copy(s: &String) -> String
@@ -103,7 +103,14 @@ fn maps_is_nan(x: Float) -> Bool
 fn maps_is_finite(x: Float) -> Bool
 fn maps_abs(x: Float) -> Float
 fn maps_clamp(x: Float, lo: Float, hi: Float) -> Float
+fn maps_fmod_360(x: Float) -> Float
+fn maps_bytes_eq_at(text: &String, at: Int, needle: &String) -> Bool
 fn maps_sqrt(x: Float) -> Float
+fn maps_ph_two_over_pi() -> List<Int>
+fn maps_reduce_pi2_huge(x: Float) -> (Float, Int)
+fn maps_sin_kernel67(x: Float) -> Float
+fn maps_cos_kernel67(x: Float) -> Float
+fn maps_sin_cos_huge(x: Float) -> (Float, Float)
 fn maps_sin(x: Float) -> Float
 fn maps_cos(x: Float) -> Float
 fn maps_atan(x: Float) -> Float
@@ -207,6 +214,8 @@ fn maps_service_decision(provider_available: Bool, has_api_key: Bool, online: Bo
 fn maps_count_occurrences(s: &String, needle: &String) -> Int
 fn maps_tile_provider_problem(p: &MapsTileProvider) -> String
 fn maps_replace_all(s: &String, needle: &String, replacement: &String) -> String
+fn maps_codepoint_string(s: &String, index: Int) -> String
+fn maps_codepoint_count(s: &String) -> Int
 fn maps_tile_url(p: &MapsTileProvider, tile_x: Int, tile_y: Int, zoom: Int) -> String
 fn maps_pack_new(estimate: &MapsOfflineEstimate, now_ms: Int, ttl_ms: Int) -> MapsOfflinePack
 fn maps_pack_start(pack: &mut MapsOfflinePack, now_ms: Int, metered: Bool, metered_allowed: Bool) -> Int

@@ -110,7 +110,7 @@ fn obs_parse_level(name: &String) -> Int {
         if b >= 65 && b <= 90 {
             lowered += byte_string(b + 32);
         } else {
-            lowered += name.slice(i, i + 1);
+            lowered += byte_string(name.byte_at(i));
         }
         i = i + 1;
     }
@@ -243,7 +243,7 @@ fn obs_json_escape(s: &String) -> String {
             esc += hex.slice(b % 16, b % 16 + 1);
             pieces.push(esc);
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         }
         i = i + 1;
     }
@@ -741,7 +741,7 @@ fn obs_redact_text_mode(s: &String, strict: Bool) -> String {
             while scanning && j < s.len() {
                 let c = s.byte_at(j);
                 if obs_is_digit(c) {
-                    digits += s.slice(j, j + 1);
+                    digits += byte_string(s.byte_at(j));
                     j = j + 1;
                 } else if (c == 32 || c == 45) && j + 1 < s.len()
                     && obs_is_digit(s.byte_at(j + 1))
@@ -785,7 +785,7 @@ fn obs_redact_text_mode(s: &String, strict: Bool) -> String {
             }
         }
         if !consumed {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
             i = i + 1;
         }
     }
@@ -1179,7 +1179,8 @@ fn obs_label_name_valid(name: &String) -> Bool {
     if name.len() == 0 {
         return false;
     }
-    if name.len() >= 2 && name.slice(0, 2) == "__" {
+    if name.len() >= 2 && name.byte_at(0) == 95
+        && name.byte_at(1) == 95 {
         return false;
     }
     var i = 0;
@@ -1895,7 +1896,7 @@ fn obs_prom_escape(s: &String) -> String {
         } else if b == 10 {
             pieces.push("\\n");
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         }
         i = i + 1;
     }
@@ -2174,7 +2175,7 @@ fn obs_hex32(value: Int) -> String {
     var shift = 268435456;
     while shift > 0 {
         let digit = (value / shift) % 16;
-        out += hex.slice(digit, digit + 1);
+        out += byte_string(hex.byte_at(digit));
         shift = shift / 16;
     }
     return out;
@@ -2728,11 +2729,11 @@ fn obs_logfmt_value(value: &String) -> String {
         let b = value.byte_at(j);
         if b == 34 || b == 92 {
             pieces.push("\\");
-            pieces.push(value.slice(j, j + 1));
+            pieces.push(byte_string(value.byte_at(j)));
         } else if b == 10 {
             pieces.push("\\n");
         } else {
-            pieces.push(value.slice(j, j + 1));
+            pieces.push(byte_string(value.byte_at(j)));
         }
         j = j + 1;
     }
@@ -2795,9 +2796,23 @@ fn obs_contains(haystack: &String, needle: &String) -> Bool {
     if needle.len() > haystack.len() {
         return false;
     }
+    // Byte-wise scan: slicing each window traps when
+    // the window end splits a character of valid
+    // (e.g. Arabic) text that does not contain needle.
     var i = 0;
     while i + needle.len() <= haystack.len() {
-        if haystack.slice(i, i + needle.len()) == needle {
+        var same = true;
+        var j = 0;
+        while j < needle.len() {
+            if haystack.byte_at(i + j)
+                != needle.byte_at(j) {
+                same = false;
+                j = needle.len();
+            } else {
+                j = j + 1;
+            }
+        }
+        if same {
             return true;
         }
         i = i + 1;
@@ -2869,7 +2884,7 @@ fn obs_lower_hex(s: &String) -> String {
         if b >= 65 && b <= 70 {
             pieces.push(byte_string(b + 32));
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         }
         i = i + 1;
     }
@@ -3078,13 +3093,22 @@ fn obs_percent_decode(s: &String) -> String {
     var pieces: List<String> = [];
     var i = 0;
     while i < s.len() {
+        // Build the two hex bytes directly: slicing
+        // s.slice(i + 1, i + 3) traps when "%x" is
+        // followed by a multibyte character.
+        let hex_pair = if i + 2 < s.len() {
+            byte_string(s.byte_at(i + 1))
+                + byte_string(s.byte_at(i + 2))
+        } else {
+            ""
+        };
         if s.byte_at(i) == 37 && i + 2 < s.len()
-            && obs_is_hex(&s.slice(i + 1, i + 3)) {
+            && obs_is_hex(&hex_pair) {
             pieces.push(byte_string(
-                obs_hex_value2(&s.slice(i + 1, i + 3))));
+                obs_hex_value2(&hex_pair)));
             i = i + 3;
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
             i = i + 1;
         }
     }
@@ -3099,7 +3123,7 @@ fn obs_percent_encode_baggage(s: &String) -> String {
         let keep = (b >= 33 && b <= 126) && b != 34 && b != 44
             && b != 59 && b != 92 && b != 37;
         if keep {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         } else {
             var esc = "%";
             esc += hex.slice(b / 16, b / 16 + 1);
@@ -3675,7 +3699,7 @@ fn obs_crash_normalise(text: &String) -> String {
             if b >= 65 && b <= 90 {
                 pieces.push(byte_string(b + 32));
             } else {
-                pieces.push(clean.slice(i, i + 1));
+                pieces.push(byte_string(clean.byte_at(i)));
             }
         }
         i = i + 1;

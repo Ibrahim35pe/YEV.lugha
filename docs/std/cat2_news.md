@@ -1,6 +1,9 @@
 # `std/cat2_news.yev`
 
 cat2: news domain library (written in YEV, category sweep group2).
+Public name: `news` (closure70-b alias; the file
+and API keep their historical `cat2_news` names for
+compatibility -- import `std/cat2_news.yev`).
 RSS 2.0 and Atom feed parsing on top of std/xml.yev, de-duplication
 and keyword filtering. Fetching is the caller's job (std/api_client
 for HTTPS JSON/RSS bodies, std/http for local feeds).
@@ -21,7 +24,33 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_news.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_news.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_news.yev (see docs/std/cat2_news.md).
+// Build and run: yevc run examples/std/cat2_news.yev
+// Expected stdout:
+// items=2
+// first=YEV ships
+// filtered=1
+import "../../std/cat2_news.yev";
+fn main() -> Int {
+    let feed = "<rss version=\"2.0\"><channel><item><title>YEV ships</title><link>https://example.test/1</link><pubDate>today</pubDate></item><item><title>Other</title><link>https://example.test/2</link></item></channel></rss>";
+    let items = cat2_news_parse_feed(&feed, &"wire");
+    println("items=" + to_string(items.len()));
+    println("first=" + items[0].title);
+    println("filtered=" + to_string(cat2_news_filter_keyword(&items, &"YEV").len()));
+    return 0;
+}
+```
+
+Output:
+
+```output
+items=2
+first=YEV ships
+filtered=1
+```
 
 ## Types
 

@@ -1,4 +1,7 @@
 // YEV category-sweep group 4 (security & authentication):
+// Public name: `auth_totp_jwt` (closure70-b alias; the file
+// and API keep their historical `cat4_auth` names for
+// compatibility -- import `std/cat4_auth.yev`).
 // HOTP (RFC 4226), TOTP (RFC 6238) and JWT HS256
 // (RFC 7515/7519) -- the two-factor and token
 // capabilities every large ecosystem ships (otpauth /

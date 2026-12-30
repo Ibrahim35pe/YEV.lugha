@@ -5,7 +5,11 @@
 // cabac=false slice_qp=27
 // decoded=true mb=16 intra4=0 intra16=16
 // checksum=3101285628
+// intra_decodable=true
+// level=3.0
 // rgb_center=8160000
+// codec=avc1.42C01E
+// display=64x64
 import "../../std/h264.yev";
 
 fn main() -> Int {
@@ -51,8 +55,14 @@ fn main() -> Int {
         + " intra4=" + to_string(frame.intra4_count)
         + " intra16=" + to_string(frame.intra16_count));
     println("checksum=" + to_string(h264_frame_checksum(&frame)));
+    let cap = h264_intra_capability(&sps, &pps);
+    println("intra_decodable=" + to_string(cap.intra_decodable));
+    println("level=" + h264_level_name(sps.level_idc));
     println("rgb_center="
         + to_string(h264_frame_rgb(&frame, &sps, 32, 32)));
+    println("codec=" + h264_codec_string(&sps));
+    println("display=" + to_string(h264_display_width(&sps))
+        + "x" + to_string(h264_display_height(&sps)));
     if frame.ok {
         return 0;
     }

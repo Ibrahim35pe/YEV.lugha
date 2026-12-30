@@ -1,4 +1,7 @@
 // cat2: news domain library (written in YEV, category sweep group2).
+// Public name: `news` (closure70-b alias; the file
+// and API keep their historical `cat2_news` names for
+// compatibility -- import `std/cat2_news.yev`).
 // RSS 2.0 and Atom feed parsing on top of std/xml.yev, de-duplication
 // and keyword filtering. Fetching is the caller's job (std/api_client
 // for HTTPS JSON/RSS bodies, std/http for local feeds).

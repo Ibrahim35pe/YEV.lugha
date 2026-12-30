@@ -1,4 +1,7 @@
 // YEV standard library: QUIC ECN marking encoding
+// Public name: `quic_ecn` (closure70-b alias; the file
+// and API keep their historical `quic_ecn13` names for
+// compatibility -- import `std/quic_ecn13.yev`).
 // (written in YEV) -- closure batch 13, stages 12-13.
 //
 // Batch 11 built the ECN validation decision layer and

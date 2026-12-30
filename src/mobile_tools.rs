@@ -749,9 +749,7 @@ pub fn parse_mobile_config(text: &str) -> Result<MobileConfig, String> {
                 "min_ios" | "minIOS" | "min_ios_version" => cfg.min_ios = Some(toml_string(v)),
                 "icon" => cfg.icon = toml_string(v),
                 "icon_color" | "iconColor" => cfg.icon_color = toml_string(v),
-                "icon_color2" | "iconColor2" | "accent2" => {
-                    cfg.icon_color2 = toml_string(v)
-                }
+                "icon_color2" | "iconColor2" | "accent2" => cfg.icon_color2 = toml_string(v),
                 "icon_style" | "iconStyle" => cfg.icon_style = toml_string(v),
                 // Array form declares permissions without reasons;
                 // `mobile check` flags those until reasons are
@@ -1155,9 +1153,7 @@ struct IconIdentity {
 
 fn valid_icon_hex(value: &str) -> Option<String> {
     let v = value.trim();
-    if v.len() == 7 && v.starts_with('#')
-        && v[1..].chars().all(|c| c.is_ascii_hexdigit())
-    {
+    if v.len() == 7 && v.starts_with('#') && v[1..].chars().all(|c| c.is_ascii_hexdigit()) {
         Some(v.to_uppercase())
     } else {
         None
@@ -1166,28 +1162,23 @@ fn valid_icon_hex(value: &str) -> Option<String> {
 
 fn icon_identity(cfg: &MobileConfig) -> IconIdentity {
     let hay = format!("{} {}", cfg.display_name, cfg.app_id()).to_lowercase();
-    let known: Option<(&str, &str, &str)> =
-        if hay.contains("نبض") || hay.contains("nabdh") {
-            Some(("pulse", "#7C3AED", "#D946EF"))
-        } else if hay.contains("سوق") || hay.contains("souq") {
-            Some(("cart", "#F97316", "#EF4444"))
-        } else if hay.contains("طقس") || hay.contains("taqsi") {
-            Some(("sun", "#FF5E3A", "#DB2777"))
-        } else if hay.contains("صرف") || hay.contains("sarfi") {
-            Some(("coin", "#7C3AED", "#D946EF"))
-        } else if hay.contains("مكتب") || hay.contains("maktab") {
-            Some(("book", "#059669", "#EAB308"))
-        } else if hay.contains("لياق") || hay.contains("صحت")
-            || hay.contains("liyaqa")
-        {
-            Some(("heart", "#E11D48", "#F97316"))
-        } else if hay.contains("وسائط") || hay.contains("wasait")
-            || hay.contains("media")
-        {
-            Some(("media", "#2563EB", "#9333EA"))
-        } else {
-            None
-        };
+    let known: Option<(&str, &str, &str)> = if hay.contains("نبض") || hay.contains("nabdh") {
+        Some(("pulse", "#7C3AED", "#D946EF"))
+    } else if hay.contains("سوق") || hay.contains("souq") {
+        Some(("cart", "#F97316", "#EF4444"))
+    } else if hay.contains("طقس") || hay.contains("taqsi") {
+        Some(("sun", "#FF5E3A", "#DB2777"))
+    } else if hay.contains("صرف") || hay.contains("sarfi") {
+        Some(("coin", "#7C3AED", "#D946EF"))
+    } else if hay.contains("مكتب") || hay.contains("maktab") {
+        Some(("book", "#059669", "#EAB308"))
+    } else if hay.contains("لياق") || hay.contains("صحت") || hay.contains("liyaqa") {
+        Some(("heart", "#E11D48", "#F97316"))
+    } else if hay.contains("وسائط") || hay.contains("wasait") || hay.contains("media") {
+        Some(("media", "#2563EB", "#9333EA"))
+    } else {
+        None
+    };
     let (mut style, mut color, mut color2) = match known {
         Some((st, c1, c2)) => (st, c1.to_string(), c2.to_string()),
         None => {
@@ -1230,13 +1221,16 @@ fn icon_identity(cfg: &MobileConfig) -> IconIdentity {
     if let Some(c) = valid_icon_hex(&cfg.icon_color2) {
         color2 = c;
     }
-    IconIdentity { style, color, color2 }
+    IconIdentity {
+        style,
+        color,
+        color2,
+    }
 }
 
 fn android_icon_color(cfg: &MobileConfig) -> String {
     icon_identity(cfg).color
 }
-
 
 fn android_icon_accent_int(cfg: &MobileConfig) -> i64 {
     i64::from_str_radix(&android_icon_color(cfg)[1..], 16).unwrap_or(0x7C3AED)
@@ -1288,7 +1282,12 @@ type Rgba = (u8, u8, u8, u8);
 
 fn hex_rgba(hex: &str, alpha: u8) -> Rgba {
     let n = i64::from_str_radix(&hex[1..], 16).unwrap_or(0);
-    (((n >> 16) & 255) as u8, ((n >> 8) & 255) as u8, (n & 255) as u8, alpha)
+    (
+        ((n >> 16) & 255) as u8,
+        ((n >> 8) & 255) as u8,
+        (n & 255) as u8,
+        alpha,
+    )
 }
 
 #[derive(Clone)]
@@ -1336,74 +1335,133 @@ fn icon_shapes(id: &IconIdentity) -> Vec<IconShape> {
             v
         }
         "cart" => vec![
-            IconShape::Poly(vec![(26.0,38.0),(32.0,27.0),(43.0,34.0),(54.0,27.0),(65.0,34.0),(76.0,27.0),(84.0,38.0)], gold),
-            IconShape::Poly(vec![(31.0,43.0),(79.0,43.0),(74.0,68.0),(39.0,68.0)], w),
-            IconShape::Line(44.0,48.0,46.0,63.0,4.0,b),
-            IconShape::Line(55.0,48.0,55.0,63.0,4.0,b),
-            IconShape::Line(66.0,48.0,64.0,63.0,4.0,b),
-            IconShape::Circle(43.0,76.0,5.0,w),
-            IconShape::Circle(69.0,76.0,5.0,w),
+            IconShape::Poly(
+                vec![
+                    (26.0, 38.0),
+                    (32.0, 27.0),
+                    (43.0, 34.0),
+                    (54.0, 27.0),
+                    (65.0, 34.0),
+                    (76.0, 27.0),
+                    (84.0, 38.0),
+                ],
+                gold,
+            ),
+            IconShape::Poly(
+                vec![(31.0, 43.0), (79.0, 43.0), (74.0, 68.0), (39.0, 68.0)],
+                w,
+            ),
+            IconShape::Line(44.0, 48.0, 46.0, 63.0, 4.0, b),
+            IconShape::Line(55.0, 48.0, 55.0, 63.0, 4.0, b),
+            IconShape::Line(66.0, 48.0, 64.0, 63.0, 4.0, b),
+            IconShape::Circle(43.0, 76.0, 5.0, w),
+            IconShape::Circle(69.0, 76.0, 5.0, w),
         ],
         "sun" => {
             let mut v = Vec::new();
-            for (x1,y1,x2,y2) in [(54.,18.,54.,28.),(28.,28.,36.,36.),(80.,28.,72.,36.),(20.,54.,30.,54.),(88.,54.,78.,54.)] {
-                v.push(IconShape::Line(x1,y1,x2,y2,6.0,gold));
+            for (x1, y1, x2, y2) in [
+                (54., 18., 54., 28.),
+                (28., 28., 36., 36.),
+                (80., 28., 72., 36.),
+                (20., 54., 30., 54.),
+                (88., 54., 78., 54.),
+            ] {
+                v.push(IconShape::Line(x1, y1, x2, y2, 6.0, gold));
             }
-            v.push(IconShape::Circle(54.0,50.0,18.0,gold));
-            v.push(IconShape::Circle(42.0,70.0,12.0,w));
-            v.push(IconShape::Circle(58.0,66.0,15.0,w));
-            v.push(IconShape::Circle(70.0,71.0,10.0,w));
-            v.push(IconShape::Rect(34.0,68.0,44.0,12.0,6.0,w));
+            v.push(IconShape::Circle(54.0, 50.0, 18.0, gold));
+            v.push(IconShape::Circle(42.0, 70.0, 12.0, w));
+            v.push(IconShape::Circle(58.0, 66.0, 15.0, w));
+            v.push(IconShape::Circle(70.0, 71.0, 10.0, w));
+            v.push(IconShape::Rect(34.0, 68.0, 44.0, 12.0, 6.0, w));
             v
         }
         "coin" => vec![
-            IconShape::Circle(54.0,54.0,28.0,gold),
-            IconShape::Ring(54.0,54.0,21.0,3.0,(180,83,9,255)),
-            IconShape::Poly(vec![(38.,46.),(61.,46.),(61.,40.),(73.,50.),(61.,60.),(61.,54.),(38.,54.)],a),
-            IconShape::Poly(vec![(70.,62.),(47.,62.),(47.,56.),(35.,66.),(47.,76.),(47.,70.),(70.,70.)],b),
+            IconShape::Circle(54.0, 54.0, 28.0, gold),
+            IconShape::Ring(54.0, 54.0, 21.0, 3.0, (180, 83, 9, 255)),
+            IconShape::Poly(
+                vec![
+                    (38., 46.),
+                    (61., 46.),
+                    (61., 40.),
+                    (73., 50.),
+                    (61., 60.),
+                    (61., 54.),
+                    (38., 54.),
+                ],
+                a,
+            ),
+            IconShape::Poly(
+                vec![
+                    (70., 62.),
+                    (47., 62.),
+                    (47., 56.),
+                    (35., 66.),
+                    (47., 76.),
+                    (47., 70.),
+                    (70., 70.),
+                ],
+                b,
+            ),
         ],
         "book" => vec![
-            IconShape::Rect(28.0,30.0,26.0,48.0,5.0,w),
-            IconShape::Rect(54.0,30.0,26.0,48.0,5.0,(254,243,199,255)),
-            IconShape::Line(54.0,32.0,54.0,78.0,4.0,(217,119,6,255)),
-            IconShape::Line(35.0,43.0,47.0,43.0,4.0,(5,150,105,255)),
-            IconShape::Line(35.0,54.0,47.0,54.0,4.0,(5,150,105,255)),
-            IconShape::Line(35.0,65.0,47.0,65.0,4.0,(5,150,105,255)),
-            IconShape::Line(61.0,43.0,73.0,43.0,4.0,(217,119,6,255)),
-            IconShape::Line(61.0,54.0,73.0,54.0,4.0,(217,119,6,255)),
-            IconShape::Line(61.0,65.0,73.0,65.0,4.0,(217,119,6,255)),
+            IconShape::Rect(28.0, 30.0, 26.0, 48.0, 5.0, w),
+            IconShape::Rect(54.0, 30.0, 26.0, 48.0, 5.0, (254, 243, 199, 255)),
+            IconShape::Line(54.0, 32.0, 54.0, 78.0, 4.0, (217, 119, 6, 255)),
+            IconShape::Line(35.0, 43.0, 47.0, 43.0, 4.0, (5, 150, 105, 255)),
+            IconShape::Line(35.0, 54.0, 47.0, 54.0, 4.0, (5, 150, 105, 255)),
+            IconShape::Line(35.0, 65.0, 47.0, 65.0, 4.0, (5, 150, 105, 255)),
+            IconShape::Line(61.0, 43.0, 73.0, 43.0, 4.0, (217, 119, 6, 255)),
+            IconShape::Line(61.0, 54.0, 73.0, 54.0, 4.0, (217, 119, 6, 255)),
+            IconShape::Line(61.0, 65.0, 73.0, 65.0, 4.0, (217, 119, 6, 255)),
         ],
         "media" => vec![
-            IconShape::Circle(52.0,55.0,28.0,w),
-            IconShape::Poly(vec![(44.,40.),(68.,55.),(44.,70.)],a),
-            IconShape::Rect(72.0,22.0,17.0,17.0,3.0,(34,211,238,255)),
-            IconShape::Poly(vec![(75.,36.),(80.,28.),(83.,33.),(85.,31.),(87.,36.)],w),
-            IconShape::Circle(25.0,74.0,6.0,(250,204,21,255)),
-            IconShape::Line(31.0,74.0,31.0,55.0,4.0,(250,204,21,255)),
-            IconShape::Line(31.0,55.0,43.0,59.0,4.0,(250,204,21,255)),
+            IconShape::Circle(52.0, 55.0, 28.0, w),
+            IconShape::Poly(vec![(44., 40.), (68., 55.), (44., 70.)], a),
+            IconShape::Rect(72.0, 22.0, 17.0, 17.0, 3.0, (34, 211, 238, 255)),
+            IconShape::Poly(
+                vec![(75., 36.), (80., 28.), (83., 33.), (85., 31.), (87., 36.)],
+                w,
+            ),
+            IconShape::Circle(25.0, 74.0, 6.0, (250, 204, 21, 255)),
+            IconShape::Line(31.0, 74.0, 31.0, 55.0, 4.0, (250, 204, 21, 255)),
+            IconShape::Line(31.0, 55.0, 43.0, 59.0, 4.0, (250, 204, 21, 255)),
         ],
         "leaf" => vec![
-            IconShape::Circle(56.0,52.0,27.0,w),
-            IconShape::Poly(vec![(34.,78.),(78.,28.),(82.,82.)],w),
-            IconShape::Line(36.0,76.0,74.0,34.0,5.0,(22,163,74,255)),
+            IconShape::Circle(56.0, 52.0, 27.0, w),
+            IconShape::Poly(vec![(34., 78.), (78., 28.), (82., 82.)], w),
+            IconShape::Line(36.0, 76.0, 74.0, 34.0, 5.0, (22, 163, 74, 255)),
         ],
         "wave" => vec![
-            IconShape::Line(24.0,46.0,42.0,36.0,7.0,w),
-            IconShape::Line(42.0,36.0,58.0,50.0,7.0,w),
-            IconShape::Line(58.0,50.0,84.0,38.0,7.0,w),
-            IconShape::Line(24.0,66.0,42.0,56.0,7.0,(125,211,252,255)),
-            IconShape::Line(42.0,56.0,58.0,70.0,7.0,(125,211,252,255)),
-            IconShape::Line(58.0,70.0,84.0,58.0,7.0,(125,211,252,255)),
+            IconShape::Line(24.0, 46.0, 42.0, 36.0, 7.0, w),
+            IconShape::Line(42.0, 36.0, 58.0, 50.0, 7.0, w),
+            IconShape::Line(58.0, 50.0, 84.0, 38.0, 7.0, w),
+            IconShape::Line(24.0, 66.0, 42.0, 56.0, 7.0, (125, 211, 252, 255)),
+            IconShape::Line(42.0, 56.0, 58.0, 70.0, 7.0, (125, 211, 252, 255)),
+            IconShape::Line(58.0, 70.0, 84.0, 58.0, 7.0, (125, 211, 252, 255)),
         ],
         "awning" => vec![
-            IconShape::Poly(vec![(28.,35.),(80.,35.),(87.,53.),(21.,53.)],w),
-            IconShape::Poly(vec![(42.,35.),(54.,35.),(54.,53.),(38.,53.)],b),
-            IconShape::Poly(vec![(67.,35.),(80.,35.),(87.,53.),(70.,53.)],b),
-            IconShape::Line(34.0,58.0,34.0,79.0,6.0,w),
-            IconShape::Line(74.0,58.0,74.0,79.0,6.0,w),
-            IconShape::Line(34.0,79.0,74.0,79.0,6.0,w),
+            IconShape::Poly(vec![(28., 35.), (80., 35.), (87., 53.), (21., 53.)], w),
+            IconShape::Poly(vec![(42., 35.), (54., 35.), (54., 53.), (38., 53.)], b),
+            IconShape::Poly(vec![(67., 35.), (80., 35.), (87., 53.), (70., 53.)], b),
+            IconShape::Line(34.0, 58.0, 34.0, 79.0, 6.0, w),
+            IconShape::Line(74.0, 58.0, 74.0, 79.0, 6.0, w),
+            IconShape::Line(34.0, 79.0, 74.0, 79.0, 6.0, w),
         ],
-        _ => vec![IconShape::Poly(vec![(54.,25.),(62.,45.),(83.,47.),(67.,60.),(72.,81.),(54.,69.),(36.,81.),(41.,60.),(25.,47.),(46.,45.)],w)],
+        _ => vec![IconShape::Poly(
+            vec![
+                (54., 25.),
+                (62., 45.),
+                (83., 47.),
+                (67., 60.),
+                (72., 81.),
+                (54., 69.),
+                (36., 81.),
+                (41., 60.),
+                (25., 47.),
+                (46., 45.),
+            ],
+            w,
+        )],
     }
 }
 
@@ -1428,9 +1486,7 @@ fn shape_contains(shape: &IconShape, x: f32, y: f32) -> Option<Rgba> {
             for i in 0..points.len() {
                 let (xi, yi) = points[i];
                 let (xj, yj) = points[j];
-                if (yi > y) != (yj > y)
-                    && x < (xj - xi) * (y - yi) / (yj - yi) + xi
-                {
+                if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
                     inside = !inside;
                 }
                 j = i;
@@ -1440,12 +1496,10 @@ fn shape_contains(shape: &IconShape, x: f32, y: f32) -> Option<Rgba> {
         IconShape::Line(x1, y1, x2, y2, width, c) => {
             let dx = x2 - x1;
             let dy = y2 - y1;
-            let t = (((x - x1) * dx + (y - y1) * dy)
-                / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            let t = (((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
             let px = x1 + t * dx;
             let py = y1 + t * dy;
-            (((x - px).powi(2) + (y - py).powi(2)).sqrt() <= width / 2.0)
-                .then_some(*c)
+            (((x - px).powi(2) + (y - py).powi(2)).sqrt() <= width / 2.0).then_some(*c)
         }
     }
 }
@@ -1469,10 +1523,8 @@ fn icon_png_bytes(id: &IconIdentity, size: u32) -> Vec<u8> {
             let mut acc = [0.0f32; 4];
             for sy in 0..4 {
                 for sx in 0..4 {
-                    let x = (px as f32 + (sx as f32 + 0.5) / 4.0)
-                        * 108.0 / size as f32;
-                    let y = (py as f32 + (sy as f32 + 0.5) / 4.0)
-                        * 108.0 / size as f32;
+                    let x = (px as f32 + (sx as f32 + 0.5) / 4.0) * 108.0 / size as f32;
+                    let y = (py as f32 + (sy as f32 + 0.5) / 4.0) * 108.0 / size as f32;
                     let t = ((x + y) / 216.0).clamp(0.0, 1.0);
                     let mut pxv = [
                         f32::from(c1.0) + (f32::from(c2.0) - f32::from(c1.0)) * t,

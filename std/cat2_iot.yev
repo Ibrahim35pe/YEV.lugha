@@ -1,4 +1,7 @@
 // cat2: IoT domain library (written in YEV, category sweep group2).
+// Public name: `iot` (closure70-b alias; the file
+// and API keep their historical `cat2_iot` names for
+// compatibility -- import `std/cat2_iot.yev`).
 // Device registry facts, telemetry validation/alerts and MQTT topic
 // naming. Transport is std/mqtt.yev; BLE decisions std/bluetooth_nfc.yev.
 

@@ -146,7 +146,7 @@ failed=0
 
 ## Functions
 
-75 top-level functions. Methods on the types above are documented by their declarations in `std/test.yev` and by `yevc doc std/test.yev`.
+76 top-level functions. Methods on the types above are documented by their declarations in `std/test.yev` and by `yevc doc std/test.yev`.
 
 ```text
 fn test_context_new(name: &String, seed: Int) -> TestContext
@@ -189,6 +189,7 @@ fn propertyTestListInt(ctx: &mut TestContext, name: &String, lo: Int, hi: Int, m
 fn test_join_pieces(parts: List<String>) -> String
 fn test_escape(s: &String) -> String
 fn test_fuzz_dictionary() -> List<String>
+fn test_byte_slice(s: &String, start: Int, end: Int) -> String
 fn test_fuzz_mutate(rng: &mut TestkitRng, input: &String, pool: &List<String>) -> String
 fn test_fuzz_minimize(input: &String, target: fn(&String) -> Bool) -> String
 fn fuzz(ctx: &mut TestContext, name: &String, corpus: &List<String>, iterations: Int, target: fn(&String) -> Bool) -> Bool

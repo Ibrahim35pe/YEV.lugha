@@ -1,0 +1,56 @@
+// Closure batch 71 track A outside trial: the real-app
+// paths this batch fixed, in one program. Runs
+// byte-identically under Stage 0 and the self-host
+// compiler (scripts/check_closure71_a.py).
+//
+// 1. Binary data in a String (a PNG-like frame whose
+//    bytes are not valid UTF-8) slices at arbitrary byte
+//    offsets instead of trapping on a UTF-8 boundary.
+// 2. Valid Arabic text still slices on character
+//    boundaries, and an empty slice inside a character
+//    is the empty string.
+// 3. RAII: a bare owned temporary drops at statement
+//    end, and an unused Option<Guard> drops its payload
+//    at scope exit, each exactly once.
+struct Guard {
+    id: Int,
+}
+
+impl Guard {
+    fn drop(self: &mut Self) -> Unit {
+        println("close " + &to_string(self.id));
+    }
+}
+
+fn open_guard(id: Int) -> Guard {
+    return Guard { id: id };
+}
+
+fn main() -> Int {
+    // PNG magic + a payload with continuation bytes.
+    var frame = byte_string(137) + "PNG"
+        + byte_string(13) + byte_string(10)
+        + byte_string(200) + byte_string(169)
+        + byte_string(255) + byte_string(0);
+    let magic = frame.slice(1, 4);
+    println(magic);
+    let payload = frame.slice(6, frame.len());
+    println(payload.len());
+    println(payload.byte_at(0));
+    println(payload.byte_at(2));
+
+    let word = "سلام";
+    println(word.slice(0, 2).len());
+    println(word.slice(1, 1).len());
+
+    open_guard(1);
+    println("after bare");
+    {
+        let pending = Option::Some(open_guard(2));
+        println("inside");
+    };
+    println("after option");
+    let held = open_guard(3);
+    println("held " + &to_string(held.id));
+    return 0;
+}

@@ -1,0 +1,21 @@
+// Runnable example for std/cat3_game_progress.yev (see docs/std/cat3_game_progress.md).
+// Build and run: yevc run examples/std/cat3_game_progress.yev
+// Expected stdout:
+// top=sara
+// rank_omar=2
+// complete=true
+// unlocked=true
+// stars=3
+import "../../std/cat3_game_progress.yev";
+fn main() -> Int {
+    var board = cat3_board_new(10);
+    let _a = cat3_board_submit(&mut board, &"sara", 900, 1000);
+    let _b = cat3_board_submit(&mut board, &"omar", 700, 2000);
+    println("top=" + cat3_board_top_name(&board));
+    println("rank_omar=" + to_string(cat3_board_rank(&board, &"omar")));
+    var prog = cat3_progress_new(5);
+    println("complete=" + to_string(cat3_progress_complete_level(&mut prog, 1, 3, 900)));
+    println("unlocked=" + to_string(cat3_progress_is_unlocked(&prog, 2)));
+    println("stars=" + to_string(cat3_progress_total_stars(&prog)));
+    return 0;
+}

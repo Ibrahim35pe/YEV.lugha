@@ -1,4 +1,7 @@
 // YEV standard library: DNSSEC zone signing (written in
+// Public name: `dns_signing` (closure70-b alias; the file
+// and API keep their historical `dns_signing14` names for
+// compatibility -- import `std/dns_signing14.yev`).
 // YEV) -- closure batch 14, stages 12-13.
 //
 // Batch 13 (std/dns_secondary.yev) closed NOTIFY,

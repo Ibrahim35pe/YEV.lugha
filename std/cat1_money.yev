@@ -1,4 +1,7 @@
 // YEV standard library: cat1_money (written in YEV).
+// Public name: `money` (closure70-b alias; the file
+// and API keep their historical `cat1_money` names for
+// compatibility -- import `std/cat1_money.yev`).
 // Money for commerce / finance / booking / delivery apps.
 // Amounts are integer minor units (e.g. piasters/cents) so
 // arithmetic is exact; percentages round half-up on magnitude.

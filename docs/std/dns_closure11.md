@@ -1,6 +1,9 @@
 # `std/dns_closure11.yev`
 
 YEV standard library: closure batch 11 DNS remainders
+Public name: `dns_tsig_tkey` (closure70-b alias; the file
+and API keep their historical `dns_closure11` names for
+compatibility -- import `std/dns_closure11.yev`).
 (written in YEV) -- stages 10-13.
 
 Named remainders closed here, additions only;

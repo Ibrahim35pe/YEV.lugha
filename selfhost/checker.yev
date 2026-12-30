@@ -90,6 +90,17 @@
 //     numeric/Char match patterns and for-ranges, and the
 //     udp_*/tcp_set_timeout/rename_file/fsync_*/file_*_lock
 //     builtin signatures;
+//   * Stage 5 forms via the shared langtools desugar
+//     (closure70-a header correction): RAII destructors,
+//     Array<T, N> length checking, dyn Trait with
+//     associated-type bindings/defaults and upcasts,
+//     associated types and bound constraints, companion
+//     objects, lazy/static fields, multiple bounds,
+//     Int128/UInt128/Float16, rich imports
+//     (alias/grouped/re-export/conditional), method and
+//     associated-function overloading, and the proc_run
+//     builtin signature; declared limits are named in
+//     docs/closure70-a.md;
 //   * missing or wrongly-signed main (unless --lib).
 // Imports are followed for declarations (relative paths, transitive,
 // each file once); imported bodies are not re-checked. `pkg:` imports
@@ -45486,6 +45497,13 @@ fn lt_wide_support_text() -> String {
 fn lt_drop_contains(d: &LtDecls, owners: &List<String>,
                     ty: &String, depth: Int) -> Bool {
     if depth > 8 { return false; }
+    // closure70-a: a borrowed value (&T / &mut T) is not
+    // owned here and must not drop; the owner drops it.
+    // (Without this, a &Res parameter dropped at return
+    // once the first-statement return drop was fixed.)
+    if ty.len() > 0 && ty.byte_at(0) == 38 {
+        return false;
+    }
     let head: String = lt_type_head(ty);
     if lt_in_list(owners, &head) { return true; }
     if str_eq(&head, &"List") || str_eq(&head, &"Array") {
@@ -45513,6 +45531,16 @@ fn lt_drop_contains(d: &LtDecls, owners: &List<String>,
             return true;
         }
         i = i + 1;
+    }
+    // Closure72-a: an inherited destructor or drop
+    // field counts too (`class Child extends Base`
+    // where Base declares drop).
+    let ti: Int = lt_find_type(d, &head);
+    if ti >= 0 && d.ty_parent[ti].len() > 0 {
+        return lt_drop_contains(
+            d, owners,
+            &lt_type_head(&d.ty_parent[ti]),
+            depth + 1);
     }
     return false;
 }
@@ -45605,31 +45633,1287 @@ fn lt_drop_stmt(d: &LtDecls, owners: &List<String>,
 fn lt_drop_stmt_full(d: &LtDecls, owners: &List<String>,
                      place: &String, ty: &String,
                      uid: Int) -> String {
-    var out: String = lt_drop_stmt(
-        d, owners, place, ty, 0, uid);
-    // Own destructor first, then fields (Stage 0 order for
-    // a containing type that also declares drop).
+    // Closure72-a: the full recursive statement (own
+    // destructor, inherited destructors, then fields /
+    // payload / elements in reverse order) is shared
+    // with receiver-temporary drops below.
+    return lt_temp_drop_stmt(
+        d, owners, place, ty, &"", uid, 0);
+}
+
+// Closure72-a: field/method-receiver temporaries.
+// `make(7).n`, `make(7).get()` and
+// `make(8).n + make(9).n` produced a value and then
+// leaked the receiver temporary: no destructor ran in
+// either implementation (the closure71-a remainder).
+// Stage 0 now destroys an owned receiver temporary in
+// YIR once the field value or method result exists,
+// sparing a field moved out of it (`outer().inner`
+// destroys the outer value except `inner`). Here the
+// same shapes are rewritten before the binding scan
+// below: a postfix chain whose receiver (or an
+// intermediate result) is an owned temporary of a
+// destructor-bearing type becomes a block expression
+// that binds each step, runs the same drop statement a
+// named binding would after the step that consumes the
+// temporary, and yields the final value. A bare chain
+// statement also drops a destructor-bearing final
+// result, and a let-bound chain result is annotated so
+// the binding scan collects it. Owning-self receivers
+// drop after the call here (the callee drops them in
+// Stage 0, where this desugar's self parameter is not
+// collected); async receivers, dyn receivers, bound
+// method values and shapes whose types cannot be
+// resolved from same-file declarations are left alone
+// and named in docs/closure72-a.md.
+
+struct LtChain {
+    end: Int,
+    text: String
+}
+
+struct LtRecv {
+    end: Int,
+    ty: String,
+    owned: Int
+}
+
+struct LtTempGate {
+    call_names: List<String>,
+    assoc_owners: List<String>,
+    type_names: List<String>,
+    method_names: List<String>
+}
+
+fn lt_recv_bad() -> LtRecv {
+    return LtRecv { end: 0 - 1, ty: "", owned: 0 };
+}
+
+fn lt_chain_bad() -> LtChain {
+    return LtChain { end: 0 - 1, text: "" };
+}
+
+fn lt_temp_norm_ty(ty: &String) -> String {
+    // A tuple type text `(Res, Int)` becomes the
+    // internal `Tuple<Res,Int>` the drop helpers use.
+    if ty.len() > 2 && ty.byte_at(0) == 40
+        && ty.byte_at(ty.len() - 1) == 41
+        && lt_contains(ty, &",") {
+        return "Tuple<"
+            + &ty.slice(1, ty.len() - 1) + ">";
+    }
+    return dup(ty);
+}
+
+fn lt_temp_drop_contains(d: &LtDecls,
+                         owners: &List<String>,
+                         ty: &String,
+                         depth: Int) -> Bool {
+    if depth > 8 { return false; }
+    if ty.len() > 0 && ty.byte_at(0) == 38 {
+        return false;
+    }
     let head: String = lt_type_head(ty);
+    if lt_in_list(owners, &head) { return true; }
+    if str_eq(&head, &"List")
+        || str_eq(&head, &"Array")
+        || str_eq(&head, &"Option")
+        || str_eq(&head, &"Tuple")
+        || str_eq(&head, &"Result") {
+        let args: List<String> = lt_type_args(ty);
+        var ai: Int = 0;
+        while ai < args.len() {
+            if lt_temp_drop_contains(
+                    d, owners, &args[ai], depth + 1) {
+                return true;
+            }
+            ai = ai + 1;
+        }
+        return false;
+    }
+    var i: Int = 0;
+    while i < d.fld_owner.len() {
+        if str_eq(&d.fld_owner[i], &head)
+            && lt_temp_drop_contains(
+                d, owners, &d.fld_ty[i], depth + 1) {
+            return true;
+        }
+        i = i + 1;
+    }
+    let ti: Int = lt_find_type(d, &head);
+    if ti >= 0 && d.ty_parent[ti].len() > 0 {
+        return lt_temp_drop_contains(
+            d, owners,
+            &lt_type_head(&d.ty_parent[ti]),
+            depth + 1);
+    }
+    return false;
+}
+
+// Full drop statement for a place of type `ty`, sparing
+// the named field slot `except` ("" spares none) when a
+// field was moved out of an owned temporary. Own
+// destructor first, then fields/payload/elements in
+// reverse order, recursively, as Stage 0.
+fn lt_temp_drop_stmt(d: &LtDecls,
+                     owners: &List<String>,
+                     place: &String,
+                     ty: &String,
+                     except: &String,
+                     uid: Int,
+                     depth: Int) -> String {
+    if depth > 8 { return ""; }
+    if !lt_temp_drop_contains(d, owners, ty, 0) {
+        return "";
+    }
+    let head: String = lt_type_head(ty);
+    var own: String = "";
     if lt_in_list(owners, &head) {
-        var fields: String = "";
+        let tmp: String = "__yev_dt_"
+            + &int_to_string(uid);
+        own = "{ var " + tmp + " = " + place
+            + "; " + tmp + ".__yev_drop_impl(); }; ";
+    }
+    if str_eq(&head, &"List")
+        || str_eq(&head, &"Array") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() == 0 { return dup(&own); }
+        let idx: String = "__yev_di_"
+            + &int_to_string(uid);
+        var out: String = dup(&own) + "{ var " + idx
+            + " = " + place
+            + ".len() - 1; while " + idx + " >= 0 { ";
+        out = out + &lt_temp_drop_stmt(
+            d, owners,
+            &(place + "[" + idx + "]"),
+            &args[0], &"", uid + 1000, depth + 1);
+        out = out + idx + " -= 1; } }; ";
+        return out;
+    }
+    if str_eq(&head, &"Option") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() == 0 { return dup(&own); }
+        let vv: String = "__yev_dv_"
+            + &int_to_string(uid);
+        return dup(&own) + "match " + place + " { Some("
+            + vv + ") => { "
+            + &lt_temp_drop_stmt(
+                d, owners, &vv, &args[0], &"",
+                uid + 2000, depth + 1)
+            + "}, None => {} }; ";
+    }
+    if str_eq(&head, &"Result") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() < 2 { return dup(&own); }
+        let vv: String = "__yev_dv_"
+            + &int_to_string(uid);
+        return dup(&own) + "match " + place + " { Ok("
+            + vv + ") => { "
+            + &lt_temp_drop_stmt(
+                d, owners, &vv, &args[0], &"",
+                uid + 2000, depth + 1)
+            + "}, Err(" + vv + ") => { "
+            + &lt_temp_drop_stmt(
+                d, owners, &vv, &args[1], &"",
+                uid + 3000, depth + 1)
+            + "} }; ";
+    }
+    if str_eq(&head, &"Tuple") {
+        let args: List<String> = lt_type_args(ty);
+        var out2: String = dup(&own);
+        var ti: Int = args.len() - 1;
+        while ti >= 0 {
+            if !str_eq(except, &int_to_string(ti)) {
+                out2 = out2 + &lt_temp_drop_stmt(
+                    d, owners,
+                    &(place + "."
+                        + &int_to_string(ti)),
+                    &args[ti], &"",
+                    uid + ti + 1, depth + 1);
+            }
+            ti = ti - 1;
+        }
+        return out2;
+    }
+    let eti: Int = lt_find_type(d, &head);
+    if eti >= 0 && str_eq(&d.ty_kind[eti], &"enum") {
+        var out3: String = dup(&own) + "match " + place
+            + " { ";
+        var vi: Int = 0;
+        while vi < d.fld_owner.len() {
+            if str_eq(&d.fld_owner[vi], &head) {
+                if d.fld_ty[vi].len() > 0
+                    && lt_temp_drop_contains(
+                        d, owners, &d.fld_ty[vi], 0) {
+                    let vv2: String = "__yev_dv_"
+                        + &int_to_string(uid + vi);
+                    out3 = out3 + &d.fld_name[vi] + "("
+                        + vv2 + ") => { "
+                        + &lt_temp_drop_stmt(
+                            d, owners, &vv2,
+                            &d.fld_ty[vi], &"",
+                            uid + vi + 50, depth + 1)
+                        + "}, ";
+                } else if d.fld_ty[vi].len() > 0 {
+                    out3 = out3 + &d.fld_name[vi]
+                        + "(_) => {}, ";
+                } else {
+                    out3 = out3 + &d.fld_name[vi]
+                        + " => {}, ";
+                }
+            }
+            vi = vi + 1;
+        }
+        out3 = out3 + "}; ";
+        return out3;
+    }
+    // Struct/class: inherited destructors after the
+    // own one, then fields in reverse order, subclass
+    // level first (Stage 0 order).
+    var out4: String = dup(&own);
+    var cur: String = dup(&head);
+    var hops: Int = 0;
+    while cur.len() > 0 && hops < 16 {
+        let ti2: Int = lt_find_type(d, &cur);
+        if ti2 < 0 || d.ty_parent[ti2].len() == 0 {
+            cur = "";
+        } else {
+            cur = lt_type_head(&d.ty_parent[ti2]);
+            if lt_in_list(owners, &cur) {
+                let tmp2: String = "__yev_dt_"
+                    + &int_to_string(
+                        uid + 500 + hops);
+                out4 = out4 + "{ var " + tmp2
+                    + " = " + place + "; " + tmp2
+                    + ".__yev_drop_impl(); }; ";
+            }
+        }
+        hops = hops + 1;
+    }
+    cur = dup(&head);
+    hops = 0;
+    while cur.len() > 0 && hops < 16 {
         var i: Int = d.fld_owner.len() - 1;
         while i >= 0 {
-            if str_eq(&d.fld_owner[i], &head)
-                && lt_drop_contains(
-                    d, owners, &d.fld_ty[i], 0) {
-                fields = fields + &lt_drop_stmt(
+            if str_eq(&d.fld_owner[i], &cur)
+                && !str_eq(&d.fld_name[i], except) {
+                out4 = out4 + &lt_temp_drop_stmt(
                     d, owners,
                     &(place + "." + &d.fld_name[i]),
-                    &d.fld_ty[i], 1, uid + i + 1);
+                    &d.fld_ty[i], &"",
+                    uid + i + 1, depth + 1);
             }
             i = i - 1;
         }
-        out = out + fields;
+        let ti3: Int = lt_find_type(d, &cur);
+        if ti3 < 0 || d.ty_parent[ti3].len() == 0 {
+            cur = "";
+        } else {
+            cur = lt_type_head(&d.ty_parent[ti3]);
+        }
+        hops = hops + 1;
+    }
+    return out4;
+}
+
+fn lt_temp_subst(d: &LtDecls, recv_ty: &String,
+                 ty: &String) -> String {
+    var out: String = lt_temp_norm_ty(ty);
+    let head: String = lt_type_head(recv_ty);
+    out = lt_replace_all(&out, &"Self", &head);
+    let ti: Int = lt_find_type(d, &head);
+    if ti >= 0 && d.ty_params[ti].len() > 0 {
+        let params: List<String> =
+            lt_split(&d.ty_params[ti], 44);
+        let args: List<String> =
+            lt_type_args(recv_ty);
+        if params.len() == args.len()
+            && params.len() > 0 {
+            out = lt_subst_type(&out, &params, &args);
+        }
     }
     return out;
 }
 
+// Field or property type of `field` on `recv_ty`, or ""
+// when it cannot be resolved from the declarations.
+fn lt_temp_field_type(toks: &List<MTok>,
+                      d: &LtDecls, recv_ty: &String,
+                      field: &String) -> String {
+    let head: String = lt_type_head(recv_ty);
+    if str_eq(&head, &"Tuple") {
+        let args: List<String> = lt_type_args(recv_ty);
+        var n: Int = 0;
+        var ok: Bool = field.len() > 0;
+        var ci: Int = 0;
+        while ci < field.len() {
+            let b: Int = field.byte_at(ci);
+            if b < 48 || b > 57 { ok = false; }
+            n = n * 10 + (b - 48);
+            ci = ci + 1;
+        }
+        if ok && n < args.len() {
+            return dup(&args[n]);
+        }
+        return "";
+    }
+    var cur: String = dup(&head);
+    var hops: Int = 0;
+    while cur.len() > 0 && hops < 16 {
+        var i: Int = 0;
+        while i < d.fld_owner.len() {
+            if str_eq(&d.fld_owner[i], &cur)
+                && str_eq(&d.fld_name[i], field)
+                && d.fld_ty[i].len() > 0 {
+                return lt_temp_subst(
+                    d, recv_ty, &d.fld_ty[i]);
+            }
+            i = i + 1;
+        }
+        // Property getter: declared `get name -> T`,
+        // scanned as a method named name or $get$name.
+        i = 0;
+        while i < d.fn_name.len() {
+            if str_eq(&d.fn_owner[i], &cur)
+                && (str_eq(&d.fn_name[i], field)
+                    || str_eq(&d.fn_name[i],
+                              &("$get$" + field))
+                    || str_eq(&d.fn_name[i],
+                              &("$get_" + field))) {
+                var pi: Int = 0;
+                var has_self: Bool = false;
+                while pi < d.par_name.len() {
+                    if d.par_fn[pi] == i
+                        && d.par_self[pi] > 0 {
+                        has_self = true;
+                    }
+                    pi = pi + 1;
+                }
+                if has_self
+                    || lt_starts(
+                        &d.fn_name[i], &"$get") {
+                    return lt_temp_subst(
+                        d, recv_ty, &d.fn_ret[i]);
+                }
+            }
+            i = i + 1;
+        }
+        let ti: Int = lt_find_type(d, &cur);
+        if ti < 0 || d.ty_parent[ti].len() == 0 {
+            cur = "";
+        } else {
+            cur = lt_type_head(&d.ty_parent[ti]);
+        }
+        hops = hops + 1;
+    }
+    // A class property `get area -> Int { .. }` is not
+    // recorded as a declaration; resolve it from the
+    // tokens when every such getter agrees on the type.
+    var found: String = "";
+    var gi: Int = 0;
+    while gi + 3 < toks.len() {
+        if lt_is(toks, gi, &"get")
+            && str_eq(&lt_txt(toks, gi + 1), field)
+            && (lt_is(toks, gi + 2, &"->")
+                || lt_is(toks, gi + 2, &":")) {
+            let te: Int = lt_type_end(toks, gi + 3);
+            let ty: String = lt_temp_subst(
+                d, recv_ty,
+                &lt_join(toks, gi + 3, te));
+            if found.len() > 0
+                && !str_eq(&found, &ty) {
+                return "";
+            }
+            found = ty;
+        }
+        gi = gi + 1;
+    }
+    return found;
+}
+
+fn lt_temp_self_kind(d: &LtDecls, fi: Int) -> Int {
+    var pi: Int = 0;
+    while pi < d.par_name.len() {
+        if d.par_fn[pi] == fi && d.par_self[pi] > 0 {
+            return d.par_self[pi];
+        }
+        pi = pi + 1;
+    }
+    return 0;
+}
+
+fn lt_temp_param_count(d: &LtDecls, fi: Int) -> Int {
+    var n: Int = 0;
+    var pi: Int = 0;
+    while pi < d.par_name.len() {
+        if d.par_fn[pi] == fi { n = n + 1; }
+        pi = pi + 1;
+    }
+    return n;
+}
+
+// Method declaration index for `method` on `recv_ty`
+// with `argc` explicit arguments: -1 when none, -2
+// when the choice is ambiguous from declarations.
+fn lt_temp_method_index(d: &LtDecls,
+                        recv_ty: &String,
+                        method: &String,
+                        argc: Int) -> Int {
+    let head: String = lt_type_head(recv_ty);
+    var cur: String = dup(&head);
+    var hops: Int = 0;
+    while cur.len() > 0 && hops < 16 {
+        var found: Int = 0 - 1;
+        var i: Int = 0;
+        while i < d.fn_name.len() {
+            if str_eq(&d.fn_owner[i], &cur)
+                && str_eq(&d.fn_name[i], method)
+                && lt_temp_self_kind(d, i) > 0 {
+                let pc: Int =
+                    lt_temp_param_count(d, i) - 1;
+                if pc == argc {
+                    if found >= 0
+                        && !str_eq(&d.fn_ret[found],
+                                   &d.fn_ret[i]) {
+                        return 0 - 2;
+                    }
+                    if found < 0 { found = i; }
+                }
+            }
+            i = i + 1;
+        }
+        if found >= 0 { return found; }
+        let ti: Int = lt_find_type(d, &cur);
+        if ti < 0 || d.ty_parent[ti].len() == 0 {
+            return 0 - 1;
+        }
+        cur = lt_type_head(&d.ty_parent[ti]);
+        hops = hops + 1;
+    }
+    return 0 - 1;
+}
+
+fn lt_temp_returns_self(toks: &List<MTok>,
+                        d: &LtDecls, fi: Int) -> Bool {
+    if d.fn_body_a[fi] < 0 { return false; }
+    var i: Int = d.fn_body_a[fi];
+    while i + 2 <= d.fn_body_b[fi] {
+        if lt_is(toks, i, &"return")
+            && lt_is(toks, i + 1, &"self")
+            && (lt_is(toks, i + 2, &";")
+                || lt_is(toks, i + 2, &"}")) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn lt_temp_argc(toks: &List<MTok>, open: Int) -> Int {
+    let close: Int = lt_match(toks, open);
+    if close <= open + 2 { return 0; }
+    let pieces: LtRanges =
+        lt_split_top(toks, open + 1, close - 1, &",");
+    return pieces.starts.len();
+}
+
+// Type produced by a call starting at i (free function,
+// associated function or enum variant constructor), or
+// "" when unresolved. End is just past the call.
+fn lt_temp_call_recv(toks: &List<MTok>, d: &LtDecls,
+                     i: Int) -> LtRecv {
+    if mt_kind(toks, i) != 0 { return lt_recv_bad(); }
+    let name: String = lt_txt(toks, i);
+    if lt_is(toks, i + 1, &"(") {
+        let argc: Int = lt_temp_argc(toks, i + 1);
+        var found: String = "";
+        var fi: Int = 0;
+        while fi < d.fn_name.len() {
+            if str_eq(&d.fn_name[fi], &name)
+                && d.fn_owner[fi].len() == 0
+                && lt_temp_param_count(d, fi) == argc
+                && !lt_flags_has(
+                    &d.fn_flags[fi], &"async") {
+                let ret: String =
+                    lt_temp_norm_ty(&d.fn_ret[fi]);
+                if found.len() > 0
+                    && !str_eq(&found, &ret) {
+                    return lt_recv_bad();
+                }
+                found = ret;
+            }
+            fi = fi + 1;
+        }
+        if found.len() == 0 { return lt_recv_bad(); }
+        return LtRecv {
+            end: lt_match(toks, i + 1),
+            ty: found, owned: 1
+        };
+    }
+    if lt_is(toks, i + 1, &"::")
+        && mt_kind(toks, i + 2) == 0
+        && lt_is(toks, i + 3, &"(") {
+        let mname: String = lt_txt(toks, i + 2);
+        let argc2: Int = lt_temp_argc(toks, i + 3);
+        var found2: String = "";
+        var fi2: Int = 0;
+        while fi2 < d.fn_name.len() {
+            if str_eq(&d.fn_name[fi2], &mname)
+                && str_eq(&d.fn_owner[fi2], &name)
+                && lt_temp_self_kind(d, fi2) == 0
+                && lt_temp_param_count(d, fi2)
+                    == argc2
+                && !lt_flags_has(
+                    &d.fn_flags[fi2], &"async") {
+                let ret2: String =
+                    lt_temp_subst(
+                        d, &name, &d.fn_ret[fi2]);
+                if found2.len() > 0
+                    && !str_eq(&found2, &ret2) {
+                    return lt_recv_bad();
+                }
+                found2 = ret2;
+            }
+            fi2 = fi2 + 1;
+        }
+        if found2.len() == 0 {
+            // Enum variant constructor `Wrap::One(x)`.
+            let ti: Int = lt_find_type(d, &name);
+            if ti >= 0
+                && str_eq(&d.ty_kind[ti], &"enum") {
+                var vi: Int = 0;
+                while vi < d.fld_owner.len() {
+                    if str_eq(&d.fld_owner[vi], &name)
+                        && str_eq(
+                            &d.fld_name[vi], &mname) {
+                        found2 = dup(&name);
+                    }
+                    vi = vi + 1;
+                }
+            }
+        }
+        if found2.len() == 0 { return lt_recv_bad(); }
+        return LtRecv {
+            end: lt_match(toks, i + 3),
+            ty: found2, owned: 1
+        };
+    }
+    return lt_recv_bad();
+}
+
+// Element type guess for a list/tuple element starting
+// at i and ending at `end` (exclusive), or "".
+fn lt_temp_elem_type(toks: &List<MTok>, d: &LtDecls,
+                     vars: &LtVars, i: Int,
+                     end: Int) -> String {
+    if i >= end { return ""; }
+    if mt_kind(toks, i) == 1 {
+        if lt_contains(&lt_txt(toks, i), &".") {
+            return "Float";
+        }
+        return "Int";
+    }
+    if mt_kind(toks, i) == 2 { return "String"; }
+    if lt_is(toks, i, &"true")
+        || lt_is(toks, i, &"false") {
+        return "Bool";
+    }
+    if lt_is(toks, i, &"[") {
+        let close: Int = lt_match(toks, i);
+        if close > i + 2 {
+            let pieces: LtRanges = lt_split_top(
+                toks, i + 1, close - 1, &",");
+            if pieces.starts.len() > 0 {
+                let inner: String = lt_temp_elem_type(
+                    toks, d, vars, pieces.starts[0],
+                    pieces.ends[0]);
+                if inner.len() > 0 {
+                    return "List<" + inner + ">";
+                }
+            }
+        }
+        return "";
+    }
+    if mt_kind(toks, i) == 0
+        && lt_is(toks, i + 1, &"{")
+        && lt_find_type(d, &lt_txt(toks, i)) >= 0 {
+        return lt_txt(toks, i);
+    }
+    let call: LtRecv = lt_temp_call_recv(toks, d, i);
+    if call.end == end { return dup(&call.ty); }
+    if mt_kind(toks, i) == 0 && i + 1 == end {
+        return lt_var_type(
+            vars, &lt_txt(toks, i), i);
+    }
+    return "";
+}
+
+// Receiver value starting at i: a call/struct/list/
+// tuple literal temporary, a parenthesized temporary,
+// a literal, or a named place. End is just past the
+// receiver; owned is 1 for a fresh temporary.
+fn lt_temp_receiver(toks: &List<MTok>, d: &LtDecls,
+                    vars: &LtVars, i: Int) -> LtRecv {
+    if mt_kind(toks, i) == 2 {
+        return LtRecv {
+            end: i + 1, ty: "String", owned: 1
+        };
+    }
+    if mt_kind(toks, i) == 1 {
+        var ty1: String = "Int";
+        if lt_contains(&lt_txt(toks, i), &".") {
+            ty1 = "Float";
+        }
+        return LtRecv {
+            end: i + 1, ty: ty1, owned: 1
+        };
+    }
+    if lt_is(toks, i, &"true")
+        || lt_is(toks, i, &"false") {
+        return LtRecv {
+            end: i + 1, ty: "Bool", owned: 1
+        };
+    }
+    if lt_is(toks, i, &"[") {
+        let close: Int = lt_match(toks, i);
+        if close <= i + 2 { return lt_recv_bad(); }
+        let pieces: LtRanges = lt_split_top(
+            toks, i + 1, close - 1, &",");
+        if pieces.starts.len() == 0 { return lt_recv_bad(); }
+        let elem: String = lt_temp_elem_type(
+            toks, d, vars, pieces.starts[0],
+            pieces.ends[0]);
+        if elem.len() == 0 { return lt_recv_bad(); }
+        return LtRecv {
+            end: close,
+            ty: "List<" + elem + ">", owned: 1
+        };
+    }
+    if lt_is(toks, i, &"(") {
+        let close2: Int = lt_match(toks, i);
+        if close2 <= i + 2 { return lt_recv_bad(); }
+        // A rewritten chain result `({ var __yev_rr_N:
+        // T = ...; __yev_rr_N })` carries its type in
+        // the result binding annotation.
+        if lt_is(toks, i + 1, &"{") {
+            var ann: String = "";
+            var j: Int = i + 2;
+            while j + 1 < close2 {
+                if mt_kind(toks, j) == 0
+                    && lt_starts(
+                        &lt_txt(toks, j),
+                        &"__yev_rr_")
+                    && lt_is(toks, j + 1, &":") {
+                    let te: Int =
+                        lt_type_end(toks, j + 2);
+                    ann = lt_temp_norm_ty(
+                        &lt_join(toks, j + 2, te));
+                }
+                j = j + 1;
+            }
+            if ann.len() > 0 {
+                return LtRecv {
+                    end: close2, ty: ann, owned: 1
+                };
+            }
+            // Single-expression block `({ make(1) })`.
+            let inner: LtRecv = lt_temp_receiver(
+                toks, d, vars, i + 2);
+            if inner.end > 0
+                && inner.end == close2 - 2
+                && lt_is(toks, inner.end, &"}") {
+                return LtRecv {
+                    end: close2,
+                    ty: dup(&inner.ty), owned: 1
+                };
+            }
+            return lt_recv_bad();
+        }
+        let pieces2: LtRanges = lt_split_top(
+            toks, i + 1, close2 - 1, &",");
+        if pieces2.starts.len() > 1 {
+            var tys: List<String> = [];
+            var pi: Int = 0;
+            while pi < pieces2.starts.len() {
+                let et: String = lt_temp_elem_type(
+                    toks, d, vars,
+                    pieces2.starts[pi],
+                    pieces2.ends[pi]);
+                if et.len() == 0 { return lt_recv_bad(); }
+                tys.push(et);
+                pi = pi + 1;
+            }
+            return LtRecv {
+                end: close2,
+                ty: "Tuple<"
+                    + &lt_join_list(&tys, &",")
+                    + ">",
+                owned: 1
+            };
+        }
+        let inner2: LtRecv = lt_temp_receiver(
+            toks, d, vars, i + 1);
+        if inner2.end == close2 - 1 {
+            return LtRecv {
+                end: close2,
+                ty: dup(&inner2.ty),
+                owned: inner2.owned
+            };
+        }
+        return lt_recv_bad();
+    }
+    if mt_kind(toks, i) != 0 { return lt_recv_bad(); }
+    let name: String = lt_txt(toks, i);
+    if lt_is(toks, i + 1, &"(")
+        || lt_is(toks, i + 1, &"::") {
+        return lt_temp_call_recv(toks, d, i);
+    }
+    if lt_is(toks, i + 1, &"{")
+        && lt_find_type(d, &name) >= 0 {
+        let prev: String = lt_txt(toks, i - 1);
+        if str_eq(&prev, &"impl")
+            || str_eq(&prev, &"struct")
+            || str_eq(&prev, &"class")
+            || str_eq(&prev, &"enum")
+            || str_eq(&prev, &"trait")
+            || str_eq(&prev, &"if")
+            || str_eq(&prev, &"while")
+            || str_eq(&prev, &"for")
+            || str_eq(&prev, &"match") {
+            return lt_recv_bad();
+        }
+        return LtRecv {
+            end: lt_match(toks, i + 1),
+            ty: dup(&name), owned: 1
+        };
+    }
+    if str_eq(&name, &"self") {
+        let fi: Int = lt_enclosing_fn(d, i);
+        if fi >= 0 && d.fn_owner[fi].len() > 0 {
+            return LtRecv {
+                end: i + 1,
+                ty: dup(&d.fn_owner[fi]), owned: 0
+            };
+        }
+        return lt_recv_bad();
+    }
+    let vty: String = lt_var_type(vars, &name, i);
+    if vty.len() == 0 { return lt_recv_bad(); }
+    var clean: String = dup(&vty);
+    while lt_starts(&clean, &"&") {
+        clean = clean.slice(1, clean.len());
+        if lt_starts(&clean, &"mut") {
+            clean = clean.slice(3, clean.len());
+        }
+    }
+    return LtRecv {
+        end: i + 1,
+        ty: lt_temp_norm_ty(&clean), owned: 0
+    };
+}
+
+fn lt_temp_annotatable(ty: &String) -> String {
+    if ty.len() == 0 { return ""; }
+    if lt_starts(ty, &"Tuple<") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() == 0 { return ""; }
+        return "(" + &lt_join_list(&args, &", ")
+            + ")";
+    }
+    if lt_contains(ty, &"Self") { return ""; }
+    return dup(ty);
+}
+
+// One postfix chain starting at i, rewritten as a
+// block expression, or end -1 when it is not a chain
+// this pass owns (no segment, unresolved type, or no
+// destructor would run and no binding needs the
+// annotation).
+fn lt_temp_chain_at(toks: &List<MTok>, d: &LtDecls,
+                    owners: &List<String>,
+                    vars: &LtVars,
+                    gate: &LtTempGate,
+                    i: Int) -> LtChain {
+    let prev: String = lt_txt(toks, i - 1);
+    if str_eq(&prev, &".") || str_eq(&prev, &"fn")
+        || str_eq(&prev, &"::")
+        || str_eq(&prev, &"struct")
+        || str_eq(&prev, &"class")
+        || str_eq(&prev, &"enum")
+        || str_eq(&prev, &"trait")
+        || str_eq(&prev, &"impl") {
+        return lt_chain_bad();
+    }
+    if lt_enclosing_fn(d, i) < 0 { return lt_chain_bad(); }
+    // Quick gate so ordinary code in a file with a
+    // destructor is not rescanned against every
+    // declaration at every identifier.
+    var gated: Bool = false;
+    if mt_kind(toks, i) == 0 {
+        let nm: String = lt_txt(toks, i);
+        if lt_is(toks, i + 1, &"(")
+            && lt_in_list(&gate.call_names, &nm) {
+            gated = true;
+        }
+        if lt_is(toks, i + 1, &"::")
+            && lt_in_list(&gate.assoc_owners, &nm) {
+            gated = true;
+        }
+        if lt_is(toks, i + 1, &"{")
+            && lt_in_list(&gate.type_names, &nm) {
+            gated = true;
+        }
+        if lt_is(toks, i + 1, &".")
+            && mt_kind(toks, i + 2) == 0
+            && lt_in_list(
+                &gate.method_names,
+                &lt_txt(toks, i + 2)) {
+            gated = true;
+        }
+        // Named place, field, then a method whose
+        // result carries a destructor: `a.inner.again()`
+        // is not owned here (the field is the owner's),
+        // but `a.again()` above is; a bare/let chain on
+        // a named receiver is gated by its method.
+    } else if lt_is(toks, i, &"[")
+        || lt_is(toks, i, &"(") {
+        let close_g: Int = lt_match(toks, i);
+        if lt_is(toks, close_g, &".")
+            || lt_is(toks, close_g, &"[") {
+            gated = true;
+        }
+    }
+    if !gated { return lt_chain_bad(); }
+    let recv: LtRecv = lt_temp_receiver(toks, d, vars, i);
+    if recv.end <= i || recv.ty.len() == 0 {
+        return lt_chain_bad();
+    }
+    var cur_ty: String = dup(&recv.ty);
+    var cur_owned: Int = recv.owned;
+    var pos: Int = recv.end;
+    var seg_texts: List<String> = [];
+    var seg_tys: List<String> = [];
+    var seg_drops: List<String> = [];
+    var drops: Int = 0;
+    var first_seg: Bool = true;
+    while pos < toks.len() {
+        let place: String = if seg_texts.len() == 0 {
+            "__yev_rt_" + &int_to_string(i)
+        } else {
+            "__yev_rr_" + &int_to_string(i) + "_"
+                + &int_to_string(seg_texts.len() - 1)
+        };
+        var result_ty: String = "";
+        var result_owned: Int = 1;
+        var except: String = "";
+        var seg_end: Int = 0 - 1;
+        if lt_is(toks, pos, &".")
+            && mt_kind(toks, pos + 1) == 0
+            && lt_is(toks, pos + 2, &"(") {
+            // Method segment.
+            let method: String = lt_txt(toks, pos + 1);
+            let argc: Int = lt_temp_argc(toks, pos + 2);
+            seg_end = lt_match(toks, pos + 2);
+            let head: String = lt_type_head(&cur_ty);
+            let fi: Int = lt_temp_method_index(
+                d, &cur_ty, &method, argc);
+            if fi >= 0 {
+                if lt_flags_has(
+                        &d.fn_flags[fi], &"async") {
+                    return lt_chain_bad();
+                }
+                let sk: Int = lt_temp_self_kind(d, fi);
+                if cur_owned == 0 && first_seg
+                    && sk != 2 {
+                    // A named receiver consumed or
+                    // mutated through a copied binding
+                    // would mask the checker's verdict
+                    // and double-drop at scope exit.
+                    return lt_chain_bad();
+                }
+                if sk == 2
+                    && lt_temp_returns_self(toks, d, fi) {
+                    return lt_chain_bad();
+                }
+                result_ty = lt_temp_subst(
+                    d, &cur_ty, &d.fn_ret[fi]);
+            } else if fi == 0 - 2 {
+                return lt_chain_bad();
+            } else if (str_eq(&head, &"List")
+                    || str_eq(&head, &"Array"))
+                && (str_eq(&method, &"len")
+                    || str_eq(&method, &"pop")
+                    || str_eq(&method, &"get")
+                    || str_eq(&method, &"remove")
+                    || str_eq(&method, &"copy")) {
+                let args: List<String> =
+                    lt_type_args(&cur_ty);
+                if args.len() == 0 { return lt_chain_bad(); }
+                if str_eq(&method, &"len") {
+                    result_ty = "Int";
+                } else if str_eq(&method, &"copy") {
+                    result_ty = dup(&cur_ty);
+                } else {
+                    result_ty = "Option<"
+                        + &args[0] + ">";
+                }
+            } else if str_eq(&head, &"String")
+                && (str_eq(&method, &"len")
+                    || str_eq(&method, &"byte_len")
+                    || str_eq(&method, &"char_count")
+                    || str_eq(&method, &"byte_at")) {
+                result_ty = "Int";
+            } else if str_eq(&head, &"String")
+                && (str_eq(&method, &"slice")
+                    || str_eq(&method, &"byte_slice")
+                    || str_eq(&method, &"to_string")) {
+                result_ty = "String";
+            } else if str_eq(&head, &"String")
+                && str_eq(&method, &"is_valid_utf8") {
+                result_ty = "Bool";
+            } else {
+                return lt_chain_bad();
+            }
+            result_owned = 1;
+        } else if lt_is(toks, pos, &".")
+            && mt_kind(toks, pos + 1) == 0 {
+            // Field / property segment. A numeric field
+            // (tuple index) lexes as a number token.
+            let field: String = lt_txt(toks, pos + 1);
+            result_ty = lt_temp_field_type(
+                toks, d, &cur_ty, &field);
+            if result_ty.len() == 0 { return lt_chain_bad(); }
+            except = dup(&field);
+            seg_end = pos + 2;
+            result_owned = cur_owned;
+        } else if lt_is(toks, pos, &".")
+            && mt_kind(toks, pos + 1) == 1 {
+            let field2: String = lt_txt(toks, pos + 1);
+            result_ty = lt_temp_field_type(
+                toks, d, &cur_ty, &field2);
+            if result_ty.len() == 0 { return lt_chain_bad(); }
+            except = dup(&field2);
+            seg_end = pos + 2;
+            result_owned = cur_owned;
+        } else if lt_is(toks, pos, &"[") {
+            // Index segment.
+            seg_end = lt_match(toks, pos);
+            let head2: String = lt_type_head(&cur_ty);
+            if str_eq(&head2, &"List")
+                || str_eq(&head2, &"Array") {
+                let args2: List<String> =
+                    lt_type_args(&cur_ty);
+                if args2.len() == 0 { return lt_chain_bad(); }
+                result_ty = dup(&args2[0]);
+            } else {
+                let fi2: Int = lt_temp_method_index(
+                    d, &cur_ty, &"get", 1);
+                if fi2 < 0 { return lt_chain_bad(); }
+                if lt_temp_self_kind(d, fi2) != 2
+                    && lt_temp_self_kind(d, fi2) != 3 {
+                    return lt_chain_bad();
+                }
+                result_ty = lt_temp_subst(
+                    d, &cur_ty, &d.fn_ret[fi2]);
+            }
+            result_owned = 1;
+        } else {
+            break;
+        }
+        if result_ty.len() == 0
+            || lt_starts(&result_ty, &"&") {
+            return lt_chain_bad();
+        }
+        var drop_stmt: String = "";
+        if cur_owned == 1 {
+            drop_stmt = lt_temp_drop_stmt(
+                d, owners, &place, &cur_ty, &except,
+                i * 13 + seg_texts.len() * 101 + 7, 0);
+            if drop_stmt.len() > 0 {
+                drops = drops + 1;
+            }
+        }
+        seg_texts.push(
+            lt_join_sp(toks, pos, seg_end));
+        cur_ty = dup(&result_ty);
+        seg_tys.push(result_ty);
+        seg_drops.push(drop_stmt);
+        cur_owned = result_owned;
+        pos = seg_end;
+        first_seg = false;
+    }
+    if seg_texts.len() == 0 { return lt_chain_bad(); }
+    let next: String = lt_txt(toks, pos);
+    if str_eq(&next, &"=") || str_eq(&next, &"+=")
+        || str_eq(&next, &"-=")
+        || str_eq(&next, &"*=")
+        || str_eq(&next, &"/=")
+        || str_eq(&next, &"%=")
+        || str_eq(&next, &"?") {
+        return lt_chain_bad();
+    }
+    let bare: Bool = (i == 0
+            || str_eq(&prev, &";")
+            || str_eq(&prev, &"{")
+            || str_eq(&prev, &"}"))
+        && str_eq(&next, &";");
+    let let_init: Bool = str_eq(&prev, &"=")
+        && mt_kind(toks, i - 2) == 0
+        && (lt_is(toks, i - 3, &"let")
+            || lt_is(toks, i - 3, &"var"));
+    let final_drop: Bool = bare && cur_owned == 1
+        && lt_temp_drop_contains(
+            d, owners, &cur_ty, 0);
+    if final_drop { drops = drops + 1; }
+    if drops == 0
+        && !(let_init && cur_owned == 1
+            && lt_temp_drop_contains(
+                d, owners, &cur_ty, 0)
+            && lt_temp_annotatable(&cur_ty).len()
+                > 0) {
+        return lt_chain_bad();
+    }
+    var text: String = "({ var __yev_rt_"
+        + &int_to_string(i);
+    let recv_ann: String =
+        lt_temp_annotatable(&recv.ty);
+    if recv_ann.len() > 0 {
+        text = text + ": ";
+        if recv.owned == 0 {
+            // A named receiver is borrowed, not moved:
+            // binding it by value would trip the moved
+            // analysis below and suppress its scope-exit
+            // drop.
+            text = text + "&";
+        }
+        text = text + recv_ann;
+    }
+    text = text + " = ";
+    if recv.owned == 0 {
+        text = text + "&";
+    }
+    text = text
+        + &lt_join_sp(toks, i, recv.end) + "; ";
+    var si: Int = 0;
+    while si < seg_texts.len() {
+        let src: String = if si == 0 {
+            "__yev_rt_" + &int_to_string(i)
+        } else {
+            "__yev_rr_" + &int_to_string(i) + "_"
+                + &int_to_string(si - 1)
+        };
+        text = text + "var __yev_rr_"
+            + &int_to_string(i) + "_"
+            + &int_to_string(si);
+        let ann: String =
+            lt_temp_annotatable(&seg_tys[si]);
+        if ann.len() > 0 {
+            text = text + ": " + ann;
+        }
+        text = text + " = " + src + " "
+            + &seg_texts[si] + "; "
+            + &seg_drops[si];
+        si = si + 1;
+    }
+    let last: String = "__yev_rr_"
+        + &int_to_string(i) + "_"
+        + &int_to_string(seg_texts.len() - 1);
+    if final_drop {
+        text = text + &lt_temp_drop_stmt(
+            d, owners, &last, &cur_ty, &"",
+            i * 13 + 907, 0);
+        text = text + "0 })";
+    } else {
+        text = text + last + " })";
+    }
+    return LtChain { end: pos, text: text };
+}
+
+fn lt_temp_gate(d: &LtDecls,
+                owners: &List<String>) -> LtTempGate {
+    var call_names: List<String> = [];
+    var assoc_owners: List<String> = [];
+    var type_names: List<String> = [];
+    var method_names: List<String> = [];
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        let ret: String =
+            lt_temp_norm_ty(&d.fn_ret[fi]);
+        if lt_temp_drop_contains(d, owners, &ret, 0) {
+            if d.fn_owner[fi].len() == 0 {
+                if !lt_in_list(
+                        &call_names, &d.fn_name[fi]) {
+                    call_names.push(
+                        dup(&d.fn_name[fi]));
+                }
+            } else if lt_temp_self_kind(d, fi) == 0 {
+                if !lt_in_list(
+                        &assoc_owners, &d.fn_owner[fi]) {
+                    assoc_owners.push(
+                        dup(&d.fn_owner[fi]));
+                }
+            } else {
+                if !lt_in_list(
+                        &method_names, &d.fn_name[fi]) {
+                    method_names.push(
+                        dup(&d.fn_name[fi]));
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    var ti: Int = 0;
+    while ti < d.ty_name.len() {
+        if lt_temp_drop_contains(
+                d, owners, &d.ty_name[ti], 0) {
+            type_names.push(dup(&d.ty_name[ti]));
+            if !lt_in_list(
+                    &assoc_owners, &d.ty_name[ti]) {
+                assoc_owners.push(dup(&d.ty_name[ti]));
+            }
+        }
+        ti = ti + 1;
+    }
+    // Producers of a type that has a destructor-
+    // returning method are gated too, so
+    // `plain().again().n` is attempted: the first
+    // receiver carries no destructor, the intermediate
+    // result does.
+    var chainable: List<String> = [];
+    fi = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_owner[fi].len() > 0
+            && lt_temp_self_kind(d, fi) > 0
+            && lt_temp_drop_contains(
+                d, owners,
+                &lt_temp_norm_ty(&d.fn_ret[fi]), 0)
+            && !lt_in_list(&chainable, &d.fn_owner[fi]) {
+            chainable.push(dup(&d.fn_owner[fi]));
+        }
+        fi = fi + 1;
+    }
+    fi = 0;
+    while fi < d.fn_name.len() {
+        let head: String = lt_type_head(
+            &lt_temp_norm_ty(&d.fn_ret[fi]));
+        if lt_in_list(&chainable, &head) {
+            if d.fn_owner[fi].len() == 0
+                && !lt_in_list(
+                    &call_names, &d.fn_name[fi]) {
+                call_names.push(dup(&d.fn_name[fi]));
+            }
+            if d.fn_owner[fi].len() > 0
+                && lt_temp_self_kind(d, fi) == 0
+                && !lt_in_list(
+                    &assoc_owners, &d.fn_owner[fi]) {
+                assoc_owners.push(dup(&d.fn_owner[fi]));
+            }
+        }
+        fi = fi + 1;
+    }
+    ti = 0;
+    while ti < d.ty_name.len() {
+        if lt_in_list(&chainable, &d.ty_name[ti])
+            && !lt_in_list(&type_names, &d.ty_name[ti]) {
+            type_names.push(dup(&d.ty_name[ti]));
+        }
+        ti = ti + 1;
+    }
+    return LtTempGate {
+        call_names: call_names,
+        assoc_owners: assoc_owners,
+        type_names: type_names,
+        method_names: method_names
+    };
+}
+
+// One round of non-overlapping outermost chain
+// rewrites. Nested chains (in arguments, inside
+// parentheses) are rewritten by later rounds, when
+// the outer rewrite has copied them verbatim into its
+// block; each round removes at least one owned
+// receiver temporary, so the loop terminates.
+fn lt_temp_receiver_round(toks: &List<MTok>,
+                          d: &LtDecls,
+                          owners: &List<String>)
+        -> LtOut {
+    let gate: LtTempGate = lt_temp_gate(d, owners);
+    let vars: LtVars = lt_var_types(toks, d);
+    var e: LtEdits = lt_edits_new();
+    var i: Int = 0;
+    while i < toks.len() {
+        let chain: LtChain = lt_temp_chain_at(
+            toks, d, owners, &vars, &gate, i);
+        if chain.end > i {
+            lt_edit(&mut e, i, chain.end,
+                &chain.text, lt_line(toks, i));
+            i = chain.end;
+        } else {
+            i = i + 1;
+        }
+    }
+    return lt_apply_edits(toks, &e, &"", 1);
+}
+
+fn lt_drop_owners(d: &LtDecls) -> List<String> {
+    var owners: List<String> = [];
+    var i: Int = 0;
+    while i < d.fn_name.len() {
+        if str_eq(&d.fn_name[i], &"drop")
+            && d.fn_owner[i].len() > 0 {
+            let ti: Int =
+                lt_find_type(d, &d.fn_owner[i]);
+            let is_actor: Bool = ti >= 0
+                && str_eq(&d.ty_kind[ti], &"actor");
+            if !is_actor
+                && !lt_in_list(&owners, &d.fn_owner[i]) {
+                owners.push(dup(&d.fn_owner[i]));
+            }
+        }
+        i = i + 1;
+    }
+    return owners;
+}
+
+
+// Closure72-a entry: rewrite receiver-temporary
+// chains (above) to a fixed point, then run the
+// binding/bare-temporary pass on the rewritten
+// tokens. The chain bindings are named __yev_rt_* /
+// __yev_rr_* and are excluded from that pass's
+// binding scan: their drops are already explicit in
+// the block, and a scope-exit drop inserted after the
+// block tail would not parse.
 fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
+    var has_drop: Bool = false;
+    var gi: Int = 0;
+    while gi + 1 < toks.len() {
+        if lt_is(toks, gi, &"fn")
+            && lt_is(toks, gi + 1, &"drop") {
+            has_drop = true;
+        }
+        gi = gi + 1;
+    }
+    if !has_drop {
+        return lt_pass_drop_main(toks);
+    }
+    var work: List<MTok> = [];
+    lt_push_range(&mut work, toks, 0, toks.len());
+    var rounds: Int = 0;
+    while rounds < 64 {
+        let d: LtDecls = lt_scan_decls(&work);
+        let owners: List<String> = lt_drop_owners(&d);
+        if owners.len() == 0 { break; }
+        let out: LtOut = lt_temp_receiver_round(
+            &work, &d, &owners);
+        if out.changed == 0 { break; }
+        work = out.toks;
+        rounds = rounds + 1;
+    }
+    return lt_pass_drop_main(&work);
+}
+
+fn lt_pass_drop_main(toks: &List<MTok>) -> LtOut {
     var has_drop: Bool = false;
     var gi: Int = 0;
     while gi + 1 < toks.len() {
@@ -45752,7 +47036,32 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
                 init_a = i + 3;
                 // Infer: struct literal head, call return,
                 // list of struct literals, Option::Some(..).
-                if mt_kind(toks, init_a) == 0
+                if lt_is(toks, init_a, &"(")
+                    && lt_is(toks, init_a + 1, &"{") {
+                    // Closure72-a: a rewritten receiver
+                    // chain `({ var __yev_rr_N: T = ...;
+                    // __yev_rr_N })` annotates its result
+                    // type; the binding owns that result
+                    // and drops it at scope exit.
+                    var j72: Int = init_a + 2;
+                    let close72: Int =
+                        lt_match(toks, init_a);
+                    while j72 + 1 < close72 {
+                        if mt_kind(toks, j72) == 0
+                            && lt_starts(
+                                &lt_txt(toks, j72),
+                                &"__yev_rr_")
+                            && lt_is(
+                                toks, j72 + 1, &":") {
+                            let te72: Int =
+                                lt_type_end(
+                                    toks, j72 + 2);
+                            ty = lt_join(
+                                toks, j72 + 2, te72);
+                        }
+                        j72 = j72 + 1;
+                    }
+                } else if mt_kind(toks, init_a) == 0
                     && lt_is(toks, init_a + 1, &"{")
                     && (lt_is(
                             toks,
@@ -45797,15 +47106,43 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
                     ty = lt_txt(toks, init_a);
                 } else if lt_is(toks, init_a, &"Option")
                     && lt_is(toks, init_a + 1, &"::") {
-                    // Resolve payload from the argument.
+                    // Resolve payload from the argument:
+                    // a struct literal, or (closure71-a) a
+                    // call whose return type carries the
+                    // destructor, e.g.
+                    // Option::Some(make(7)) -- without this
+                    // the binding was never collected and
+                    // the payload never dropped here, where
+                    // Stage 0 drops it at scope exit.
                     if mt_kind(toks, init_a + 4) == 0
                         && lt_is(toks, init_a + 5, &"{") {
                         ty = "Option<"
                             + &lt_txt(toks, init_a + 4) + ">";
+                    } else if mt_kind(toks, init_a + 4) == 0
+                        && lt_is(toks, init_a + 5, &"(") {
+                        let cname2: String =
+                            lt_txt(toks, init_a + 4);
+                        var fi2: Int = 0;
+                        while fi2 < d.fn_name.len() {
+                            if str_eq(&d.fn_name[fi2],
+                                      &cname2)
+                                && d.fn_owner[fi2].len()
+                                    == 0
+                                && d.fn_ret[fi2].len()
+                                    > 0 {
+                                ty = "Option<"
+                                    + &d.fn_ret[fi2]
+                                    + ">";
+                            }
+                            fi2 = fi2 + 1;
+                        }
                     }
                 }
             }
             if ty.len() > 0
+                && !lt_starts(&name, &"__yev_rt_")
+                && !lt_starts(&name, &"__yev_rr_")
+                && !lt_starts(&name, &"__yev_bare_")
                 && lt_drop_contains(&d, &owners, &ty, 0) {
                 // Enclosing block: innermost { whose close
                 // is after i and which is not a struct
@@ -45852,7 +47189,203 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
         }
         i = i + 1;
     }
-    if b_name.len() == 0 {
+    // Closure71-a: a bare owned temporary statement
+    // (`make(3);`, `Res { .. };`, `[make(1)];`,
+    // `Option::Some(make(1));`) is destroyed at the end
+    // of its statement, exactly once, as Stage 0 now
+    // does. Rewrite it to a block binding the value and
+    // running the same drop statement a named binding
+    // would. Only statement-start forms whose type is
+    // known here and carries a destructor are rewritten;
+    // place expressions and method calls are left alone.
+    var bare_count: Int = 0;
+    // Precompute the (usually tiny) list of functions
+    // returning a drop-carrying type, so the statement
+    // scan below never walks every declaration per
+    // statement on a large file.
+    var bare_fn_name: List<String> = [];
+    var bare_fn_owner: List<String> = [];
+    var bare_fn_ret: List<String> = [];
+    {
+        var bf71: Int = 0;
+        while bf71 < d.fn_name.len() {
+            if d.fn_ret[bf71].len() > 0
+                && lt_drop_contains(
+                       &d, &owners, &d.fn_ret[bf71], 0) {
+                bare_fn_name.push(dup(&d.fn_name[bf71]));
+                bare_fn_owner.push(
+                    dup(&d.fn_owner[bf71]));
+                bare_fn_ret.push(dup(&d.fn_ret[bf71]));
+            }
+            bf71 = bf71 + 1;
+        }
+    };
+    {
+        var bi71: Int = 0;
+        while bi71 < toks.len() {
+            let prev71: String = lt_txt(toks, bi71 - 1);
+            let at_stmt: Bool = bi71 == 0
+                || str_eq(&prev71, &";")
+                || str_eq(&prev71, &"{")
+                || str_eq(&prev71, &"}");
+            if at_stmt && mt_kind(toks, bi71) == 0 {
+                var ty71: String = "";
+                var end71: Int = 0 - 1;
+                if lt_is(toks, bi71 + 1, &"(") {
+                    // Bare free-function call.
+                    let cname71: String =
+                        lt_txt(toks, bi71);
+                    var fi71: Int = 0;
+                    while fi71 < bare_fn_name.len() {
+                        if str_eq(&bare_fn_name[fi71],
+                                  &cname71)
+                            && bare_fn_owner[fi71].len()
+                                == 0 {
+                            ty71 = dup(&bare_fn_ret[fi71]);
+                        }
+                        fi71 = fi71 + 1;
+                    }
+                    end71 = lt_match(toks, bi71 + 1);
+                } else if lt_is(toks, bi71 + 1, &"::")
+                    && mt_kind(toks, bi71 + 2) == 0
+                    && lt_is(toks, bi71 + 3, &"(") {
+                    // Bare associated-function call, or
+                    // Option::Some(<call/struct lit>).
+                    if str_eq(&lt_txt(toks, bi71),
+                              &"Option")
+                        && str_eq(
+                               &lt_txt(toks, bi71 + 2),
+                               &"Some") {
+                        if mt_kind(toks, bi71 + 4) == 0
+                            && lt_is(toks, bi71 + 5,
+                                     &"{") {
+                            ty71 = "Option<"
+                                + &lt_txt(toks, bi71 + 4)
+                                + ">";
+                        } else if mt_kind(
+                                      toks, bi71 + 4)
+                                == 0
+                            && lt_is(toks, bi71 + 5,
+                                     &"(") {
+                            let cn71: String =
+                                lt_txt(toks, bi71 + 4);
+                            var fj71: Int = 0;
+                            while fj71 < bare_fn_name.len() {
+                                if str_eq(
+                                       &bare_fn_name[fj71],
+                                       &cn71)
+                                    && bare_fn_owner[fj71]
+                                           .len() == 0
+                                    && bare_fn_ret[fj71]
+                                           .len() > 0 {
+                                    ty71 = "Option<"
+                                        + &bare_fn_ret[fj71]
+                                        + ">";
+                                }
+                                fj71 = fj71 + 1;
+                            }
+                        }
+                    } else {
+                        let owner71: String =
+                            lt_txt(toks, bi71);
+                        let mname71: String =
+                            lt_txt(toks, bi71 + 2);
+                        var fk71: Int = 0;
+                        while fk71 < bare_fn_name.len() {
+                            if str_eq(&bare_fn_name[fk71],
+                                      &mname71)
+                                && str_eq(
+                                       &bare_fn_owner[fk71],
+                                       &owner71) {
+                                ty71 =
+                                    dup(&bare_fn_ret[fk71]);
+                            }
+                            fk71 = fk71 + 1;
+                        }
+                    }
+                    end71 = lt_match(toks, bi71 + 3);
+                } else if lt_is(toks, bi71 + 1, &"{")
+                    && lt_find_type(
+                           &d, &lt_txt(toks, bi71))
+                        >= 0 {
+                    // Bare struct literal.
+                    ty71 = lt_txt(toks, bi71);
+                    end71 = lt_match(toks, bi71 + 1);
+                }
+                if ty71.len() > 0 && end71 > bi71
+                    && lt_is(toks, end71, &";")
+                    && lt_drop_contains(
+                           &d, &owners, &ty71, 0) {
+                    let tmp71: String = "__yev_bare_"
+                        + &int_to_string(bi71);
+                    let expr71: String =
+                        lt_join(toks, bi71, end71);
+                    var repl71: String = "{ let "
+                        + tmp71 + ": " + ty71 + " = "
+                        + expr71 + "; ";
+                    repl71 = repl71
+                        + &lt_drop_stmt_full(
+                              &d, &owners, &tmp71,
+                              &ty71, bi71 * 7 + 21);
+                    repl71 = repl71 + "}; ";
+                    lt_edit(&mut e, bi71, end71 + 1,
+                        &repl71, lt_line(toks, bi71));
+                    bare_count = bare_count + 1;
+                    bi71 = end71;
+                }
+            } else if at_stmt
+                && lt_is(toks, bi71, &"[")
+                && mt_kind(toks, bi71 + 1) == 0 {
+                // Bare list literal of calls/struct
+                // literals: [make(1), make(2)];.
+                var ty72: String = "";
+                if lt_is(toks, bi71 + 2, &"(") {
+                    let cn72: String =
+                        lt_txt(toks, bi71 + 1);
+                    var fl72: Int = 0;
+                    while fl72 < bare_fn_name.len() {
+                        if str_eq(&bare_fn_name[fl72],
+                                  &cn72)
+                            && bare_fn_owner[fl72].len()
+                                == 0
+                            && bare_fn_ret[fl72].len()
+                                > 0 {
+                            ty72 = "List<"
+                                + &bare_fn_ret[fl72] + ">";
+                        }
+                        fl72 = fl72 + 1;
+                    }
+                } else if lt_is(toks, bi71 + 2, &"{") {
+                    ty72 = "List<"
+                        + &lt_txt(toks, bi71 + 1) + ">";
+                }
+                let end72: Int = lt_match(toks, bi71);
+                if ty72.len() > 0 && end72 > bi71
+                    && lt_is(toks, end72, &";")
+                    && lt_drop_contains(
+                           &d, &owners, &ty72, 0) {
+                    let tmp72: String = "__yev_bare_"
+                        + &int_to_string(bi71);
+                    let expr72: String =
+                        lt_join(toks, bi71, end72);
+                    var repl72: String = "{ let "
+                        + tmp72 + ": " + ty72 + " = "
+                        + expr72 + "; ";
+                    repl72 = repl72
+                        + &lt_drop_stmt_full(
+                              &d, &owners, &tmp72,
+                              &ty72, bi71 * 7 + 23);
+                    repl72 = repl72 + "}; ";
+                    lt_edit(&mut e, bi71, end72 + 1,
+                        &repl72, lt_line(toks, bi71));
+                    bare_count = bare_count + 1;
+                    bi71 = end72;
+                }
+            }
+            bi71 = bi71 + 1;
+        }
+    };
+    if b_name.len() == 0 && bare_count == 0 {
         return lt_apply_edits(toks, &e, &"", 1);
     }
     // Duplicate drop binding in the same scope.
@@ -46069,6 +47602,11 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
         ci = ci + 1;
     }
     // Return / break / continue / reassignment drops.
+    // closure70-a: a parameter binding's b_pos is the
+    // first body token, so a return or reassignment as
+    // the first statement has i == b_pos; the drop
+    // conditions below therefore use b_pos <= i (a let
+    // binding's b_pos is its `let` token, always < i).
     i = 0;
     while i < toks.len() {
         if lt_is(toks, i, &"return")
@@ -46079,7 +47617,7 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
             var bi: Int = b_name.len() - 1;
             while bi >= 0 {
                 if b_moved[bi] != 1 && b_fn[bi] == fi
-                    && b_pos[bi] < i
+                    && b_pos[bi] <= i
                     && b_close[bi] > i {
                     if lt_is(toks, i, &"return") {
                         var stmt_r: String =
@@ -46159,7 +47697,7 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
             while bi < b_name.len() {
                 if str_eq(&b_name[bi], &lt_txt(toks, i))
                     && b_moved[bi] != 1
-                    && b_pos[bi] < i
+                    && b_pos[bi] <= i
                     && b_close[bi] > i {
                     var text: String =
                         lt_drop_stmt_full(
@@ -46517,9 +48055,15 @@ fn lt_pass_array_dyn(toks: &List<MTok>) -> LtOut {
                 };
                 var j: Int = i + 2;
                 while j < scan_end {
+                    // closure70-a: `name:` is a field
+                    // name (struct literal/pattern, e.g.
+                    // the wide-literal `d: 0` limb), a
+                    // parameter or a label declaration,
+                    // not a use of the dyn binding.
                     if mt_kind(toks, j) == 0
                         && str_eq(&lt_txt(toks, j), &name)
-                        && !lt_is(toks, j - 1, &".") {
+                        && !lt_is(toks, j - 1, &".")
+                        && !lt_is(toks, j + 1, &":") {
                         if moved_at >= 0 {
                             lt_die(toks, j, &"E201",
                                 &("use of moved value `"

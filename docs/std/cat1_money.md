@@ -1,6 +1,9 @@
 # `std/cat1_money.yev`
 
 YEV standard library: cat1_money (written in YEV).
+Public name: `money` (closure70-b alias; the file
+and API keep their historical `cat1_money` names for
+compatibility -- import `std/cat1_money.yev`).
 Money for commerce / finance / booking / delivery apps.
 Amounts are integer minor units (e.g. piasters/cents) so
 arithmetic is exact; percentages round half-up on magnitude.
@@ -23,7 +26,38 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat1_money.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat1_money.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat1_money.yev (see docs/std/cat1_money.md).
+// Build and run: yevc run examples/std/cat1_money.yev
+// Expected stdout:
+// price=123.45 EGP
+// discount=1500
+// split=3334,3334,3333
+// vat_part=1400
+// schedule_first=3334
+import "../../std/cat1_money.yev";
+fn main() -> Int {
+    println("price=" + cat1_money_format(12345, &"EGP"));
+    println("discount=" + to_string(cat1_discount_amount(10000, 20, 1500)));
+    let parts = cat1_split(10001, 3);
+    println("split=" + to_string(parts[0]) + "," + to_string(parts[1]) + "," + to_string(parts[2]));
+    println("vat_part=" + to_string(cat1_vat_part(11400, 14)));
+    println("schedule_first=" + to_string(cat1_installment_schedule(10000, 3)[0]));
+    return 0;
+}
+```
+
+Output:
+
+```output
+price=123.45 EGP
+discount=1500
+split=3334,3334,3333
+vat_part=1400
+schedule_first=3334
+```
 
 ## Functions
 

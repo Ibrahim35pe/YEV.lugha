@@ -1,0 +1,20 @@
+// Runnable example for std/cat2_travel.yev (see docs/std/cat2_travel.md).
+// Build and run: yevc run examples/std/cat2_travel.yev
+// Expected stdout:
+// valid=true
+// layover=120
+// connection=true
+// total_cents=50000
+// cheapest=0
+import "../../std/cat2_travel.yev";
+fn main() -> Int {
+    var legs: List<Cat2Leg> = [];
+    legs.push(cat2_travel_leg_new(&"CAI", &"DXB", 0, 14400000, 20000, &"USD"));
+    legs.push(cat2_travel_leg_new(&"DXB", &"SIN", 21600000, 50400000, 30000, &"USD"));
+    println("valid=" + to_string(cat2_travel_leg_valid(&legs[0])));
+    println("layover=" + to_string(cat2_travel_layover_minutes(&legs[0], &legs[1])));
+    println("connection=" + to_string(cat2_travel_connection_ok(&legs[0], &legs[1], 60)));
+    println("total_cents=" + to_string(cat2_travel_total_cents(&legs, &"USD")));
+    println("cheapest=" + to_string(cat2_travel_cheapest_index(&legs)));
+    return 0;
+}

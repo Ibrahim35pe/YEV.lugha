@@ -1,0 +1,21 @@
+// Runnable example for std/cat2_chat.yev (see docs/std/cat2_chat.md).
+// Build and run: yevc run examples/std/cat2_chat.yev
+// Expected stdout:
+// count=2
+// first=hi
+// unread=1
+// wire=مرحبا
+import "../../std/cat2_chat.yev";
+fn main() -> Int {
+    var msgs: List<Cat2Msg> = [];
+    msgs.push(cat2_chat_msg_new(2, &"room", &"sara", &"hello", 2000));
+    msgs.push(cat2_chat_msg_new(1, &"room", &"omar", &"hi", 1000));
+    msgs.push(cat2_chat_msg_new(2, &"room", &"sara", &"hello", 2000));
+    let clean = cat2_chat_dedupe_by_id(&msgs);
+    let sorted = cat2_chat_sorted(&clean);
+    println("count=" + to_string(clean.len()));
+    println("first=" + sorted[0].body);
+    println("unread=" + to_string(cat2_chat_unread_count(&clean, &"room", &"omar")));
+    println("wire=" + cat2_chat_wire_decode(&cat2_chat_wire_encode(&"مرحبا")));
+    return 0;
+}
