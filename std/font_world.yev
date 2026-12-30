@@ -74,6 +74,60 @@ fn world_script_of(cp: Int) -> Int {
     if cp >= 64256 && cp <= 65279 {
         return WORLD_SCRIPT_ARABIC;
     }
+    if cp >= 1424 && cp <= 1535 {
+        return WORLD_SCRIPT_HEBREW;
+    }
+    if cp >= 880 && cp <= 1023 {
+        return WORLD_SCRIPT_GREEK;
+    }
+    if cp >= 1024 && cp <= 1279 {
+        return WORLD_SCRIPT_CYRILLIC;
+    }
+    if cp >= 1328 && cp <= 1423 {
+        return WORLD_SCRIPT_ARMENIAN;
+    }
+    if cp >= 4256 && cp <= 4351 {
+        return WORLD_SCRIPT_GEORGIAN;
+    }
+    if cp >= 2432 && cp <= 2559 {
+        return WORLD_SCRIPT_BENGALI;
+    }
+    if cp >= 2560 && cp <= 2687 {
+        return WORLD_SCRIPT_GURMUKHI;
+    }
+    if cp >= 2688 && cp <= 2815 {
+        return WORLD_SCRIPT_GUJARATI;
+    }
+    if cp >= 2944 && cp <= 3071 {
+        return WORLD_SCRIPT_TAMIL;
+    }
+    if cp >= 3072 && cp <= 3199 {
+        return WORLD_SCRIPT_TELUGU;
+    }
+    if cp >= 3200 && cp <= 3327 {
+        return WORLD_SCRIPT_KANNADA;
+    }
+    if cp >= 3328 && cp <= 3455 {
+        return WORLD_SCRIPT_MALAYALAM;
+    }
+    if cp >= 3456 && cp <= 3583 {
+        return WORLD_SCRIPT_SINHALA;
+    }
+    if cp >= 3712 && cp <= 3839 {
+        return WORLD_SCRIPT_LAO;
+    }
+    if cp >= 3840 && cp <= 4095 {
+        return WORLD_SCRIPT_TIBETAN;
+    }
+    if cp >= 4096 && cp <= 4255 {
+        return WORLD_SCRIPT_MYANMAR;
+    }
+    if cp >= 4608 && cp <= 4991 {
+        return WORLD_SCRIPT_ETHIOPIC;
+    }
+    if cp >= 6016 && cp <= 6143 {
+        return WORLD_SCRIPT_KHMER;
+    }
     if cp < 592 {
         return WORLD_SCRIPT_LATIN;
     }
@@ -90,6 +144,26 @@ fn world_script_name(script: Int) -> String {
     if script == WORLD_SCRIPT_HAN { return "han"; }
     if script == WORLD_SCRIPT_KANA { return "kana"; }
     if script == WORLD_SCRIPT_HANGUL { return "hangul"; }
+    if script == WORLD_SCRIPT_HEBREW { return "hebrew"; }
+    if script == WORLD_SCRIPT_GREEK { return "greek"; }
+    if script == WORLD_SCRIPT_CYRILLIC { return "cyrillic"; }
+    if script == WORLD_SCRIPT_ARMENIAN { return "armenian"; }
+    if script == WORLD_SCRIPT_GEORGIAN { return "georgian"; }
+    if script == WORLD_SCRIPT_BENGALI { return "bengali"; }
+    if script == WORLD_SCRIPT_GURMUKHI { return "gurmukhi"; }
+    if script == WORLD_SCRIPT_GUJARATI { return "gujarati"; }
+    if script == WORLD_SCRIPT_TAMIL { return "tamil"; }
+    if script == WORLD_SCRIPT_TELUGU { return "telugu"; }
+    if script == WORLD_SCRIPT_KANNADA { return "kannada"; }
+    if script == WORLD_SCRIPT_MALAYALAM {
+        return "malayalam";
+    }
+    if script == WORLD_SCRIPT_SINHALA { return "sinhala"; }
+    if script == WORLD_SCRIPT_LAO { return "lao"; }
+    if script == WORLD_SCRIPT_TIBETAN { return "tibetan"; }
+    if script == WORLD_SCRIPT_MYANMAR { return "myanmar"; }
+    if script == WORLD_SCRIPT_ETHIOPIC { return "ethiopic"; }
+    if script == WORLD_SCRIPT_KHMER { return "khmer"; }
     return "other";
 }
 
@@ -165,4 +239,159 @@ fn world_sample(script: Int) -> String {
         return "مرحبًا بالعالم";
     }
     return "Hello world";
+}
+
+// ---- script runs / readiness (closure70-b) ----
+// Additional script ids are DETECTION only: coverage is
+// still whatever world_missing_cps / world_coverage_milli
+// measure against the embedded font, never assumed.
+const WORLD_SCRIPT_HEBREW: Int = 8;
+const WORLD_SCRIPT_GREEK: Int = 9;
+const WORLD_SCRIPT_CYRILLIC: Int = 10;
+const WORLD_SCRIPT_ARMENIAN: Int = 11;
+const WORLD_SCRIPT_GEORGIAN: Int = 12;
+const WORLD_SCRIPT_BENGALI: Int = 13;
+
+struct WorldRun {
+    script: Int,
+    start_cp: Int,
+    len_cp: Int
+}
+
+// Split text into maximal same-script runs (codepoint
+// indices). Whitespace attaches to the run in progress
+// (or starts an OTHER run at the head), so "مرحبا world"
+// is two runs, not three.
+fn world_runs(text: &String) -> List<WorldRun> {
+    let cps = gfx_utf8_decode(text);
+    var runs: List<WorldRun> = [];
+    var i = 0;
+    while i < cps.len() {
+        var script = world_script_of(cps[i]);
+        if cps[i] <= 32 && runs.len() > 0 {
+            script = runs[runs.len() - 1].script;
+        }
+        if runs.len() > 0
+            && runs[runs.len() - 1].script == script
+            && runs[runs.len() - 1].start_cp
+                + runs[runs.len() - 1].len_cp == i {
+            var last = runs[runs.len() - 1];
+            last.len_cp = last.len_cp + 1;
+            runs[runs.len() - 1] = last;
+        } else {
+            runs.push(WorldRun {
+                script: script, start_cp: i, len_cp: 1
+            });
+        }
+        i = i + 1;
+    }
+    return runs;
+}
+
+// Most frequent non-space script; ties keep the first
+// seen. WORLD_SCRIPT_OTHER for empty/space-only text.
+fn world_dominant_script(text: &String) -> Int {
+    let cps = gfx_utf8_decode(text);
+    var scripts: List<Int> = [];
+    var counts: List<Int> = [];
+    var i = 0;
+    while i < cps.len() {
+        if cps[i] > 32 {
+            let script = world_script_of(cps[i]);
+            var at = 0 - 1;
+            var k = 0;
+            while k < scripts.len() {
+                if scripts[k] == script { at = k; }
+                k = k + 1;
+            }
+            if at < 0 {
+                scripts.push(script);
+                counts.push(1);
+            } else {
+                counts[at] = counts[at] + 1;
+            }
+        }
+        i = i + 1;
+    }
+    var best = WORLD_SCRIPT_OTHER;
+    var best_count = 0;
+    var k = 0;
+    while k < scripts.len() {
+        if counts[k] > best_count {
+            best_count = counts[k];
+            best = scripts[k];
+        }
+        k = k + 1;
+    }
+    return best;
+}
+
+// True exactly when every non-space codepoint has a glyph
+// in the embedded font -- the ship/no-ship decision for a
+// localised string, with world_missing_cps naming the rest.
+fn world_text_ready(text: &String) -> Bool {
+    return world_missing_cps(text).len() == 0;
+}
+
+
+// ---- more detection + direction (closure71-b) ----
+// Detection only, as with the closure70-b additions:
+// whether the embedded font can DRAW these scripts is
+// still measured by world_missing_cps, never assumed
+// from detection. Direction is the layout fact an app
+// needs before choosing alignment / run order.
+const WORLD_SCRIPT_GURMUKHI: Int = 14;
+const WORLD_SCRIPT_GUJARATI: Int = 15;
+const WORLD_SCRIPT_TAMIL: Int = 16;
+const WORLD_SCRIPT_TELUGU: Int = 17;
+const WORLD_SCRIPT_KANNADA: Int = 18;
+const WORLD_SCRIPT_MALAYALAM: Int = 19;
+const WORLD_SCRIPT_SINHALA: Int = 20;
+const WORLD_SCRIPT_LAO: Int = 21;
+const WORLD_SCRIPT_TIBETAN: Int = 22;
+const WORLD_SCRIPT_MYANMAR: Int = 23;
+const WORLD_SCRIPT_ETHIOPIC: Int = 24;
+const WORLD_SCRIPT_KHMER: Int = 25;
+
+const WORLD_DIR_NEUTRAL: Int = 0;
+const WORLD_DIR_LTR: Int = 1;
+const WORLD_DIR_RTL: Int = 2;
+
+fn world_script_direction(script: Int) -> Int {
+    if script == WORLD_SCRIPT_ARABIC
+        || script == WORLD_SCRIPT_HEBREW {
+        return WORLD_DIR_RTL;
+    }
+    if script == WORLD_SCRIPT_OTHER {
+        return WORLD_DIR_NEUTRAL;
+    }
+    return WORLD_DIR_LTR;
+}
+
+// Paragraph base direction from the first strong
+// character (UAX #9 P2/P3, simplified to script level):
+// digits, punctuation and spaces are weak/neutral and
+// skipped, so "123 مرحبا" is RTL and "  hello مرحبا" LTR.
+// WORLD_DIR_NEUTRAL when no strong character exists.
+fn world_base_direction(text: &String) -> Int {
+    let cps = gfx_utf8_decode(text);
+    var i = 0;
+    while i < cps.len() {
+        let cp = cps[i];
+        let strong = (cp >= 65 && cp <= 90)
+            || (cp >= 97 && cp <= 122) || cp >= 192;
+        if strong {
+            let dir = world_script_direction(
+                world_script_of(cp));
+            if dir != WORLD_DIR_NEUTRAL {
+                return dir;
+            }
+        }
+        i = i + 1;
+    }
+    return WORLD_DIR_NEUTRAL;
+}
+
+fn world_is_rtl(text: &String) -> Bool {
+    return world_base_direction(text) == WORLD_DIR_RTL;
 }

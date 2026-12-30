@@ -1,0 +1,19 @@
+// Runnable example for std/cat1_life.yev (see docs/std/cat1_life.md).
+// Build and run: yevc run examples/std/cat1_life.yev
+// Expected stdout:
+// priority=175
+// focus=100
+// grade=A
+// quiz=90
+// bmi_category=normal
+// pace=5:00
+import "../../std/cat1_life.yev";
+fn main() -> Int {
+    println("priority=" + to_string(cat1_task_priority(5, 5, 0)));
+    println("focus=" + to_string(cat1_pomodoro_focus_minutes(4, 25)));
+    println("grade=" + cat1_grade_letter(92));
+    println("quiz=" + to_string(cat1_quiz_percent(18, 20)));
+    println("bmi_category=" + cat1_bmi_category(cat1_bmi(70.0, 1.75)));
+    println("pace=" + cat1_pace_format(cat1_pace_sec_per_km(10.0, 3000)));
+    return 0;
+}

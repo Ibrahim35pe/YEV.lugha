@@ -1,4 +1,7 @@
 // YEV cat3 game-progress library (written in YEV, group3 sweep).
+// Public name: `game_progress` (closure70-b alias; the file
+// and API keep their historical `cat3_game_progress` names for
+// compatibility -- import `std/cat3_game_progress.yev`).
 //
 // std/game.yev owns the world simulation; what a shipped game
 // still needed above it -- and what every large ecosystem ships

@@ -1,6 +1,9 @@
 # `std/cat3_mp4_probe.yev`
 
 YEV cat3 MP4 probe (written in YEV, group3 sweep).
+Public name: `mp4_probe` (closure70-b alias; the file
+and API keep their historical `cat3_mp4_probe` names for
+compatibility -- import `std/cat3_mp4_probe.yev`).
 
 std/video.yev models playback/HLS/DASH and std/video_frames
 .yev writes real MJPEG-AVI/GIF, but nothing in YEV could even
@@ -30,7 +33,66 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat3_mp4_probe.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat3_mp4_probe.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat3_mp4_probe.yev (see docs/std/cat3_mp4_probe.md).
+// Build and run: yevc run examples/std/cat3_mp4_probe.yev
+// Expected stdout:
+// ok=true
+// brand=isom
+// video_tracks=1
+// video_codec=avc1
+// bad=false
+import "../../std/cat3_mp4_probe.yev";
+fn box(tag: &String, body: &String) -> String {
+    let size = 8 + body.len();
+    var out = "";
+    out = out + byte_string(size / 16777216 % 256);
+    out = out + byte_string(size / 65536 % 256);
+    out = out + byte_string(size / 256 % 256);
+    out = out + byte_string(size % 256);
+    return out + tag.slice(0, tag.len()) + body.slice(0, body.len());
+}
+fn zeros(n: Int) -> String {
+    var out = "";
+    var i = 0;
+    while i < n {
+        out = out + byte_string(0);
+        i = i + 1;
+    }
+    return out;
+}
+fn main() -> Int {
+    // Minimal ISO-BMFF: ftyp + moov/trak/mdia(hdlr vide,
+    // minf/stbl/stsd avc1) built box by box.
+    let hdlr = box(&"hdlr", &(zeros(8) + "vide" + zeros(12)));
+    let stsd = box(&"stsd", &(zeros(12) + "avc1" + zeros(16)));
+    let stbl = box(&"stbl", &stsd);
+    let minf = box(&"minf", &stbl);
+    let mdia = box(&"mdia", &(hdlr + minf));
+    let trak = box(&"trak", &mdia);
+    let moov = box(&"moov", &trak);
+    let mp4 = box(&"ftyp", &"isom0000isom") + moov;
+    let info = cat3_mp4_probe(&mp4);
+    println("ok=" + to_string(info.ok));
+    println("brand=" + info.major_brand);
+    println("video_tracks=" + to_string(info.video_tracks));
+    println("video_codec=" + info.video_codec);
+    println("bad=" + to_string(cat3_mp4_probe(&"junk").ok));
+    return 0;
+}
+```
+
+Output:
+
+```output
+ok=true
+brand=isom
+video_tracks=1
+video_codec=avc1
+bad=false
+```
 
 ## Types
 

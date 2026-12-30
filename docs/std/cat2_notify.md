@@ -1,6 +1,9 @@
 # `std/cat2_notify.yev`
 
 cat2: notifications + background jobs (written in YEV, group2 sweep).
+Public name: `notifications` (closure70-b alias; the file
+and API keep their historical `cat2_notify` names for
+compatibility -- import `std/cat2_notify.yev`).
 Scheduling decisions only: due selection, quiet hours, de-duplication,
 retry backoff. Posting to the OS is the platform bridge's job; the
 Android permission/FGS decisions live in std/android_decisions.yev.
@@ -21,7 +24,41 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_notify.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_notify.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_notify.yev (see docs/std/cat2_notify.md).
+// Build and run: yevc run examples/std/cat2_notify.yev
+// Expected stdout:
+// due=1
+// quiet=true
+// key=true
+// job_due=true
+// backoff=1000
+import "../../std/cat2_notify.yev";
+fn main() -> Int {
+    var items: List<Cat2Notification> = [];
+    items.push(cat2_notify_new(1, &"Hi", &"body", 1000, 1, &"k1"));
+    items.push(cat2_notify_new(2, &"Later", &"body", 999999, 1, &"k2"));
+    println("due=" + to_string(cat2_notify_due_ids(&items, 2000, 12, 22, 7).len()));
+    println("quiet=" + to_string(cat2_notify_in_quiet_hours(23, 22, 7)));
+    println("key=" + to_string(cat2_notify_key_exists(&items, &"k2")));
+    let job = cat2_job_new(1, &"sync", 1000, 60000, 3, 1000);
+    println("job_due=" + to_string(cat2_job_due(&job, 2000)));
+    println("backoff=" + to_string(cat2_job_backoff_ms(&job)));
+    return 0;
+}
+```
+
+Output:
+
+```output
+due=1
+quiet=true
+key=true
+job_due=true
+backoff=1000
+```
 
 ## Types
 

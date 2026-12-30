@@ -95,7 +95,7 @@ ease_mid=0.5
 
 ## Functions
 
-173 top-level functions. Methods on the types above are documented by their declarations in `std/animation.yev` and by `yevc doc std/animation.yev`.
+174 top-level functions. Methods on the types above are documented by their declarations in `std/animation.yev` and by `yevc doc std/animation.yev`.
 
 ```text
 fn anim_clamp01(t: Float) -> Float
@@ -194,6 +194,7 @@ fn anim_cbrt(x: Float) -> Float
 fn anim_srgb_to_linear(byte: Int) -> Float
 fn anim_ln(x: Float) -> Float
 fn anim_linear_to_srgb_byte(c_in: Float) -> Int
+fn anim_oklab_component(color: Int, component: Int) -> Float
 fn anim_oklab_milli(color: Int, component: Int) -> Int
 fn anim_lerp_color_oklab(c1: Int, c2: Int, t_in: Float) -> Int
 fn anim_tween_total_ms(tw: &AnimTween) -> Int

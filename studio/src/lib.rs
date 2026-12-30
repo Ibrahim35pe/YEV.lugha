@@ -14,6 +14,7 @@ pub mod hash;
 pub mod http;
 pub mod json;
 pub mod local_registry;
+pub mod mui_preview;
 pub mod publish;
 pub mod registry;
 pub mod sign;

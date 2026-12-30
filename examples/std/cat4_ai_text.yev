@@ -1,0 +1,22 @@
+// Runnable example for std/cat4_ai_text.yev (see docs/std/cat4_ai_text.md).
+// Build and run: yevc run examples/std/cat4_ai_text.yev
+// Expected stdout:
+// hits=2
+// top_is_compiler_doc=true
+// bm25_top=1
+// tokens=2
+import "../../std/cat4_ai_text.yev";
+fn main() -> Int {
+    var docs: List<String> = [];
+    docs.push("yev language compiler native");
+    docs.push("cooking recipes kitchen food");
+    docs.push("native compiler performance language");
+    let index = cat4_text_index(&docs);
+    let hits = cat4_tfidf_search(&index, &"native compiler", 2);
+    println("hits=" + to_string(hits.len()));
+    println("top_is_compiler_doc=" + to_string(hits[0].doc != 1));
+    let bm = cat4_bm25_search(&index, &"cooking", 1);
+    println("bm25_top=" + to_string(bm[0].doc));
+    println("tokens=" + to_string(cat4_tokenize(&"المدرسة جميلة").len()));
+    return 0;
+}

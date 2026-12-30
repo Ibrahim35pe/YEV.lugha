@@ -3239,6 +3239,91 @@ yev_rt_string_slice:
     sub x1, x2, x1
     b yev_rt_string_from
 .Lslice61_boundary:
+    // closure71-a: same validity-gated boundary trap as
+    // the x86-64 runtimes. A bound that looks like it
+    // splits a character only traps when the whole
+    // string is valid UTF-8; an already-invalid string
+    // is a byte buffer (binary file/network/codec data)
+    // and slices at arbitrary byte offsets, which std
+    // parsers rely on. Valid text keeps the closure61-a
+    // trap exactly. The scan runs only on the would-trap
+    // path. x0 = String*, x1 = start, x2 = end,
+    // x3 = len, x4 = data; all preserved for make.
+    mov x5, 0
+.Lslice71_scan:
+    cmp x5, x3
+    b.hs .Lslice71_die
+    ldrb w6, [x4, x5]
+    cmp w6, 128
+    b.lo .Lslice71_ascii
+    cmp w6, 194
+    b.lo .Lslice61_make
+    cmp w6, 224
+    b.lo .Lslice71_want2
+    cmp w6, 240
+    b.lo .Lslice71_want3
+    cmp w6, 244
+    b.hi .Lslice61_make
+    mov x7, 4
+    b .Lslice71_have
+.Lslice71_want3:
+    mov x7, 3
+    b .Lslice71_have
+.Lslice71_want2:
+    mov x7, 2
+.Lslice71_have:
+    add x8, x5, x7
+    cmp x8, x3
+    b.hi .Lslice61_make
+    add x8, x5, 1
+    ldrb w8, [x4, x8]
+    cmp w8, 128
+    b.lo .Lslice61_make
+    cmp w8, 191
+    b.hi .Lslice61_make
+    cmp w6, 224
+    b.ne .Lslice71_not_e0
+    cmp w8, 160
+    b.lo .Lslice61_make
+.Lslice71_not_e0:
+    cmp w6, 237
+    b.ne .Lslice71_not_ed
+    cmp w8, 159
+    b.hi .Lslice61_make
+.Lslice71_not_ed:
+    cmp w6, 240
+    b.ne .Lslice71_not_f0
+    cmp w8, 144
+    b.lo .Lslice61_make
+.Lslice71_not_f0:
+    cmp w6, 244
+    b.ne .Lslice71_rest
+    cmp w8, 143
+    b.hi .Lslice61_make
+.Lslice71_rest:
+    cmp x7, 3
+    b.lo .Lslice71_advance
+    add x8, x5, 2
+    ldrb w8, [x4, x8]
+    cmp w8, 128
+    b.lo .Lslice61_make
+    cmp w8, 191
+    b.hi .Lslice61_make
+    cmp x7, 4
+    b.lo .Lslice71_advance
+    add x8, x5, 3
+    ldrb w8, [x4, x8]
+    cmp w8, 128
+    b.lo .Lslice61_make
+    cmp w8, 191
+    b.hi .Lslice61_make
+.Lslice71_advance:
+    add x5, x5, x7
+    b .Lslice71_scan
+.Lslice71_ascii:
+    add x5, x5, 1
+    b .Lslice71_scan
+.Lslice71_die:
     adrp x0, .Lmsg_str_boundary
     add x0, x0, :lo12:.Lmsg_str_boundary
     b yev_rt_die

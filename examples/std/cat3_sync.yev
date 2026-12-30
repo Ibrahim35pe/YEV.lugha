@@ -1,0 +1,25 @@
+// Runnable example for std/cat3_sync.yev (see docs/std/cat3_sync.md).
+// Build and run: yevc run examples/std/cat3_sync.yev
+// Expected stdout:
+// ok=true
+// uploads=1
+// unchanged=1
+// manifest=2
+import "../../std/cat3_sync.yev";
+fn main() -> Int {
+    var local: List<Cat3SyncEntry> = [];
+    local.push(cat3_sync_entry(&"a.txt", &"h2", 10, 200));
+    local.push(cat3_sync_entry(&"b.txt", &"h1", 5, 100));
+    var remote: List<Cat3SyncEntry> = [];
+    remote.push(cat3_sync_entry(&"a.txt", &"h1", 9, 100));
+    remote.push(cat3_sync_entry(&"b.txt", &"h1", 5, 100));
+    var base: List<Cat3SyncEntry> = [];
+    base.push(cat3_sync_entry(&"a.txt", &"h1", 9, 100));
+    base.push(cat3_sync_entry(&"b.txt", &"h1", 5, 100));
+    let plan = cat3_sync_plan(&local, &remote, &base);
+    println("ok=" + to_string(plan.ok));
+    println("uploads=" + to_string(cat3_sync_plan_count(&plan, CAT3_SYNC_UPLOAD)));
+    println("unchanged=" + to_string(cat3_sync_plan_count(&plan, CAT3_SYNC_UNCHANGED)));
+    println("manifest=" + to_string(cat3_sync_manifest_parse(&cat3_sync_manifest_serialize(&local)).len()));
+    return 0;
+}

@@ -1,6 +1,9 @@
 # `std/regex_closure11.yev`
 
 YEV standard library: closure batch 11 regex remainders
+Public name: `regex_byte_mode` (closure70-b alias; the file
+and API keep their historical `regex_closure11` names for
+compatibility -- import `std/regex_closure11.yev`).
 (written in YEV) -- stages 10-13.
 
 Three named remainders from docs/closure-stage10.md,

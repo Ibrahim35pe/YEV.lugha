@@ -131,7 +131,7 @@ silently.
 **162 units in `std/`, all written in YEV itself** — from TLS and QUIC to
 SQLite, JPEG, regex with full Unicode, and Arabic localization. Every unit
 has a generated reference page in [`docs/std/`](docs/std/README.md)
-(164 pages including the index and status table), 143 of them with a
+(164 pages including the index and status table), all of them with a
 runnable example in `examples/std/`, and
 [`docs/std/STATUS.md`](docs/std/STATUS.md) lists each unit's
 closure-audit status.
@@ -300,37 +300,47 @@ yevc bench src/main.yev --runs 5
 
 Honest limits are stated where they apply: per-unit status in
 [`docs/std/STATUS.md`](docs/std/STATUS.md), dated snapshots marked as
-archives, and device-only behaviour (phone codec, sensors, store
+archives (see [`docs/README.md`](docs/README.md)), and device-only behaviour (phone codec, sensors, store
 publishing) never claimed from host tests alone.
 
 ## Examples
 
-The `examples/` directory holds 295 runnable programs (152 at the root
-and 143 standard-library examples in `examples/std/`) for every part of
+The `examples/` directory holds 327 runnable programs (165 at the root
+and 162 standard-library examples in `examples/std/`) for every part of
 the language: ownership, inheritance, async and actors, contracts, macros, HTTP
 servers, TLS, SQLite, graphics scenes, an Arabic store, and a mobile app.
-The documentation check (`scripts/check_closure_docs.py`) compiles the
-examples and runs the standard-library examples in `examples/std/`,
-comparing their output.
+The documentation check (`scripts/check_closure_docs.py`, part of the
+mandatory `scripts/run_checks.py` suite) extracts every documented
+example from `docs/std/` and `docs/guide/`, compiles and runs it, and
+compares its output with the documented output; it also compiles and
+runs the root examples (with their documented arguments where an
+example takes any).
 
 ## Documentation
 
+- [`docs/README.md`](docs/README.md) — which documents are current
+  references and which are dated historical snapshots.
+- [`docs/guide/`](docs/guide/README.md) — the language guide
+  (13 chapters), every code block output-verified.
 - `docs/std/` — a generated reference page for every one of the 162
-  standard-library units (164 pages with index and status), 143 with a
+  standard-library units (164 pages with index and status), 162 with a
   runnable example; `docs/std/STATUS.md` — per-unit closure status.
-- `docs/SPEC_COVERAGE.md` — requirement-by-requirement coverage of both
-  specification documents.
-- `docs/CLOSURE_PASS.md` — component closure status, stage by stage.
 - `docs/GRAMMAR.ebnf`, `docs/YIR.md`, `docs/ABI.md` — grammar, intermediate
   representation and ABI.
-- Wave reports `docs/DEEPEN2_WAVE.md` … `docs/DEEPEN13_WAVE.md`.
+- Dated snapshots (counts describe the tree when written, see
+  `docs/README.md`): `docs/SPEC_COVERAGE.md`,
+  `docs/CLOSURE_PASS.md`, the per-batch `docs/closure*.md` reports and
+  the wave reports `docs/DEEPEN2_WAVE.md` … `docs/DEEPEN13_WAVE.md`.
 
 ## Contributing
 
 Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md)
 first: additions only (never delete existing features to simplify), every
 change verified with tests against an independent reference where one exists,
-and `cargo test` plus the `scripts/check_*.py` suite green before submitting.
+and the exact gates CI runs — `cargo fmt --all -- --check`,
+`cargo clippy --release --all-targets -j2 -- -D warnings`,
+`cargo test --release -j2` and the mandatory sequential check suite
+`python3 scripts/run_checks.py` — green before submitting.
 
 ## License
 

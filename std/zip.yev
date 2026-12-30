@@ -13,8 +13,14 @@
 // zip_build_ex and zip_parse_full (inflate with size cap +
 // CRC verify); the original zip_build/zip_parse pair remains
 // stored-only and rejects deflated entries explicitly.
-// ZIP64, encryption, data descriptors and multi-disk archives
-// are likewise rejected explicitly. Entry names are validated
+// closure72-b: zip_parse_any additionally reads ZIP64
+// (EOCD64 record/locator, 0x0001 extras) and
+// data-descriptor (streamed) archives, verifying the
+// descriptor against the central directory, and
+// zip_build_zip64 writes the forced-ZIP64 form; the
+// original zip_parse/zip_parse_full still refuse those
+// by name. Encryption and multi-disk archives are
+// rejected explicitly everywhere. Entry names are validated
 // against path traversal ("..", absolute paths, backslashes)
 // on both write and read, so extracting by name is safe.
 
@@ -565,8 +571,10 @@ fn zip_extract(archive: &ZipArchive,
 // other tools are read here -- both directions are tested
 // against Python zipfile. The original zip_parse still
 // refuses deflated entries by name; callers that want them
-// use zip_parse_full. ZIP64, encryption, data descriptors and
-// multi-disk archives are still rejected explicitly.
+// use zip_parse_full. ZIP64 and data descriptors are
+// rejected by zip_parse_full and read by zip_parse_any
+// (closure72-b, end of file); encryption and multi-disk
+// archives are rejected explicitly everywhere.
 
 import "media.yev";
 
@@ -962,4 +970,634 @@ fn zip_total_compressed_size(archive: &ZipArchive) -> Int {
         i = i + 1;
     }
     return total;
+}
+
+// ---- ZIP64 + data descriptors (closure72-b) ----
+//
+// zip_parse / zip_parse_full above keep their original
+// contract (they refuse ZIP64 and data descriptors by
+// name). zip_parse_any is the reader for archives real
+// tools actually produce at scale or by streaming:
+//   * ZIP64 end-of-central-directory record + locator,
+//     and the 0x0001 extra field resolving sentinel
+//     size / compressed size / local offset / disk fields
+//     in central headers (and local headers, where both
+//     sizes are stored);
+//   * data descriptors (flag bit 3, what Java and any
+//     non-seekable writer emit): local crc/sizes may be
+//     zero, the descriptor after the entry data -- with
+//     or without its signature, 4- or 8-byte sizes --
+//     must match the central directory exactly.
+// zip_build_zip64 writes the forced-ZIP64 form (sentinel
+// fields + extras + ZIP64 EOCD) even for small archives,
+// which is also the only form that can carry more than
+// 65535 entries. Encryption and multi-disk archives are
+// still refused by name everywhere. Values that do not
+// fit a signed 64-bit Int are refused, never wrapped.
+
+fn zip_u64le(value: Int) -> String {
+    var out = "";
+    var v = value;
+    var i = 0;
+    while i < 8 {
+        out = out + byte_string(v & 255);
+        v = v >> 8;
+        i = i + 1;
+    }
+    return out;
+}
+// -1 when out of bounds or >= 2^63 (does not fit Int).
+fn zip_read_u64(data: &String, offset: Int) -> Int {
+    if offset < 0 || offset + 8 > data.len() {
+        return 0 - 1;
+    }
+    let hi = zip_read_u32(data, offset + 4);
+    if hi >= 2147483648 {
+        return 0 - 1;
+    }
+    return zip_read_u32(data, offset) + (hi << 32);
+}
+
+struct Zip64Values {
+    ok: Bool,
+    size: Int,
+    compressed_size: Int,
+    local_offset: Int,
+    disk_start: Int
+}
+// Parse an extra-field block; when a 0x0001 field is
+// present its values are consumed in APPNOTE order for
+// exactly the sentinel fields the caller asks about.
+// ok=false on a truncated field or a missing value.
+fn zip_parse_zip64_extra(extra: &String, want_size: Bool,
+                         want_compressed: Bool,
+                         want_offset: Bool,
+                         want_disk: Bool) -> Zip64Values {
+    var out = Zip64Values {
+        ok: true, size: 0 - 1, compressed_size: 0 - 1,
+        local_offset: 0 - 1, disk_start: 0 - 1
+    };
+    var at = 0;
+    var seen = false;
+    while at + 4 <= extra.len() {
+        let id = zip_read_u16(extra, at);
+        let len = zip_read_u16(extra, at + 2);
+        if at + 4 + len > extra.len() {
+            out.ok = false;
+            return out;
+        }
+        if id == 1 {
+            seen = true;
+            var p = at + 4;
+            let end = p + len;
+            if want_size {
+                if p + 8 > end { out.ok = false; return out; }
+                out.size = zip_read_u64(extra, p);
+                if out.size < 0 { out.ok = false; return out; }
+                p = p + 8;
+            }
+            if want_compressed {
+                if p + 8 > end { out.ok = false; return out; }
+                out.compressed_size = zip_read_u64(extra, p);
+                if out.compressed_size < 0 {
+                    out.ok = false;
+                    return out;
+                }
+                p = p + 8;
+            }
+            if want_offset {
+                if p + 8 > end { out.ok = false; return out; }
+                out.local_offset = zip_read_u64(extra, p);
+                if out.local_offset < 0 {
+                    out.ok = false;
+                    return out;
+                }
+                p = p + 8;
+            }
+            if want_disk {
+                if p + 4 > end { out.ok = false; return out; }
+                out.disk_start = zip_read_u32(extra, p);
+                p = p + 4;
+            }
+        }
+        at = at + 4 + len;
+    }
+    if at != extra.len() {
+        out.ok = false;
+        return out;
+    }
+    if (want_size || want_compressed || want_offset
+            || want_disk) && !seen {
+        out.ok = false;
+    }
+    return out;
+}
+
+// True when the archive carries ZIP64 structures (a
+// locator before the EOCD or sentinel EOCD fields) or
+// any entry uses a data descriptor. False for a plain
+// archive and for input with no EOCD at all.
+fn zip_is_zip64_or_streamed(data: &String) -> Bool {
+    if data.len() < 22 { return false; }
+    var eocd = 0 - 1;
+    var scan_floor = data.len() - 22 - 65535;
+    if scan_floor < 0 { scan_floor = 0; }
+    var pos = data.len() - 22;
+    while pos >= scan_floor && eocd < 0 {
+        if zip_read_u32(data, pos) == 101010256
+            && pos + 22 + zip_read_u16(data, pos + 20)
+                == data.len() {
+            eocd = pos;
+        }
+        pos = pos - 1;
+    }
+    if eocd < 0 { return false; }
+    if zip_read_u16(data, eocd + 8) == 65535
+        || zip_read_u16(data, eocd + 10) == 65535
+        || zip_read_u32(data, eocd + 12) == 4294967295
+        || zip_read_u32(data, eocd + 16) == 4294967295 {
+        return true;
+    }
+    if eocd >= 20
+        && zip_read_u32(data, eocd - 20) == 117853008 {
+        return true;
+    }
+    // Entry-level ZIP64 / descriptors: scan central
+    // headers via the plain EOCD geometry.
+    let count = zip_read_u16(data, eocd + 10);
+    var cursor = zip_read_u32(data, eocd + 16);
+    var i = 0;
+    while i < count {
+        if cursor + 46 > eocd
+            || zip_read_u32(data, cursor) != 33639248 {
+            return false;
+        }
+        if (zip_read_u16(data, cursor + 8) & 8) != 0
+            || zip_read_u16(data, cursor + 6) >= 45
+            || zip_read_u32(data, cursor + 20)
+                == 4294967295
+            || zip_read_u32(data, cursor + 24)
+                == 4294967295
+            || zip_read_u32(data, cursor + 42)
+                == 4294967295 {
+            return true;
+        }
+        cursor = cursor + 46
+            + zip_read_u16(data, cursor + 28)
+            + zip_read_u16(data, cursor + 30)
+            + zip_read_u16(data, cursor + 32);
+        i = i + 1;
+    }
+    return false;
+}
+
+// Parse and verify stored/deflated entries including
+// ZIP64 and data-descriptor archives (see above).
+// Everything zip_parse_full verifies is verified here
+// too: names, duplicates, local/central agreement,
+// descriptor agreement, size and CRC-32.
+fn zip_parse_any(data: &String) -> ZipArchive {
+    if data.len() < 22 {
+        return zip_archive_error(
+            &"shorter than an empty zip archive");
+    }
+    var eocd = 0 - 1;
+    var scan_floor = data.len() - 22 - 65535;
+    if scan_floor < 0 { scan_floor = 0; }
+    var pos = data.len() - 22;
+    while pos >= scan_floor && eocd < 0 {
+        if zip_read_u32(data, pos) == 101010256
+            && pos + 22 + zip_read_u16(data, pos + 20)
+                == data.len() {
+            eocd = pos;
+        }
+        pos = pos - 1;
+    }
+    if eocd < 0 {
+        return zip_archive_error(
+            &"no end-of-central-directory record");
+    }
+    var disk = zip_read_u16(data, eocd + 4);
+    var cd_disk = zip_read_u16(data, eocd + 6);
+    var count_disk = zip_read_u16(data, eocd + 8);
+    var count = zip_read_u16(data, eocd + 10);
+    var cd_size = zip_read_u32(data, eocd + 12);
+    var cd_offset = zip_read_u32(data, eocd + 16);
+    let comment_len = zip_read_u16(data, eocd + 20);
+    var cd_end = eocd;
+    let has_locator = eocd >= 20
+        && zip_read_u32(data, eocd - 20) == 117853008;
+    let sentinel_eocd = count == 65535
+        || count_disk == 65535
+        || cd_size == 4294967295
+        || cd_offset == 4294967295;
+    if has_locator || sentinel_eocd {
+        if !has_locator {
+            return zip_archive_error(
+                &"zip64 end record locator missing");
+        }
+        let locator = eocd - 20;
+        let eocd64_disk = zip_read_u32(data, locator + 4);
+        let eocd64_at = zip_read_u64(data, locator + 8);
+        let total_disks = zip_read_u32(data, locator + 16);
+        if eocd64_disk != 0 || total_disks > 1 {
+            return zip_archive_error(
+                &"multi-disk archives not supported");
+        }
+        if eocd64_at < 0 || eocd64_at + 56 > locator
+            || zip_read_u32(data, eocd64_at) != 101075792 {
+            return zip_archive_error(
+                &"bad zip64 end-of-central-directory record");
+        }
+        let record_size = zip_read_u64(data, eocd64_at + 4);
+        if record_size < 44
+            || eocd64_at + 12 + record_size != locator {
+            return zip_archive_error(
+                &"zip64 end record does not end where the locator begins");
+        }
+        disk = zip_read_u32(data, eocd64_at + 16);
+        cd_disk = zip_read_u32(data, eocd64_at + 20);
+        count_disk = zip_read_u64(data, eocd64_at + 24);
+        count = zip_read_u64(data, eocd64_at + 32);
+        cd_size = zip_read_u64(data, eocd64_at + 40);
+        cd_offset = zip_read_u64(data, eocd64_at + 48);
+        if count < 0 || count_disk < 0 || cd_size < 0
+            || cd_offset < 0 {
+            return zip_archive_error(
+                &"zip64 end record value does not fit Int");
+        }
+        cd_end = eocd64_at;
+    }
+    if disk != 0 || cd_disk != 0 || count_disk != count {
+        return zip_archive_error(
+            &"multi-disk archives not supported");
+    }
+    if cd_offset > cd_end || cd_size != cd_end - cd_offset {
+        return zip_archive_error(
+            &"central directory does not end where the end record begins");
+    }
+    let comment = data.slice(eocd + 22,
+        eocd + 22 + comment_len);
+    var entries: List<ZipEntryInfo> = [];
+    var cursor = cd_offset;
+    var i = 0;
+    while i < count {
+        if cursor + 46 > cd_end
+            || zip_read_u32(data, cursor) != 33639248 {
+            return zip_archive_error(
+                &"bad central directory entry");
+        }
+        let flags = zip_read_u16(data, cursor + 8);
+        let method = zip_read_u16(data, cursor + 10);
+        let mod_time = zip_read_u16(data, cursor + 12);
+        let mod_date = zip_read_u16(data, cursor + 14);
+        let crc = zip_read_u32(data, cursor + 16);
+        var compressed_size = zip_read_u32(data, cursor + 20);
+        var size = zip_read_u32(data, cursor + 24);
+        let name_len = zip_read_u16(data, cursor + 28);
+        let extra_len = zip_read_u16(data, cursor + 30);
+        let entry_comment_len = zip_read_u16(
+            data, cursor + 32);
+        var disk_start = zip_read_u16(data, cursor + 34);
+        var local_offset = zip_read_u32(data, cursor + 42);
+        let version_needed = zip_read_u16(data, cursor + 6);
+        let record_len = 46 + name_len + extra_len
+            + entry_comment_len;
+        if cursor + record_len > cd_end {
+            return zip_archive_error(
+                &"central directory entry overruns directory");
+        }
+        let name = data.slice(cursor + 46,
+            cursor + 46 + name_len);
+        if !zip_validate_entry_name(&name) {
+            return zip_archive_error(
+                &("unsafe entry name: " + name));
+        }
+        var dup_j = 0;
+        while dup_j < entries.len() {
+            if &entries[dup_j].name == &name {
+                return zip_archive_error(
+                    &("duplicate entry name: " + name));
+            }
+            dup_j = dup_j + 1;
+        }
+        let extra = data.slice(cursor + 46 + name_len,
+            cursor + 46 + name_len + extra_len);
+        let want_size = size == 4294967295;
+        let want_compressed =
+            compressed_size == 4294967295;
+        let want_offset = local_offset == 4294967295;
+        let want_disk = disk_start == 65535;
+        let z64 = zip_parse_zip64_extra(&extra, want_size,
+            want_compressed, want_offset, want_disk);
+        if !z64.ok {
+            return zip_archive_error(
+                &("bad zip64 extra field for entry: "
+                    + name));
+        }
+        if want_size { size = z64.size; }
+        if want_compressed {
+            compressed_size = z64.compressed_size;
+        }
+        if want_offset { local_offset = z64.local_offset; }
+        if want_disk { disk_start = z64.disk_start; }
+        let entry_zip64 = want_size || want_compressed
+            || want_offset || version_needed >= 45;
+        if zip_is_directory_name(&name) && size > 0 {
+            return zip_archive_error(
+                &("directory entry carries data: " + name));
+        }
+        if disk_start != 0 {
+            return zip_archive_error(
+                &"multi-disk archives not supported");
+        }
+        if (flags & 1) != 0 {
+            return zip_archive_error(
+                &("encrypted entry not supported: " + name));
+        }
+        if method != ZIP_METHOD_STORED
+            && method != ZIP_METHOD_DEFLATE {
+            return zip_archive_error(
+                &("unsupported compression method "
+                    + to_string(method)
+                    + " for entry: " + name));
+        }
+        if method == ZIP_METHOD_STORED
+            && compressed_size != size {
+            return zip_archive_error(
+                &("stored entry size mismatch: " + name));
+        }
+        if local_offset < 0 || local_offset + 30 > cd_offset
+            || zip_read_u32(data, local_offset)
+                != 67324752 {
+            return zip_archive_error(
+                &("bad local header for entry: " + name));
+        }
+        let local_flags = zip_read_u16(
+            data, local_offset + 6);
+        let local_method = zip_read_u16(
+            data, local_offset + 8);
+        if local_method != method {
+            return zip_archive_error(
+                &("local and central methods differ: "
+                    + name));
+        }
+        if (local_flags & 1) != 0 {
+            return zip_archive_error(
+                &("encrypted entry not supported: " + name));
+        }
+        if (local_flags & 8) != (flags & 8) {
+            return zip_archive_error(
+                &("local and central data-descriptor "
+                    + "flags differ: " + name));
+        }
+        let local_name_len = zip_read_u16(
+            data, local_offset + 26);
+        let local_extra_len = zip_read_u16(
+            data, local_offset + 28);
+        let data_start = local_offset + 30
+            + local_name_len + local_extra_len;
+        if data_start > cd_offset
+            || compressed_size > cd_offset - data_start {
+            return zip_archive_error(
+                &("entry data overruns archive: " + name));
+        }
+        let local_name = data.slice(local_offset + 30,
+            local_offset + 30 + local_name_len);
+        if &local_name != &name {
+            return zip_archive_error(
+                &("local and central names differ: "
+                    + name));
+        }
+        // Local sizes: sentinel fields resolve through the
+        // local zip64 extra (both sizes, in order); with a
+        // data descriptor they may be zero placeholders.
+        let local_csize = zip_read_u32(
+            data, local_offset + 18);
+        let local_size = zip_read_u32(
+            data, local_offset + 22);
+        if local_size == 4294967295
+            || local_csize == 4294967295 {
+            let local_extra = data.slice(
+                local_offset + 30 + local_name_len,
+                data_start);
+            let lz = zip_parse_zip64_extra(&local_extra,
+                true, true, false, false);
+            if !lz.ok {
+                return zip_archive_error(
+                    &("bad local zip64 extra field for "
+                        + "entry: " + name));
+            }
+            if (flags & 8) == 0
+                && (lz.size != size
+                    || lz.compressed_size
+                        != compressed_size) {
+                return zip_archive_error(
+                    &("local and central sizes differ: "
+                        + name));
+            }
+        } else if (flags & 8) == 0
+            && (local_size != size
+                || local_csize != compressed_size) {
+            return zip_archive_error(
+                &("local and central sizes differ: "
+                    + name));
+        }
+        let raw = data.slice(data_start,
+            data_start + compressed_size);
+        var content = "";
+        if method == ZIP_METHOD_STORED {
+            content = raw.slice(0, raw.len());
+        } else {
+            match media_inflate_limited(&raw, size) {
+                Some(inflated) => {
+                    content = inflated.slice(
+                        0, inflated.len());
+                },
+                None => {
+                    return zip_archive_error(
+                        &("deflate stream invalid or "
+                            + "larger than declared size "
+                            + "for entry: " + name));
+                },
+            };
+        }
+        if content.len() != size {
+            return zip_archive_error(
+                &("entry size mismatch: " + name));
+        }
+        if crc32(&content) != crc {
+            return zip_archive_error(
+                &("crc-32 mismatch for entry: " + name));
+        }
+        if (flags & 8) != 0 {
+            // Descriptor right after the data must agree
+            // with the central directory. Signature is
+            // optional; sizes are 8 bytes for ZIP64
+            // entries, 4 otherwise -- accept the width
+            // that matches exactly, refuse anything else.
+            var at = data_start + compressed_size;
+            if at + 4 <= cd_offset
+                && zip_read_u32(data, at) == 134695760 {
+                at = at + 4;
+            }
+            var descriptor_ok = false;
+            var width_try = 0;
+            while width_try < 2 && !descriptor_ok {
+                let width = if (width_try == 0)
+                        == entry_zip64 { 8 } else { 4 };
+                if at + 4 + width + width <= cd_offset
+                    && zip_read_u32(data, at) == crc {
+                    var d_csize = 0 - 1;
+                    var d_size = 0 - 1;
+                    if width == 8 {
+                        d_csize = zip_read_u64(data, at + 4);
+                        d_size = zip_read_u64(
+                            data, at + 12);
+                    } else {
+                        d_csize = zip_read_u32(data, at + 4);
+                        d_size = zip_read_u32(data, at + 8);
+                    }
+                    if d_csize == compressed_size
+                        && d_size == size {
+                        descriptor_ok = true;
+                    }
+                }
+                width_try = width_try + 1;
+            }
+            if !descriptor_ok {
+                return zip_archive_error(
+                    &("data descriptor does not match "
+                        + "central directory for entry: "
+                        + name));
+            }
+        }
+        entries.push(ZipEntryInfo {
+            name: name.slice(0, name.len()), method: method,
+            crc: crc, size: size,
+            compressed_size: compressed_size,
+            local_offset: local_offset, mod_time: mod_time,
+            mod_date: mod_date,
+            is_directory: zip_is_directory_name(&name),
+            data: content
+        });
+        cursor = cursor + record_len;
+        i = i + 1;
+    }
+    if cursor != cd_end {
+        return zip_archive_error(
+            &"central directory has trailing bytes");
+    }
+    return ZipArchive {
+        ok: true, error: "", entries: entries,
+        comment: comment
+    };
+}
+
+// Build the forced-ZIP64 form: every entry carries
+// sentinel size/offset fields with 0x0001 extras,
+// version 45, and the archive ends with a ZIP64 EOCD
+// record + locator + sentinel EOCD. Other tools
+// (Python zipfile) read it; zip_parse_any reads it.
+// This is also the builder for more than 65535 entries.
+// "" on the same invalid inputs as zip_build_ex.
+fn zip_build_zip64(entries: &List<ZipEntryEx>,
+                   mod_time: Int, mod_date: Int,
+                   comment: &String) -> String {
+    if comment.len() > 65535 {
+        return "";
+    }
+    if mod_time < 0 || mod_time > 65535 || mod_date < 0
+        || mod_date > 65535 {
+        return "";
+    }
+    var local_pieces: List<String> = [];
+    var central_pieces: List<String> = [];
+    var offset = 0;
+    var i = 0;
+    while i < entries.len() {
+        let name = entries[i].name.slice(
+            0, entries[i].name.len());
+        let data = entries[i].data.slice(
+            0, entries[i].data.len());
+        let method = entries[i].method;
+        if !zip_validate_entry_name(&name) {
+            return "";
+        }
+        if method != ZIP_METHOD_STORED
+            && method != ZIP_METHOD_DEFLATE {
+            return "";
+        }
+        if zip_is_directory_name(&name)
+            && (data.len() > 0
+                || method != ZIP_METHOD_STORED) {
+            return "";
+        }
+        var j = 0;
+        while j < i {
+            if &entries[j].name == &name {
+                return "";
+            }
+            j = j + 1;
+        }
+        let crc = crc32(&data);
+        var stored_data = data.slice(0, data.len());
+        if method == ZIP_METHOD_DEFLATE {
+            stored_data = media_deflate_compress(&data);
+        }
+        let flags = if zip_name_is_ascii(&name) { 0 }
+                    else { 2048 };
+        let local_extra = zip_u16le(1) + zip_u16le(16)
+            + zip_u64le(data.len())
+            + zip_u64le(stored_data.len());
+        let local = zip_u32le(67324752)
+            + zip_u16le(45) + zip_u16le(flags)
+            + zip_u16le(method)
+            + zip_u16le(mod_time) + zip_u16le(mod_date)
+            + zip_u32le(crc) + zip_u32le(4294967295)
+            + zip_u32le(4294967295)
+            + zip_u16le(name.len())
+            + zip_u16le(local_extra.len())
+            + name + local_extra + stored_data;
+        local_pieces.push(local.slice(0, local.len()));
+        let central_extra = zip_u16le(1) + zip_u16le(24)
+            + zip_u64le(data.len())
+            + zip_u64le(stored_data.len())
+            + zip_u64le(offset);
+        let central = zip_u32le(33639248)
+            + zip_u16le(45) + zip_u16le(45)
+            + zip_u16le(flags) + zip_u16le(method)
+            + zip_u16le(mod_time) + zip_u16le(mod_date)
+            + zip_u32le(crc) + zip_u32le(4294967295)
+            + zip_u32le(4294967295)
+            + zip_u16le(name.len())
+            + zip_u16le(central_extra.len())
+            + zip_u16le(0) + zip_u16le(0) + zip_u16le(0)
+            + zip_u32le(0) + zip_u32le(4294967295)
+            + name + central_extra;
+        central_pieces.push(central.slice(0, central.len()));
+        offset = offset + local.len();
+        i = i + 1;
+    }
+    let locals = zip_join_pieces(&local_pieces);
+    let centrals = zip_join_pieces(&central_pieces);
+    let eocd64 = zip_u32le(101075792)
+        + zip_u64le(44)
+        + zip_u16le(45) + zip_u16le(45)
+        + zip_u32le(0) + zip_u32le(0)
+        + zip_u64le(entries.len())
+        + zip_u64le(entries.len())
+        + zip_u64le(centrals.len())
+        + zip_u64le(locals.len());
+    let locator = zip_u32le(117853008)
+        + zip_u32le(0)
+        + zip_u64le(locals.len() + centrals.len())
+        + zip_u32le(1);
+    let eocd = zip_u32le(101010256)
+        + zip_u16le(0) + zip_u16le(0)
+        + zip_u16le(65535) + zip_u16le(65535)
+        + zip_u32le(4294967295) + zip_u32le(4294967295)
+        + zip_u16le(comment.len())
+        + comment.slice(0, comment.len());
+    return locals + centrals + eocd64 + locator + eocd;
 }

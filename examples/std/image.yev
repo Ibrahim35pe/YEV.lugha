@@ -4,7 +4,18 @@
 // sniff=png
 // roundtrip=32x24
 // thumb=16x16
+// qoi_sniff=qoi
+// qoi_roundtrip=32x24
+// webp_sniff=webp
+// ext=jpeg
 // brightness_milli=501
+// tga_sniff=tga
+// tga_roundtrip=32x24
+// heic_sniff=heic
+// avif_sniff=avif
+// pnm_sniff=pnm
+// pam_roundtrip=32x24
+// pgm_sniff=pnm
 import "../../std/image.yev";
 
 fn main() -> Int {
@@ -19,8 +30,49 @@ fn main() -> Int {
     let thumb = img_thumbnail_square(&pattern, 16);
     println("thumb=" + to_string(thumb.w) + "x"
         + to_string(thumb.h));
+    let qoi = img_encode(&pattern, IMG_FORMAT_QOI, 0);
+    println("qoi_sniff=" + img_format_name(img_sniff(&qoi)));
+    match img_decode(&qoi) {
+        Some(back) => println("qoi_roundtrip="
+            + to_string(back.w) + "x" + to_string(back.h)),
+        None => println("qoi_roundtrip=failed"),
+    };
+    println("webp_sniff=" + img_format_name(img_sniff(
+        &"RIFFxxxxWEBPVP8 ")));
+    println("ext=" + img_format_name(
+        img_format_from_extension(&".JPG")));
     var gray = gfx_canvas_new(4, 4, gfx_rgb(128, 128, 128));
     println("brightness_milli="
         + to_string(img_brightness_milli(&gray)));
+    let tga = img_encode(&pattern, IMG_FORMAT_TGA, 0);
+    println("tga_sniff=" + img_format_name(img_sniff(&tga)));
+    match img_decode(&tga) {
+        Some(back) => println("tga_roundtrip="
+            + to_string(back.w) + "x" + to_string(back.h)),
+        None => println("tga_roundtrip=failed"),
+    };
+    let heic = byte_string(0) + byte_string(0)
+        + byte_string(0) + byte_string(24)
+        + "ftypheic" + byte_string(0) + byte_string(0)
+        + byte_string(0) + byte_string(0) + "mif1heic";
+    println("heic_sniff=" + img_format_name(
+        img_sniff(&heic)));
+    let avif = byte_string(0) + byte_string(0)
+        + byte_string(0) + byte_string(24)
+        + "ftypavif" + byte_string(0) + byte_string(0)
+        + byte_string(0) + byte_string(0) + "avifmif1";
+    println("avif_sniff=" + img_format_name(
+        img_sniff(&avif)));
+    let pam = img_encode(&pattern, IMG_FORMAT_PNM, 0);
+    println("pnm_sniff=" + img_format_name(
+        img_sniff(&pam)));
+    match img_decode(&pam) {
+        Some(back) => println("pam_roundtrip="
+            + to_string(back.w) + "x"
+            + to_string(back.h)),
+        None => println("pam_roundtrip=failed"),
+    };
+    println("pgm_sniff=" + img_format_name(img_sniff(
+        &img_pgm_encode(&pattern))));
     return 0;
 }

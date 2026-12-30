@@ -1,0 +1,22 @@
+// Runnable example for std/cat3_playlist.yev (see docs/std/cat3_playlist.md).
+// Build and run: yevc run examples/std/cat3_playlist.yev
+// Expected stdout:
+// count=2
+// total_ms=380000
+// current=One
+// next=Two
+// m3u_roundtrip=2
+import "../../std/cat3_playlist.yev";
+fn main() -> Int {
+    var pl = cat3_playlist_new();
+    let _a = cat3_playlist_add(&mut pl, &"One", &"one.mp3", 180000);
+    let _b = cat3_playlist_add(&mut pl, &"Two", &"two.mp3", 200000);
+    println("count=" + to_string(cat3_playlist_count(&pl)));
+    println("total_ms=" + to_string(cat3_playlist_total_ms(&pl)));
+    println("current=" + cat3_playlist_current_title(&pl));
+    let _n = cat3_playlist_next(&mut pl);
+    println("next=" + cat3_playlist_current_title(&pl));
+    let back = cat3_playlist_from_m3u(&cat3_playlist_to_m3u(&pl));
+    println("m3u_roundtrip=" + to_string(cat3_playlist_count(&back)));
+    return 0;
+}

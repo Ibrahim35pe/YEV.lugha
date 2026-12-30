@@ -1064,6 +1064,39 @@ fn resource_extract_all(bundle: &ResourceBundle,
 // images/fonts/audio is the media/graphics engines' work;
 // selecting and budgeting the right bytes is this layer's.
 
+// Byte-wise match of `text` at byte offset `at`, and
+// byte-range copy. Slicing data to compare magic
+// bytes traps when the window splits a character of
+// valid (e.g. Arabic) text being sniffed, and a
+// streamed byte range may cut inside a character.
+fn resource_bytes_at(data: &String, at: Int,
+                      text: &String) -> Bool {
+    if at < 0 || at + text.len() > data.len() {
+        return false;
+    }
+    var i = 0;
+    while i < text.len() {
+        if data.byte_at(at + i) != text.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+fn resource_byte_slice(data: &String, start: Int,
+                        end: Int) -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    var pieces: List<String> = [];
+    var i = lo;
+    while i < hi {
+        pieces.push(byte_string(data.byte_at(i)));
+        i = i + 1;
+    }
+    return resource_join_pieces(pieces);
+}
 fn resource_starts_bytes(data: &String,
                          magic: &List<Int>) -> Bool {
     if data.len() < magic.len() {
@@ -1081,7 +1114,7 @@ fn resource_starts_bytes(data: &String,
 fn resource_contains_svg(data: &String) -> Bool {
     var i = 0;
     while i + 4 <= data.len() && i < 512 {
-        if data.slice(i, i + 4) == "<svg" {
+        if resource_bytes_at(data, i, &"<svg") {
             return true;
         }
         i = i + 1;
@@ -1105,12 +1138,12 @@ fn resource_detect_kind(data: &String) -> String {
     }
     if data.len() >= 12
         && resource_starts_bytes(data, &[82, 73, 70, 70])
-        && data.slice(8, 12) == "WEBP" {
+        && resource_bytes_at(data, 8, &"WEBP") {
         return "image/webp";
     }
     if data.len() >= 12
         && resource_starts_bytes(data, &[82, 73, 70, 70])
-        && data.slice(8, 12) == "WAVE" {
+        && resource_bytes_at(data, 8, &"WAVE") {
         return "audio/wav";
     }
     if resource_starts_bytes(data, &[73, 68, 51])
@@ -1144,10 +1177,11 @@ fn resource_detect_kind(data: &String) -> String {
     if resource_starts_bytes(data, &[0, 0, 1, 0]) {
         return "image/x-icon";
     }
-    if data.len() >= 12 && data.slice(4, 8) == "ftyp" {
+    if data.len() >= 12
+        && resource_bytes_at(data, 4, &"ftyp") {
         // ISO-BMFF brand: AVIF/HEIC stills and MP4/MOV video
         // (what phone cameras actually write) were "binary".
-        let brand = data.slice(8, 12);
+        let brand = resource_byte_slice(data, 8, 12);
         if brand == "avif" || brand == "avis" {
             return "image/avif";
         }
@@ -1222,7 +1256,7 @@ fn resource_detect_kind(data: &String) -> String {
         // an XML prolog/comment/doctype followed by <svg in
         // the first 512 bytes.
         if j < data.len()
-            && (data.slice(j, j + 4) == "<svg"
+            && (resource_bytes_at(data, j, &"<svg")
             || (data.byte_at(j) == 60
                 && resource_contains_svg(data))) {
             return "image/svg+xml";
@@ -2221,7 +2255,7 @@ fn resource_stream_open_chunked(path: &String, chunk_bytes: Int) -> ResourceStre
                             continue;
                         }
                     }
-                    header += piece.slice(i, i + 1);
+                    header += byte_string(piece.byte_at(i));
                     if header.len() > 65536 {
                         return resource_stream_bad(path, &"bundle header line too long");
                     }
@@ -2407,7 +2441,8 @@ fn resource_stream_get_range(stream: &ResourceStream, name: &String, offset: Int
             if skip + want > data.len() {
                 return Option::None;
             }
-            return Option::Some(data.slice(skip, skip + want));
+            return Option::Some(resource_byte_slice(
+                &data, skip, skip + want));
         },
         None => {
             return Option::None;

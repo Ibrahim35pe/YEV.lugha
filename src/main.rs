@@ -13605,8 +13605,7 @@ fn run_test_binary(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn()
-        .map_err(|e| e.to_string())?;
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
         match child.try_wait() {
@@ -16140,8 +16139,7 @@ fn run_timed(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn()
-        .map_err(|e| e.to_string())?;
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
     let deadline = start + std::time::Duration::from_millis(timeout_ms);
     loop {
         match child.try_wait() {

@@ -72,7 +72,7 @@ repeat=ababab
 
 ## Functions
 
-201 top-level functions. Methods on the types above are documented by their declarations in `std/text.yev` and by `yevc doc std/text.yev`.
+226 top-level functions. Methods on the types above are documented by their declarations in `std/text.yev` and by `yevc doc std/text.yev`.
 
 ```text
 fn text_join_pieces(parts: List<String>) -> String
@@ -86,6 +86,7 @@ fn count_byte(s: &String, b: Int) -> Int
 fn text_is_space(b: Int) -> Bool
 fn text_decode_codepoint(s: &String, at: Int) -> (Int, Int)
 fn text_encode_codepoint(cp: Int) -> String
+fn text_safe_byte_slice(s: &String, start: Int, end: Int) -> String
 fn text_is_unicode_space(cp: Int) -> Bool
 fn trim_start(s: &String) -> String
 fn trim_end(s: &String) -> String
@@ -276,4 +277,28 @@ fn text_collation_locale_primary(locale: &String) -> String
 fn text_collation_tailored(text: &String, locale: &String) -> String
 fn text_collation_key_locale(text: &String, strength: Int, locale: &String) -> String
 fn text_collate_compare_locale(a: &String, b: &String, strength: Int, locale: &String) -> Int
+fn text_char_count(s: &String) -> Int
+fn text_is_valid_utf8(s: &String) -> Bool
+fn text_chars(s: &String) -> List<Char>
+fn text_char_at(s: &String, i: Int) -> Option<Char>
+fn text_first_char(s: &String) -> Option<Char>
+fn text_last_char(s: &String) -> Option<Char>
+fn text_slice_chars(s: &String, start: Int, end: Int) -> String
+fn text_reverse_chars(s: &String) -> String
+fn text_char_offsets(s: &String) -> List<Int>
+fn text_is_alef(cp: Int) -> Bool
+fn text_is_arabic_transparent(cp: Int) -> Bool
+fn text_cluster_boundaries(s: &String) -> List<Int>
+fn text_clusters(s: &String) -> List<String>
+fn text_cluster_count(s: &String) -> Int
+fn text_cluster_at(s: &String, i: Int) -> Option<String>
+fn text_first_cluster(s: &String) -> Option<String>
+fn text_last_cluster(s: &String) -> Option<String>
+fn text_norm_slice_index(v: Int, total: Int) -> Int
+fn text_slice_clusters(s: &String, start: Int, end: Int) -> String
+fn text_reverse_clusters(s: &String) -> String
+fn text_byte_offset_of_cluster(s: &String, i: Int) -> Int
+fn text_cluster_index_of_byte(s: &String, at: Int) -> Int
+fn text_first_grapheme(s: &String) -> Option<String>
+fn text_last_grapheme(s: &String) -> Option<String>
 ```

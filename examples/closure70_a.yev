@@ -1,0 +1,90 @@
+// Closure batch 70 track A outside trial: the self-host
+// scope forms the compiler header used to list as
+// unsupported, in one program -- proc_run, Array<T, N>,
+// dyn Trait with an associated-type binding and an
+// upcast, associated types, Int128/Float16, and an RAII
+// destructor. Runs identically under Stage 0 and the
+// self-host compiler (scripts/check_closure70_a.py),
+// including under the gen-2 fixed-point compiler.
+trait Named {
+    fn name(self: &Self) -> String;
+}
+
+trait SizedNamed: Named {
+    fn size(self: &Self) -> Int;
+    fn describe(self: &Self) -> String;
+}
+
+trait Iter {
+    type Item;
+    fn next(self: &mut Self) -> Option<Self::Item>;
+}
+
+struct Counter {
+    n: Int,
+}
+
+impl Named for Counter {
+    fn name(self: &Self) -> String {
+        return "counter";
+    }
+}
+
+impl SizedNamed for Counter {
+    fn size(self: &Self) -> Int {
+        return self.n;
+    }
+    fn describe(self: &Self) -> String {
+        return "a counter";
+    }
+}
+
+impl Iter for Counter {
+    type Item = Int;
+    fn next(self: &mut Self) -> Option<Int> {
+        self.n += 1;
+        return Option::Some(self.n);
+    }
+}
+
+struct Res {
+    n: Int,
+}
+
+impl Res {
+    fn drop(self: &mut Self) -> Unit {
+        println(self.n);
+    }
+}
+
+fn main() -> Int {
+    match proc_run(["/bin/echo", "yev70"], &"", 0,
+                   &"", []) {
+        Ok(parts) => {
+            print(parts[0]);
+            println("exit=" + &parts[2]);
+        },
+        Err(errno) => {
+            println("err=" + &to_string(errno));
+        },
+    };
+    let a: Array<Int, 3> = [10, 20, 12];
+    println(a[0] + a[1] + a[2]);
+    let d: dyn SizedNamed = Counter { n: 7 };
+    println(d.describe());
+    let named: dyn Named = d;
+    println(named.name());
+    var it: dyn Iter<Item = Int> = Counter { n: 41 };
+    println(match it.next() {
+        Some(v) => v,
+        None => 0,
+    });
+    println(toInt128(1e9 * 1e9) + 1i128);
+    println(toFloat16(2.5) * 2.0f16);
+    {
+        let r = Res { n: 99 };
+        println(r.n - 1);
+    };
+    println("done");
+    return 0;
+}

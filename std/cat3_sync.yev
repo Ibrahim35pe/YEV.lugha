@@ -1,4 +1,7 @@
 // YEV cat3 file-sync planner (written in YEV, group3 sweep).
+// Public name: `file_sync` (closure70-b alias; the file
+// and API keep their historical `cat3_sync` names for
+// compatibility -- import `std/cat3_sync.yev`).
 //
 // std/files_share.yev models a sandbox/share sheet and
 // std/cloud.yev moves bytes over HTTP/S3, but nothing decided

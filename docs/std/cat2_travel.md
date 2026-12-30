@@ -1,6 +1,9 @@
 # `std/cat2_travel.yev`
 
 cat2: travel domain library (written in YEV, category sweep group2).
+Public name: `travel` (closure70-b alias; the file
+and API keep their historical `cat2_travel` names for
+compatibility -- import `std/cat2_travel.yev`).
 Itinerary legs, connections, budget, currency conversion, check-in
 window. Money is integer cents; times are epoch milliseconds.
 No network here: callers fetch rates/schedules via std/api_client.
@@ -21,7 +24,40 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_travel.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_travel.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_travel.yev (see docs/std/cat2_travel.md).
+// Build and run: yevc run examples/std/cat2_travel.yev
+// Expected stdout:
+// valid=true
+// layover=120
+// connection=true
+// total_cents=50000
+// cheapest=0
+import "../../std/cat2_travel.yev";
+fn main() -> Int {
+    var legs: List<Cat2Leg> = [];
+    legs.push(cat2_travel_leg_new(&"CAI", &"DXB", 0, 14400000, 20000, &"USD"));
+    legs.push(cat2_travel_leg_new(&"DXB", &"SIN", 21600000, 50400000, 30000, &"USD"));
+    println("valid=" + to_string(cat2_travel_leg_valid(&legs[0])));
+    println("layover=" + to_string(cat2_travel_layover_minutes(&legs[0], &legs[1])));
+    println("connection=" + to_string(cat2_travel_connection_ok(&legs[0], &legs[1], 60)));
+    println("total_cents=" + to_string(cat2_travel_total_cents(&legs, &"USD")));
+    println("cheapest=" + to_string(cat2_travel_cheapest_index(&legs)));
+    return 0;
+}
+```
+
+Output:
+
+```output
+valid=true
+layover=120
+connection=true
+total_cents=50000
+cheapest=0
+```
 
 ## Types
 

@@ -1,6 +1,9 @@
 # `std/cat3_sync.yev`
 
 YEV cat3 file-sync planner (written in YEV, group3 sweep).
+Public name: `file_sync` (closure70-b alias; the file
+and API keep their historical `cat3_sync` names for
+compatibility -- import `std/cat3_sync.yev`).
 
 std/files_share.yev models a sandbox/share sheet and
 std/cloud.yev moves bytes over HTTP/S3, but nothing decided
@@ -31,7 +34,44 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat3_sync.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat3_sync.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat3_sync.yev (see docs/std/cat3_sync.md).
+// Build and run: yevc run examples/std/cat3_sync.yev
+// Expected stdout:
+// ok=true
+// uploads=1
+// unchanged=1
+// manifest=2
+import "../../std/cat3_sync.yev";
+fn main() -> Int {
+    var local: List<Cat3SyncEntry> = [];
+    local.push(cat3_sync_entry(&"a.txt", &"h2", 10, 200));
+    local.push(cat3_sync_entry(&"b.txt", &"h1", 5, 100));
+    var remote: List<Cat3SyncEntry> = [];
+    remote.push(cat3_sync_entry(&"a.txt", &"h1", 9, 100));
+    remote.push(cat3_sync_entry(&"b.txt", &"h1", 5, 100));
+    var base: List<Cat3SyncEntry> = [];
+    base.push(cat3_sync_entry(&"a.txt", &"h1", 9, 100));
+    base.push(cat3_sync_entry(&"b.txt", &"h1", 5, 100));
+    let plan = cat3_sync_plan(&local, &remote, &base);
+    println("ok=" + to_string(plan.ok));
+    println("uploads=" + to_string(cat3_sync_plan_count(&plan, CAT3_SYNC_UPLOAD)));
+    println("unchanged=" + to_string(cat3_sync_plan_count(&plan, CAT3_SYNC_UNCHANGED)));
+    println("manifest=" + to_string(cat3_sync_manifest_parse(&cat3_sync_manifest_serialize(&local)).len()));
+    return 0;
+}
+```
+
+Output:
+
+```output
+ok=true
+uploads=1
+unchanged=1
+manifest=2
+```
 
 ## Types
 

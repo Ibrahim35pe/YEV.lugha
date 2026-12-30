@@ -1,6 +1,9 @@
 # `std/cat2_iot.yev`
 
 cat2: IoT domain library (written in YEV, category sweep group2).
+Public name: `iot` (closure70-b alias; the file
+and API keep their historical `cat2_iot` names for
+compatibility -- import `std/cat2_iot.yev`).
 Device registry facts, telemetry validation/alerts and MQTT topic
 naming. Transport is std/mqtt.yev; BLE decisions std/bluetooth_nfc.yev.
 
@@ -20,7 +23,38 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_iot.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_iot.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_iot.yev (see docs/std/cat2_iot.md).
+// Build and run: yevc run examples/std/cat2_iot.yev
+// Expected stdout:
+// stale=true
+// topic=devices/d1/telemetry/temp
+// average=22
+// alert=1
+import "../../std/cat2_iot.yev";
+fn main() -> Int {
+    let dev = cat2_iot_device_new(&"d1", &"Sensor", &"temp", 1000, 80);
+    println("stale=" + to_string(cat2_iot_device_stale(&dev, 100000, 60000)));
+    println("topic=" + cat2_iot_telemetry_topic(&"d1", &"temp"));
+    var readings: List<Cat2Reading> = [];
+    readings.push(Cat2Reading { device_id: "d1", metric: "temp", value: 20.0, at_ms: 1000 });
+    readings.push(Cat2Reading { device_id: "d1", metric: "temp", value: 24.0, at_ms: 2000 });
+    println("average=" + to_string(cat2_iot_average(&readings, &"temp")));
+    println("alert=" + to_string(cat2_iot_alert_level(&"temp", 45.0)));
+    return 0;
+}
+```
+
+Output:
+
+```output
+stale=true
+topic=devices/d1/telemetry/temp
+average=22
+alert=1
+```
 
 ## Types
 
