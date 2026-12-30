@@ -3583,9 +3583,7 @@ fn scan_literal(source: &str, span: Span) -> String {
                 let c = chars[i];
                 out.push(c);
                 i += 1;
-                if c == '"'
-                    && (0..hashes).all(|k| chars.get(i + k) == Some(&'#'))
-                {
+                if c == '"' && (0..hashes).all(|k| chars.get(i + k) == Some(&'#')) {
                     out.extend(std::iter::repeat_n('#', hashes));
                     break;
                 }
@@ -6037,8 +6035,17 @@ fn builtin_methods(type_name: &str) -> &'static [&'static str] {
             "is_empty",
         ],
         "List" => &[
-            "push", "pop", "get", "remove", "insert", "clear", "resize", "copy", "fill_range",
-            "contains", "is_empty",
+            "push",
+            "pop",
+            "get",
+            "remove",
+            "insert",
+            "clear",
+            "resize",
+            "copy",
+            "fill_range",
+            "contains",
+            "is_empty",
             "len",
         ],
         "Task" => &["join"],

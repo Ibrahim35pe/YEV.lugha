@@ -1,0 +1,324 @@
+// closure72-b probe: libraries track. Self-tests plus
+// oracle fixtures built by scripts/check_closure72_b.py
+// (pdftotext-validated LZW/RunLength/predictor PDFs,
+// Python zipfile ZIP64 + data-descriptor archives, PIL
+// Netpbm files) in the directory given as arg(1).
+// Prints "closure72_b fails=N". Bare (no arg) it runs
+// only self-contained tests and says oracle fixtures
+// were skipped; with a directory they are required.
+import "../std/pdf.yev";
+import "../std/zip.yev";
+import "../std/image.yev";
+
+fn checksum(canvas: &GfxCanvas) -> Int {
+    var sum = 0;
+    var i = 0;
+    while i < canvas.pixels.len() {
+        let c = canvas.pixels[i];
+        sum = sum + gfx_red_of(c) * 3 + gfx_green_of(c) * 5
+            + gfx_blue_of(c) * 7;
+        i = i + 1;
+    }
+    return sum;
+}
+fn byte_sum(data: &String) -> Int {
+    var sum = 0;
+    var i = 0;
+    while i < data.len() {
+        sum = sum + data.byte_at(i) * (i % 251 + 1);
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() -> Int {
+    var fails = 0;
+    let has_dir = arg_count() > 1;
+    let dir = if has_dir { arg(1) } else { "/tmp" };
+    if !has_dir {
+        println("note oracle fixtures skipped (no "
+            + "directory arg; run "
+            + "scripts/check_closure72_b.py for oracle "
+            + "verification)");
+    }
+
+    // ---- pdf self-tests ----
+    // Truncated LZW (no end-of-data) and a code past the
+    // table are refused, never guessed.
+    let trunc = byte_string(128) + byte_string(26);
+    match pdf_lzw_decode(&trunc, 1) {
+        Some(v) => {
+            fails = fails + 1;
+            println("FAIL lzw truncated accepted");
+        },
+        None => {},
+    };
+    match pdf_lzw_decode(&trunc, 2) {
+        Some(v) => {
+            fails = fails + 1;
+            println("FAIL lzw bad early-change accepted");
+        },
+        None => {},
+    };
+    // RunLength literal overrun is refused.
+    let rl_bad = byte_string(10) + "ab";
+    match pdf_runlength_decode(&rl_bad) {
+        Some(v) => {
+            fails = fails + 1;
+            println("FAIL runlength overrun accepted");
+        },
+        None => {},
+    };
+    // TIFF predictor 2, 3 colours: row [10,20,30, 1,2,3]
+    // differences back to [10,20,30,11,22,33].
+    let tiff = byte_string(10) + byte_string(20)
+        + byte_string(30) + byte_string(1)
+        + byte_string(2) + byte_string(3);
+    match pdf_unpredict_ex(&tiff, 2, 2, 3, 8) {
+        Some(v) => {
+            if v.len() != 6 || v.byte_at(3) != 11
+                || v.byte_at(4) != 22
+                || v.byte_at(5) != 33 {
+                fails = fails + 1;
+                println("FAIL tiff predictor");
+            }
+        },
+        None => {
+            fails = fails + 1;
+            println("FAIL tiff predictor refused");
+        },
+    };
+    // PNG predictor, 3 colours (bpp=3), Sub filter row:
+    // [1, 10,20,30, 1,1,1] -> [10,20,30,11,21,31].
+    let png_row = byte_string(1) + byte_string(10)
+        + byte_string(20) + byte_string(30)
+        + byte_string(1) + byte_string(1)
+        + byte_string(1);
+    match pdf_unpredict_ex(&png_row, 12, 2, 3, 8) {
+        Some(v) => {
+            if v.len() != 6 || v.byte_at(3) != 11
+                || v.byte_at(4) != 21
+                || v.byte_at(5) != 31 {
+                fails = fails + 1;
+                println("FAIL png predictor colors=3");
+            }
+        },
+        None => {
+            fails = fails + 1;
+            println("FAIL png predictor refused");
+        },
+    };
+
+    // ---- zip self-tests ----
+    let ex = [
+        ZipEntryEx { name: "a.txt",
+            data: "zip64 hello zip64 hello",
+            method: ZIP_METHOD_DEFLATE },
+        ZipEntryEx { name: "dir/b.txt", data: "stored",
+            method: ZIP_METHOD_STORED },
+    ];
+    let packed64 = zip_build_zip64(&ex,
+        zip_dos_time(0, 0, 0), zip_dos_date(1980, 1, 1),
+        &"c72");
+    let parsed = zip_parse_any(&packed64);
+    if !parsed.ok || parsed.entries.len() != 2
+        || parsed.comment != "c72" {
+        fails = fails + 1;
+        println("FAIL zip64 round-trip: " + parsed.error);
+    }
+    match zip_extract(&parsed, &"a.txt") {
+        Some(v) => {
+            if v != "zip64 hello zip64 hello" {
+                fails = fails + 1;
+                println("FAIL zip64 extract");
+            }
+        },
+        None => {
+            fails = fails + 1;
+            println("FAIL zip64 extract missing");
+        },
+    };
+    // The original parser still refuses ZIP64 by name.
+    if zip_parse_full(&packed64).ok {
+        fails = fails + 1;
+        println("FAIL zip_parse_full accepted zip64");
+    }
+    if has_dir {
+        write_file(&(dir + "/yev72_zip64.zip"), &packed64);
+    }
+
+    // ---- image self-tests ----
+    let pattern = img_test_pattern(37, 23);
+    println("pattern_checksum="
+        + to_string(checksum(&pattern)));
+    let pam = img_encode(&pattern, IMG_FORMAT_PNM, 0);
+    match img_decode(&pam) {
+        Some(back) => {
+            if checksum(&back) != checksum(&pattern) {
+                fails = fails + 1;
+                println("FAIL pam round-trip checksum");
+            }
+        },
+        None => {
+            fails = fails + 1;
+            println("FAIL pam round-trip decode");
+        },
+    };
+    if has_dir {
+        write_file(&(dir + "/yev72_out.pam"), &pam);
+        write_file(&(dir + "/yev72_out.pgm"),
+            &img_pgm_encode(&pattern));
+        write_file(&(dir + "/yev72_out.pbm"),
+            &img_pbm_encode(&pattern));
+    }
+    // ASCII kinds with comments and maxval scaling:
+    // P2 maxval 15: 15 -> 255, 0 -> 0.
+    match img_decode(&"P2\n# comment\n2 1\n15\n15 0\n") {
+        Some(c) => {
+            if gfx_red_of(c.pixels[0]) != 255
+                || gfx_red_of(c.pixels[1]) != 0 {
+                fails = fails + 1;
+                println("FAIL p2 scaling");
+            }
+        },
+        None => {
+            fails = fails + 1;
+            println("FAIL p2 decode");
+        },
+    };
+    match img_decode(&"P1\n3 1\n1 0 1\n") {
+        Some(c) => {
+            if c.pixels[0] != GFX_BLACK
+                || c.pixels[1] != GFX_WHITE
+                || c.pixels[2] != GFX_BLACK {
+                fails = fails + 1;
+                println("FAIL p1 bitmap");
+            }
+        },
+        None => {
+            fails = fails + 1;
+            println("FAIL p1 decode");
+        },
+    };
+    // Sample above maxval and truncated raster refused.
+    match img_decode(&"P2\n1 1\n15\n16\n") {
+        Some(c) => {
+            fails = fails + 1;
+            println("FAIL p2 over-maxval accepted");
+        },
+        None => {},
+    };
+    match img_decode(&"P6\n4 4\n255\nabc") {
+        Some(c) => {
+            fails = fails + 1;
+            println("FAIL p6 truncated accepted");
+        },
+        None => {},
+    };
+    if img_sniff(&"P9\n1 1\n") != IMG_FORMAT_UNKNOWN {
+        fails = fails + 1;
+        println("FAIL p9 sniffed as pnm");
+    }
+
+    // ---- oracle fixtures ----
+    if has_dir {
+        let pdfs = ["lzw1.pdf", "lzw0.pdf", "rl.pdf",
+                    "pred.pdf"];
+        var n = 0;
+        while n < pdfs.len() {
+            match read_file(&(dir + "/" + pdfs[n])) {
+                Ok(data) => {
+                    println("pdf_text_begin " + pdfs[n]);
+                    println(pdf_extract_text(&data));
+                    println("pdf_text_end " + pdfs[n]);
+                },
+                Err(e) => {
+                    fails = fails + 1;
+                    println("FAIL unreadable " + pdfs[n]);
+                },
+            };
+            n = n + 1;
+        }
+        let zips = ["py_zip64.zip", "py_dd.zip",
+                    "py_dd64.zip", "py_plain.zip"];
+        n = 0;
+        while n < zips.len() {
+            match read_file(&(dir + "/" + zips[n])) {
+                Ok(data) => {
+                    let arc = zip_parse_any(&data);
+                    println("zip " + zips[n] + " ok="
+                        + to_string(arc.ok) + " entries="
+                        + to_string(arc.entries.len())
+                        + " streamed="
+                        + to_string(
+                            zip_is_zip64_or_streamed(&data))
+                        + " error=" + arc.error);
+                    var e = 0;
+                    while e < arc.entries.len() {
+                        println("zipentry " + zips[n]
+                            + " " + arc.entries[e].name
+                            + " " + to_string(
+                                arc.entries[e].size)
+                            + " " + to_string(byte_sum(
+                                &arc.entries[e].data)));
+                        e = e + 1;
+                    }
+                },
+                Err(e) => {
+                    fails = fails + 1;
+                    println("FAIL unreadable " + zips[n]);
+                },
+            };
+            n = n + 1;
+        }
+        // A descriptor whose sizes lie must be refused.
+        match read_file(&(dir + "/py_dd_bad.zip")) {
+            Ok(data) => {
+                if zip_parse_any(&data).ok {
+                    fails = fails + 1;
+                    println("FAIL bad descriptor accepted");
+                } else {
+                    println("bad_descriptor_refused=true");
+                }
+            },
+            Err(e) => {
+                fails = fails + 1;
+                println("FAIL unreadable py_dd_bad.zip");
+            },
+        };
+        let imgs = ["pil.ppm", "pil.pgm", "pil.pbm",
+                    "pam_rgba.pam", "grey16.pgm",
+                    "ascii.ppm"];
+        n = 0;
+        while n < imgs.len() {
+            match read_file(&(dir + "/" + imgs[n])) {
+                Ok(data) => {
+                    match img_decode(&data) {
+                        Some(c) => {
+                            println("img " + imgs[n] + " "
+                                + img_format_name(
+                                    img_sniff(&data))
+                                + " " + to_string(c.w)
+                                + "x" + to_string(c.h)
+                                + " " + to_string(
+                                    checksum(&c)));
+                        },
+                        None => {
+                            fails = fails + 1;
+                            println("FAIL img decode "
+                                + imgs[n]);
+                        },
+                    };
+                },
+                Err(e) => {
+                    fails = fails + 1;
+                    println("FAIL unreadable " + imgs[n]);
+                },
+            };
+            n = n + 1;
+        }
+    }
+
+    println("closure72_b fails=" + to_string(fails));
+    return if fails == 0 { 0 } else { 1 };
+}

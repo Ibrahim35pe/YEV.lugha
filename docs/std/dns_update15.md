@@ -1,6 +1,9 @@
 # `std/dns_update15.yev`
 
 YEV standard library: TSIG/TKEY-authenticated DNS
+Public name: `dns_update` (closure70-b alias; the file
+and API keep their historical `dns_update15` names for
+compatibility -- import `std/dns_update15.yev`).
 UPDATE (written in YEV) -- closure batch 15 track D,
 stages 12-13.
 

@@ -1,6 +1,9 @@
 # `std/cat3_game_progress.yev`
 
 YEV cat3 game-progress library (written in YEV, group3 sweep).
+Public name: `game_progress` (closure70-b alias; the file
+and API keep their historical `cat3_game_progress` names for
+compatibility -- import `std/cat3_game_progress.yev`).
 
 std/game.yev owns the world simulation; what a shipped game
 still needed above it -- and what every large ecosystem ships
@@ -27,7 +30,41 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat3_game_progress.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat3_game_progress.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat3_game_progress.yev (see docs/std/cat3_game_progress.md).
+// Build and run: yevc run examples/std/cat3_game_progress.yev
+// Expected stdout:
+// top=sara
+// rank_omar=2
+// complete=true
+// unlocked=true
+// stars=3
+import "../../std/cat3_game_progress.yev";
+fn main() -> Int {
+    var board = cat3_board_new(10);
+    let _a = cat3_board_submit(&mut board, &"sara", 900, 1000);
+    let _b = cat3_board_submit(&mut board, &"omar", 700, 2000);
+    println("top=" + cat3_board_top_name(&board));
+    println("rank_omar=" + to_string(cat3_board_rank(&board, &"omar")));
+    var prog = cat3_progress_new(5);
+    println("complete=" + to_string(cat3_progress_complete_level(&mut prog, 1, 3, 900)));
+    println("unlocked=" + to_string(cat3_progress_is_unlocked(&prog, 2)));
+    println("stars=" + to_string(cat3_progress_total_stars(&prog)));
+    return 0;
+}
+```
+
+Output:
+
+```output
+top=sara
+rank_omar=2
+complete=true
+unlocked=true
+stars=3
+```
 
 ## Types
 

@@ -1,6 +1,9 @@
 # `std/cat4_a11y.yev`
 
 YEV category-sweep group 4 (accessibility): UTF-8-safe
+Public name: `accessibility_text` (closure70-b alias; the file
+and API keep their historical `cat4_a11y` names for
+compatibility -- import `std/cat4_a11y.yev`).
 replacements for the byte-slicing text helpers in
 std/accessibility.yev, plus colour-vision-deficiency
 simulation (the capability Chrome DevTools / Stark /
@@ -36,7 +39,37 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat4_a11y.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat4_a11y.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat4_a11y.yev (see docs/std/cat4_a11y.md).
+// Build and run: yevc run examples/std/cat4_a11y.yev
+// Expected stdout:
+// found=true
+// contains=true
+// is_secret_label=true
+// scrubbed=token=*** ok
+import "../../std/cat4_a11y.yev";
+fn main() -> Int {
+    var tree = a11y_new();
+    let root = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_MAIN, &"الرئيسية");
+    let btn = a11y_add(&mut tree, root, A11Y_ROLE_BUTTON, &"حفظ التغييرات");
+    println("found=" + to_string(cat4_find_by_label(&tree, &"حفظ") == btn));
+    println("contains=" + to_string(cat4_contains(&"مرحبا بالعالم", &"بالعالم")));
+    println("is_secret_label=" + to_string(cat4_label_is_secret(&"Password")));
+    println("scrubbed=" + cat4_scrub_text(&"token=abc123 ok"));
+    return 0;
+}
+```
+
+Output:
+
+```output
+found=true
+contains=true
+is_secret_label=true
+scrubbed=token=*** ok
+```
 
 ## Constants
 

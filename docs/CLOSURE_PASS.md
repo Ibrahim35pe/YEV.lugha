@@ -1224,3 +1224,32 @@ MuiHostInputs phone defaults, unknown icon zero ink, bold-text,
 single density source; Studio input contract documented, Studio
 untouched. Checks 69a-d 0 failures, fmt/clippy clean, cargo test
 169/169. Detail: docs/closure69.md. No push, no app sent.
+
+## Batch 70
+Complete-everything pass on synced head 98322ee (162 units):
+self-host fixed point re-proved byte-identical (23,051,480 B);
+library examples 143->162/162, pdf reader, image QOI fix, font
+runs, h264 capability, public aliases; Studio language layer
+unified + mui_* preview extraction; CI workflow + unified check
+runner, docs counts/license. Merged verification: cargo test
+174/174, studio tests pass, check_closure70_b/c/d pass, adati APK
+rebuilt+mobile check 0 errors. Honest remainders: audit
+15/38/109 (device/hosting/codec), closure_docs slice-trap
+examples (root-fixed in batch 71), phone proof pending Ibrahim.
+Detail: docs/closure70.md. No push.
+
+## Batch 71
+Binary-slice root fix (invalid-UTF-8 buffers slice by byte,
+valid Arabic/emoji still trap) + Option/bare-temporary RAII
+Stage0+self-host, fixed point byte-identical 23,095,782 B;
+pdf Flate/ASCII85/predictor/ToUnicode Arabic, image TGA +
+HEIC/AVIF routing, font direction, h264 SEI/codec/SAR
+oracle-verified; Studio mui preview all constructors + engine
+theme/colours + RTL tabs; new real app «مخزوني» inventory
+5 screens/persistence/reports/APK, editor+app host
+screenshots; CI timeout/runner gates/counts 162/163/325.
+Detail: docs/closure71.md. No push.
+
+## Batch 72
+
+Field/method temporary drop, pdf/zip/image, Studio mui layout + app-only preview, docs/CI gates. See docs/closure72.md.

@@ -1,6 +1,9 @@
 # `std/cat2_weather.yev`
 
 cat2: weather domain library (written in YEV, category sweep group2).
+Public name: `weather` (closure70-b alias; the file
+and API keep their historical `cat2_weather` names for
+compatibility -- import `std/cat2_weather.yev`).
 WMO weather-code names (Arabic/English, as returned by Open-Meteo),
 precipitation/severity classes, simple alerts and forecast aggregates.
 Fetching is the caller's job via std/api_client (no secret key needed
@@ -22,7 +25,38 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_weather.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_weather.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_weather.yev (see docs/std/cat2_weather.md).
+// Build and run: yevc run examples/std/cat2_weather.yev
+// Expected stdout:
+// code0=صافٍ
+// precip=true
+// severity=2
+// avg=24
+// precip_days=2
+import "../../std/cat2_weather.yev";
+fn main() -> Int {
+    println("code0=" + cat2_weather_code_name_ar(0));
+    println("precip=" + to_string(cat2_weather_code_is_precip(63)));
+    println("severity=" + to_string(cat2_weather_code_severity(95)));
+    let temps = [20.0, 24.0, 28.0];
+    println("avg=" + to_string(cat2_weather_avg(&temps)));
+    println("precip_days=" + to_string(cat2_weather_precip_days(&[0, 63, 3, 95])));
+    return 0;
+}
+```
+
+Output:
+
+```output
+code0=صافٍ
+precip=true
+severity=2
+avg=24
+precip_days=2
+```
 
 ## Functions
 

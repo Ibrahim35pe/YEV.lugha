@@ -1910,8 +1910,16 @@ fn restore_moved(scope: &mut [Vec<VarInfo>], snap: &[Vec<bool>]) {
 fn merge_moved(scope: &mut [Vec<VarInfo>], a: &[Vec<bool>], b: &[Vec<bool>]) {
     for (i, frame) in scope.iter_mut().enumerate() {
         for (j, var) in frame.iter_mut().enumerate() {
-            let ma = a.get(i).and_then(|f| f.get(j)).copied().unwrap_or(var.moved);
-            let mb = b.get(i).and_then(|f| f.get(j)).copied().unwrap_or(var.moved);
+            let ma = a
+                .get(i)
+                .and_then(|f| f.get(j))
+                .copied()
+                .unwrap_or(var.moved);
+            let mb = b
+                .get(i)
+                .and_then(|f| f.get(j))
+                .copied()
+                .unwrap_or(var.moved);
             var.moved = ma || mb;
         }
     }
@@ -1975,9 +1983,7 @@ fn collect_names_expr(e: &Expr, reads: &mut Vec<String>, bound: &mut Vec<String>
             }
             collect_names_expr(body, reads, bound);
         }
-        ExprKind::Defer(block) | ExprKind::Block(block) => {
-            collect_names_block(block, reads, bound)
-        }
+        ExprKind::Defer(block) | ExprKind::Block(block) => collect_names_block(block, reads, bound),
         ExprKind::Guard { cond, els } => {
             collect_names_expr(cond, reads, bound);
             collect_names_block(els, reads, bound);
@@ -2042,12 +2048,12 @@ fn collect_names_stmt(stmt: &Stmt, reads: &mut Vec<String>, bound: &mut Vec<Stri
             collect_names_expr(place, reads, bound);
             collect_names_expr(value, reads, bound);
         }
-        Stmt::Return(value, _) => {
-            if let Some(value) = value {
-                collect_names_expr(value, reads, bound);
-            }
+        Stmt::Return(Some(value), _) => {
+            collect_names_expr(value, reads, bound);
         }
-        Stmt::If { cond, then, els, .. } => {
+        Stmt::If {
+            cond, then, els, ..
+        } => {
             collect_names_expr(cond, reads, bound);
             collect_names_block(then, reads, bound);
             if let Some(els) = els {
@@ -2062,7 +2068,11 @@ fn collect_names_stmt(stmt: &Stmt, reads: &mut Vec<String>, bound: &mut Vec<Stri
             collect_names_block(body, reads, bound);
         }
         Stmt::For {
-            name, from, to, body, ..
+            name,
+            from,
+            to,
+            body,
+            ..
         } => {
             bound.push(name.clone());
             collect_names_expr(from, reads, bound);
@@ -2117,9 +2127,7 @@ impl Ctx {
             TypeExpr::Ref(false, _, _) => true,
             TypeExpr::Ref(true, _, _) => false,
             TypeExpr::Option(inner, _) => self.is_copy_ty(inner, seen),
-            TypeExpr::Result(a, b, _) => {
-                self.is_copy_ty(a, seen) && self.is_copy_ty(b, seen)
-            }
+            TypeExpr::Result(a, b, _) => self.is_copy_ty(a, seen) && self.is_copy_ty(b, seen),
             TypeExpr::Tuple(elems, _) => elems.iter().all(|t| self.is_copy_ty(t, seen)),
             _ => false,
         }
@@ -2190,9 +2198,7 @@ impl Ctx {
                 self.scan_moves_expr(index, scope);
             }
             ExprKind::Call(callee, args) => self.scan_moves_call(callee, args, scope),
-            ExprKind::GenericCall(name, _, args) => {
-                self.scan_moves_named_call(name, args, scope)
-            }
+            ExprKind::GenericCall(name, _, args) => self.scan_moves_named_call(name, args, scope),
             ExprKind::StructLit(_, fields) => {
                 for (_, value, _) in fields {
                     self.scan_moves_expr(value, scope);
@@ -2209,8 +2215,7 @@ impl Ctx {
             | ExprKind::YieldFrom(inner)
             | ExprKind::NamedArg(_, inner)
             | ExprKind::Spread(inner) => self.scan_moves_expr(inner, scope),
-            ExprKind::Lambda { params, body, .. }
-            | ExprKind::AsyncLambda { params, body, .. } => {
+            ExprKind::Lambda { params, body, .. } | ExprKind::AsyncLambda { params, body, .. } => {
                 // Creating a closure moves its non-Copy
                 // captures out of the enclosing scope.
                 let mut reads = Vec::new();
@@ -2241,7 +2246,7 @@ impl Ctx {
                     merged = Some(match merged {
                         None => end,
                         Some(prev) => {
-                            let mut probe = scope.clone();
+                            let mut probe = scope.to_vec();
                             merge_moved(&mut probe, &prev, &end);
                             snapshot_moved(&probe)
                         }
@@ -2406,12 +2411,12 @@ impl Ctx {
                     }
                 }
             }
-            Stmt::Return(value, _) => {
-                if let Some(value) = value {
-                    self.scan_moves_expr(value, scope);
-                }
+            Stmt::Return(Some(value), _) => {
+                self.scan_moves_expr(value, scope);
             }
-            Stmt::If { cond, then, els, .. } => {
+            Stmt::If {
+                cond, then, els, ..
+            } => {
                 self.scan_moves_expr(cond, scope);
                 let before = snapshot_moved(scope);
                 self.scan_moves_block(then, scope);
@@ -2469,8 +2474,8 @@ impl Ctx {
     /// iterations (the checker checks the body twice).
     /// Reassignment inside the body revives a binding for the
     /// statements after it.
-    fn premark_loop_moves(&self, cond: Option<&Expr>, body: &Block, scope: &mut Vec<Vec<VarInfo>>) {
-        let mut probe = scope.clone();
+    fn premark_loop_moves(&self, cond: Option<&Expr>, body: &Block, scope: &mut [Vec<VarInfo>]) {
+        let mut probe = scope.to_vec();
         if let Some(cond) = cond {
             self.scan_moves_expr(cond, &mut probe);
         }
@@ -2930,7 +2935,7 @@ impl Ctx {
                 // (State after the loop is merged from
                 // `before`/`end` above, so the saved flags
                 // are not restored separately.)
-                let _ = self.mark_expr_moves(&iter, scope);
+                let _ = self.mark_expr_moves(iter, scope);
                 scope.push(frame);
                 self.premark_loop_moves(None, body, scope);
                 let body = self.instrument_block(body, fn_name, file_idx, scope);
@@ -3149,7 +3154,7 @@ impl Ctx {
                     merged_arms = Some(match merged_arms {
                         None => arm_end,
                         Some(prev) => {
-                            let mut probe = scope.clone();
+                            let mut probe = scope.to_vec();
                             merge_moved(&mut probe, &prev, &arm_end);
                             snapshot_moved(&probe)
                         }
@@ -3193,8 +3198,7 @@ impl Ctx {
                 // captures it and may use it afterwards.
                 {
                     let mut reads = Vec::new();
-                    let mut bound: Vec<String> =
-                        params.iter().map(|(n, _, _)| n.clone()).collect();
+                    let mut bound: Vec<String> = params.iter().map(|(n, _, _)| n.clone()).collect();
                     collect_names_expr(body, &mut reads, &mut bound);
                     for frame in scope.iter_mut() {
                         for var in frame.iter_mut() {

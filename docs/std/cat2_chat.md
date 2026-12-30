@@ -1,6 +1,9 @@
 # `std/cat2_chat.yev`
 
 cat2: chat domain library (written in YEV, category sweep group2).
+Public name: `chat` (closure70-b alias; the file
+and API keep their historical `cat2_chat` names for
+compatibility -- import `std/cat2_chat.yev`).
 Messages, unread counts, presence and typing expiry, ordering and
 previews. Transport is the caller's job (std/websocket, std/mqtt).
 
@@ -20,7 +23,40 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_chat.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_chat.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_chat.yev (see docs/std/cat2_chat.md).
+// Build and run: yevc run examples/std/cat2_chat.yev
+// Expected stdout:
+// count=2
+// first=hi
+// unread=1
+// wire=مرحبا
+import "../../std/cat2_chat.yev";
+fn main() -> Int {
+    var msgs: List<Cat2Msg> = [];
+    msgs.push(cat2_chat_msg_new(2, &"room", &"sara", &"hello", 2000));
+    msgs.push(cat2_chat_msg_new(1, &"room", &"omar", &"hi", 1000));
+    msgs.push(cat2_chat_msg_new(2, &"room", &"sara", &"hello", 2000));
+    let clean = cat2_chat_dedupe_by_id(&msgs);
+    let sorted = cat2_chat_sorted(&clean);
+    println("count=" + to_string(clean.len()));
+    println("first=" + sorted[0].body);
+    println("unread=" + to_string(cat2_chat_unread_count(&clean, &"room", &"omar")));
+    println("wire=" + cat2_chat_wire_decode(&cat2_chat_wire_encode(&"مرحبا")));
+    return 0;
+}
+```
+
+Output:
+
+```output
+count=2
+first=hi
+unread=1
+wire=مرحبا
+```
 
 ## Types
 

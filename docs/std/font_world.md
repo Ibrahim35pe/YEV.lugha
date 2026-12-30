@@ -63,6 +63,13 @@ Runnable as `yevc run examples/std/font_world.yev` (verified by `scripts/check_c
 // han coverage=1000 missing=0
 // kana coverage=1000 missing=0
 // hangul coverage=1000 missing=0
+// runs=2
+// dominant=arabic
+// ready=true
+// greek=greek
+// tamil=tamil
+// rtl=true
+// base_dir=rtl
 import "../../std/font_world.yev";
 
 fn report(script: Int) -> Int {
@@ -78,6 +85,20 @@ fn main() -> Int {
     report(WORLD_SCRIPT_HAN);
     report(WORLD_SCRIPT_KANA);
     report(WORLD_SCRIPT_HANGUL);
+    let mixed = "مرحبا world";
+    println("runs=" + to_string(world_runs(&mixed).len()));
+    println("dominant=" + world_script_name(
+        world_dominant_script(&mixed)));
+    println("ready=" + to_string(world_text_ready(&mixed)));
+    println("greek=" + world_script_name(
+        world_script_of(945)));
+    println("tamil=" + world_script_name(
+        world_script_of(2965)));
+    println("rtl=" + to_string(world_is_rtl(&"123 مرحبا")));
+    println("base_dir=" + if world_base_direction(
+            &"مرحبا world") == WORLD_DIR_RTL {
+        "rtl"
+    } else { "ltr" });
     return 0;
 }
 ```
@@ -90,15 +111,26 @@ thai coverage=1000 missing=0
 han coverage=1000 missing=0
 kana coverage=1000 missing=0
 hangul coverage=1000 missing=0
+runs=2
+dominant=arabic
+ready=true
+greek=greek
+tamil=tamil
+rtl=true
+base_dir=rtl
 ```
+
+## Types
+
+- `struct WorldRun`
 
 ## Constants
 
-`WORLD_SCRIPT_OTHER`, `WORLD_SCRIPT_ARABIC`, `WORLD_SCRIPT_LATIN`, `WORLD_SCRIPT_DEVANAGARI`, `WORLD_SCRIPT_THAI`, `WORLD_SCRIPT_HAN`, `WORLD_SCRIPT_KANA`, `WORLD_SCRIPT_HANGUL`
+`WORLD_SCRIPT_OTHER`, `WORLD_SCRIPT_ARABIC`, `WORLD_SCRIPT_LATIN`, `WORLD_SCRIPT_DEVANAGARI`, `WORLD_SCRIPT_THAI`, `WORLD_SCRIPT_HAN`, `WORLD_SCRIPT_KANA`, `WORLD_SCRIPT_HANGUL`, `WORLD_SCRIPT_HEBREW`, `WORLD_SCRIPT_GREEK`, `WORLD_SCRIPT_CYRILLIC`, `WORLD_SCRIPT_ARMENIAN`, `WORLD_SCRIPT_GEORGIAN`, `WORLD_SCRIPT_BENGALI`, `WORLD_SCRIPT_GURMUKHI`, `WORLD_SCRIPT_GUJARATI`, `WORLD_SCRIPT_TAMIL`, `WORLD_SCRIPT_TELUGU`, `WORLD_SCRIPT_KANNADA`, `WORLD_SCRIPT_MALAYALAM`, `WORLD_SCRIPT_SINHALA`, `WORLD_SCRIPT_LAO`, `WORLD_SCRIPT_TIBETAN`, `WORLD_SCRIPT_MYANMAR`, `WORLD_SCRIPT_ETHIOPIC`, `WORLD_SCRIPT_KHMER`, `WORLD_DIR_NEUTRAL`, `WORLD_DIR_LTR`, `WORLD_DIR_RTL`
 
 ## Functions
 
-5 top-level functions. Methods on the types above are documented by their declarations in `std/font_world.yev` and by `yevc doc std/font_world.yev`.
+11 top-level functions. Methods on the types above are documented by their declarations in `std/font_world.yev` and by `yevc doc std/font_world.yev`.
 
 ```text
 fn world_script_of(cp: Int) -> Int
@@ -106,4 +138,10 @@ fn world_script_name(script: Int) -> String
 fn world_missing_cps(text: &String) -> List<Int>
 fn world_coverage_milli(text: &String) -> Int
 fn world_sample(script: Int) -> String
+fn world_runs(text: &String) -> List<WorldRun>
+fn world_dominant_script(text: &String) -> Int
+fn world_text_ready(text: &String) -> Bool
+fn world_script_direction(script: Int) -> Int
+fn world_base_direction(text: &String) -> Int
+fn world_is_rtl(text: &String) -> Bool
 ```

@@ -1847,19 +1847,24 @@ fn a11y_label_issue(tree: &A11yTree, id: Int) -> Int {
     }
     let role_name = a11y_role_name(tree.nodes[id].role);
     if role_name.len() > 0 && label.len() > role_name.len() {
-        let tail = label.slice(
-            label.len() - role_name.len(), label.len());
-        var lower_tail = "";
+        // Byte-wise suffix compare: slicing the tail at
+        // len - role_name.len() splits a character when
+        // the label is Arabic and does not end with the
+        // (ASCII) role word.
+        let tail_at = label.len() - role_name.len();
+        var same = true;
         var i = 0;
-        while i < tail.len() {
-            var b = tail.byte_at(i);
+        while i < role_name.len() {
+            var b = label.byte_at(tail_at + i);
             if b >= 65 && b <= 90 {
                 b = b + 32;
             }
-            lower_tail += byte_string(b);
+            if b != role_name.byte_at(i) {
+                same = false;
+            }
             i = i + 1;
         }
-        if lower_tail == role_name {
+        if same {
             return 2;
         }
     }
@@ -2187,6 +2192,25 @@ fn a11y_join_text(pieces: List<String>) -> String {
     }
     return cur[0].slice(0, cur[0].len());
 }
+// Byte-wise prefix test at a byte offset. Slicing
+// s.slice(at, at + needle.len()) to compare traps when
+// that end splits a character of valid (e.g. Arabic)
+// text that does not start with the needle, so every
+// scan/prefix comparison goes through bytes instead.
+fn a11y_starts_with_at(s: &String, at: Int,
+                       needle: &String) -> Bool {
+    if at < 0 || at + needle.len() > s.len() {
+        return false;
+    }
+    var i = 0;
+    while i < needle.len() {
+        if s.byte_at(at + i) != needle.byte_at(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
 fn a11y_contains_text(s: &String, needle: &String) -> Bool {
     if needle.len() == 0 {
         return true;
@@ -2247,8 +2271,8 @@ fn a11y_scrub_auth_scheme(text: &String) -> String {
             var i = search_from;
             while i + schemes[si].len() <= lower.len()
                 && at < 0 {
-                if lower.slice(i, i + schemes[si].len())
-                    == schemes[si] {
+                if a11y_starts_with_at(
+                    &lower, i, &schemes[si]) {
                     at = i;
                 }
                 i = i + 1;
@@ -2319,8 +2343,8 @@ fn a11y_scrub_text(text: &String) -> String {
             var i = search_from;
             while i + keys[ki].len() <= lower.len()
                 && at < 0 {
-                if lower.slice(i, i + keys[ki].len())
-                    == keys[ki] {
+                if a11y_starts_with_at(
+                    &lower, i, &keys[ki]) {
                     at = i;
                 }
                 i = i + 1;
@@ -2637,7 +2661,7 @@ fn a11y_voice_matches(tree: &A11yTree,
             if label == wanted {
                 exact.push(i);
             } else if label.len() > wanted.len()
-                && label.slice(0, wanted.len()) == wanted {
+                && a11y_starts_with_at(&label, 0, &wanted) {
                 prefix.push(i);
             } else if a11y_contains_text(&label, &wanted) {
                 substring.push(i);

@@ -1,4 +1,7 @@
 // YEV category-sweep group 4 (accessibility): UTF-8-safe
+// Public name: `accessibility_text` (closure70-b alias; the file
+// and API keep their historical `cat4_a11y` names for
+// compatibility -- import `std/cat4_a11y.yev`).
 // replacements for the byte-slicing text helpers in
 // std/accessibility.yev, plus colour-vision-deficiency
 // simulation (the capability Chrome DevTools / Stark /

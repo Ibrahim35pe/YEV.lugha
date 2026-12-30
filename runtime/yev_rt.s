@@ -2543,6 +2543,92 @@ yev_rt_string_slice:
     mov rsi, rdx
     jmp yev_rt_string_from
 .Lslice61_boundary:
+    # closure71-a: a bound that looks like it splits a
+    # character only traps when the whole string is valid
+    # UTF-8. Strings are also YEV's byte buffer (binary
+    # file/network/codec data built with byte_string and
+    # read_file): an already-invalid string cannot be made
+    # "more invalid" by slicing it, and std parsers slice
+    # binary frames at arbitrary byte offsets -- trapping
+    # there broke real binary parsing (closure70-d
+    # closure_docs slice traps). Valid text keeps the
+    # closure61-a trap exactly. This scan runs only on
+    # the would-trap path, so ordinary slices stay O(1).
+    # rdi = String*, rsi = start, rdx = end, rax = data;
+    # all four are preserved for .Lslice61_make.
+    xor ecx, ecx
+    mov r8, [rdi + 8]
+.Lslice71_scan:
+    cmp rcx, r8
+    jae .Lslice71_die
+    movzx r9d, byte ptr [rax + rcx]
+    cmp r9, 128
+    jb .Lslice71_ascii
+    cmp r9, 194
+    jb .Lslice61_make
+    cmp r9, 224
+    jb .Lslice71_want2
+    cmp r9, 240
+    jb .Lslice71_want3
+    cmp r9, 244
+    ja .Lslice61_make
+    mov r10, 4
+    jmp .Lslice71_have
+.Lslice71_want3:
+    mov r10, 3
+    jmp .Lslice71_have
+.Lslice71_want2:
+    mov r10, 2
+.Lslice71_have:
+    lea r11, [rcx + r10]
+    cmp r11, r8
+    ja .Lslice61_make
+    movzx r11d, byte ptr [rax + rcx + 1]
+    cmp r11, 128
+    jb .Lslice61_make
+    cmp r11, 191
+    ja .Lslice61_make
+    cmp r9, 224
+    jne .Lslice71_not_e0
+    cmp r11, 160
+    jb .Lslice61_make
+.Lslice71_not_e0:
+    cmp r9, 237
+    jne .Lslice71_not_ed
+    cmp r11, 159
+    ja .Lslice61_make
+.Lslice71_not_ed:
+    cmp r9, 240
+    jne .Lslice71_not_f0
+    cmp r11, 144
+    jb .Lslice61_make
+.Lslice71_not_f0:
+    cmp r9, 244
+    jne .Lslice71_rest
+    cmp r11, 143
+    ja .Lslice61_make
+.Lslice71_rest:
+    cmp r10, 3
+    jb .Lslice71_advance
+    movzx r11d, byte ptr [rax + rcx + 2]
+    cmp r11, 128
+    jb .Lslice61_make
+    cmp r11, 191
+    ja .Lslice61_make
+    cmp r10, 4
+    jb .Lslice71_advance
+    movzx r11d, byte ptr [rax + rcx + 3]
+    cmp r11, 128
+    jb .Lslice61_make
+    cmp r11, 191
+    ja .Lslice61_make
+.Lslice71_advance:
+    add rcx, r10
+    jmp .Lslice71_scan
+.Lslice71_ascii:
+    inc rcx
+    jmp .Lslice71_scan
+.Lslice71_die:
     lea rdi, [rip + .Lmsg_str_boundary]
     call yev_rt_die
 

@@ -1,6 +1,9 @@
 # `std/cat4_auth.yev`
 
 YEV category-sweep group 4 (security & authentication):
+Public name: `auth_totp_jwt` (closure70-b alias; the file
+and API keep their historical `cat4_auth` names for
+compatibility -- import `std/cat4_auth.yev`).
 HOTP (RFC 4226), TOTP (RFC 6238) and JWT HS256
 (RFC 7515/7519) -- the two-factor and token
 capabilities every large ecosystem ships (otpauth /
@@ -48,7 +51,38 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat4_auth.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat4_auth.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat4_auth.yev (see docs/std/cat4_auth.md).
+// Build and run: yevc run examples/std/cat4_auth.yev
+// Expected stdout:
+// hotp=755224
+// totp_verify=true
+// jwt_valid=true
+// jwt_exp=2000000000
+import "../../std/cat4_auth.yev";
+fn main() -> Int {
+    // RFC 4226 test secret "12345678901234567890": HOTP counter 0 = 755224.
+    let secret = cat4_bytes_of(&"12345678901234567890");
+    println("hotp=" + to_string(cat4_hotp(&secret, 0, 6, CAT4_ALGO_SHA1)));
+    println("totp_verify=" + to_string(cat4_totp_verify(&secret, cat4_totp(&secret, 59, 30, 8, CAT4_ALGO_SHA1), 59, 30, 8, CAT4_ALGO_SHA1, 1)));
+    let token = cat4_jwt_sign_hs256(&"{\"sub\":\"yev\",\"exp\":2000000000}", &secret);
+    let result = cat4_jwt_verify_hs256(&token, &secret, 1700000000);
+    println("jwt_valid=" + to_string(result.valid));
+    println("jwt_exp=" + to_string(result.exp));
+    return 0;
+}
+```
+
+Output:
+
+```output
+hotp=755224
+totp_verify=true
+jwt_valid=true
+jwt_exp=2000000000
+```
 
 ## Types
 

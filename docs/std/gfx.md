@@ -91,7 +91,7 @@ canvas=4x3
 
 ## Functions
 
-278 top-level functions. Methods on the types above are documented by their declarations in `std/gfx.yev` and by `yevc doc std/gfx.yev`.
+285 top-level functions. Methods on the types above are documented by their declarations in `std/gfx.yev` and by `yevc doc std/gfx.yev`.
 
 ```text
 fn gfx_clamp_byte(v: Int) -> Int
@@ -111,6 +111,9 @@ fn gfx_lerp_byte_dithered(a: Int, b: Int, t: Int, x: Int, y: Int) -> Int
 fn gfx_lerp_color_dithered(c1: Int, c2: Int, t: Int, x: Int, y: Int) -> Int
 fn gfx_blend(dst: Int, src: Int, alpha: Int) -> Int
 fn gfx_lerp_color(c1: Int, c2: Int, t: Int) -> Int
+fn gfx_lerp_color_frac(c1: Int, c2: Int, num: Int, den: Int) -> Int
+fn gfx_lerp_byte_dithered_frac(a: Int, b: Int, num: Int, den: Int, x: Int, y: Int) -> Int
+fn gfx_lerp_color_dithered_frac(c1: Int, c2: Int, num: Int, den: Int, x: Int, y: Int) -> Int
 fn gfx_shade(c: Int, amount: Int) -> Int
 fn gfx_text_cache_new() -> GfxTextCache
 fn gfx_canvas_new(w: Int, h: Int, bg: Int) -> GfxCanvas
@@ -172,6 +175,8 @@ fn gfx_abs_mille(v: Int) -> Int
 fn gfx_color_to_hsl(c: &GfxColor) -> (Int, Int, Int)
 fn gfx_color_hsv(h_milli_deg: Int, s_mille: Int, v_mille: Int) -> GfxColor
 fn gfx_color_to_hsv(c: &GfxColor) -> (Int, Int, Int)
+fn gfx_hsl_exact(c: Int) -> (Float, Float, Float)
+fn gfx_hsl_channel_byte(v: Float) -> Int
 fn gfx_lerp_color_hsl(c1: Int, c2: Int, t: Int) -> Int
 fn gfx_transform_identity() -> GfxTransform
 fn gfx_transform_translate(tx: Int, ty: Int) -> GfxTransform
@@ -287,6 +292,7 @@ fn gfx_rect_expand(r: &GfxRect, amount: Int) -> GfxRect
 fn gfx_blend_mode_channel(dst: Int, src: Int, mode: Int) -> Int
 fn gfx_blend_mode_color(dst: Int, src: Int, mode: Int) -> Int
 fn gfx_isqrt_round(n: Int) -> Int
+fn gfx_isqrt_round_div(n: Int, d: Int) -> Int
 fn gfx_blend_gamma2(dst: Int, src: Int, alpha: Int) -> Int
 fn gfx_lerp_color_gamma2(c1: Int, c2: Int, t: Int) -> Int
 fn gfx_layer_new(canvas: GfxCanvas, x: Int, y: Int) -> GfxLayer
@@ -365,6 +371,7 @@ fn gfx_draw_text_milli_weighted(canvas: &mut GfxCanvas, x: Int, y: Int, text: &S
 fn gfx_cps_to_string(cps: &List<Int>, start: Int, end: Int) -> String
 fn gfx_is_break_space(cp: Int) -> Bool
 fn gfx_is_prepend(cp: Int) -> Bool
+fn gfx_is_gcb_control(cp: Int) -> Bool
 fn gfx_text_cluster_end(cps: &List<Int>, start: Int) -> Int
 fn gfx_wrap_line_string(cps: &List<Int>, start: Int, end: Int, broken: Bool) -> String
 fn gfx_ellipsize_milli(text: &String, max_w: Int, scale_milli: Int) -> String

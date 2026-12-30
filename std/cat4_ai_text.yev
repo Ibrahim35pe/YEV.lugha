@@ -1,4 +1,7 @@
 // YEV category-sweep group 4 (AI): text retrieval --
+// Public name: `ai_text_search` (closure70-b alias; the file
+// and API keep their historical `cat4_ai_text` names for
+// compatibility -- import `std/cat4_ai_text.yev`).
 // TF-IDF vectorisation + cosine search and BM25 ranking,
 // the capability scikit-learn's TfidfVectorizer and
 // search engines (Elasticsearch/Lucene) provide and YEV

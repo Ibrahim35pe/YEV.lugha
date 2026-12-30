@@ -1,4 +1,7 @@
 // cat2: weather domain library (written in YEV, category sweep group2).
+// Public name: `weather` (closure70-b alias; the file
+// and API keep their historical `cat2_weather` names for
+// compatibility -- import `std/cat2_weather.yev`).
 // WMO weather-code names (Arabic/English, as returned by Open-Meteo),
 // precipitation/severity classes, simple alerts and forecast aggregates.
 // Fetching is the caller's job via std/api_client (no secret key needed

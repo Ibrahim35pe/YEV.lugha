@@ -1,0 +1,18 @@
+// Runnable example for std/cat2_device_probe.yev (see docs/std/cat2_device_probe.md).
+// Build and run: yevc run examples/std/cat2_device_probe.yev
+// Expected stdout:
+// interfaces=2
+// first=eth0
+// trim=yev
+// contains=true
+import "../../std/cat2_device_probe.yev";
+fn main() -> Int {
+    // Deterministic: parse synthetic /proc text, never this host.
+    let dev = "Inter-| Receive | Transmit\n face |bytes packets|bytes packets\n  eth0: 1 2 0 0 0 0 0 0 3 4 0 0 0 0 0 0\n    lo: 5 6 0 0 0 0 0 0 5 6 0 0 0 0 0 0\n";
+    let ifaces = cat2_probe_interfaces(&dev);
+    println("interfaces=" + to_string(ifaces.len()));
+    println("first=" + ifaces[0]);
+    println("trim=" + cat2_probe_trim(&"  yev  "));
+    println("contains=" + to_string(cat2_probe_contains(&"hello yev", &"yev")));
+    return 0;
+}

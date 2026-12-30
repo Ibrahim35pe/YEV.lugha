@@ -1,4 +1,7 @@
 // YEV cat3 AVI-with-audio muxer (written in YEV, group3).
+// Public name: `avi_audio` (closure70-b alias; the file
+// and API keep their historical `cat3_avi_audio` names for
+// compatibility -- import `std/cat3_avi_audio.yev`).
 //
 // std/video_frames.yev honestly states its AVI has "no audio
 // track yet (video-only stream)". This unit muxes the same

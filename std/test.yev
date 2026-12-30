@@ -650,7 +650,7 @@ fn test_escape(s: &String) -> String {
         } else if b == 9 {
             pieces.push("\\t");
         } else if b >= 32 && b < 127 {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         } else {
             var esc = "\\x";
             esc += hex.slice(b / 16, b / 16 + 1);
@@ -666,6 +666,27 @@ fn test_fuzz_dictionary() -> List<String> {
     return ["{}", "[]", "null", "true", "-1", "0", "999999999999999999", "../", "%s", "%n", "' OR 1=1 --", "<script>", "\"", "\\", "password=", "eyJ", "\n\n", "aaaaaaaa"];
 }
 
+// Copy bytes [start, end) exactly (clamped), whatever
+// the character boundaries. Fuzz mutations cut at
+// arbitrary byte offsets; String.slice traps when a
+// cut splits a character of a valid (e.g. Arabic)
+// corpus entry, so mutators/minimiser copy bytes via
+// byte_string and produce the identical mutated bytes.
+fn test_byte_slice(s: &String, start: Int,
+                   end: Int) -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > s.len() { hi = s.len(); }
+    var pieces: List<String> = [];
+    var i = lo;
+    while i < hi {
+        pieces.push(byte_string(s.byte_at(i)));
+        i = i + 1;
+    }
+    return test_join_pieces(pieces);
+}
+
 // One seeded mutation of `input` (splicing needs the pool).
 fn test_fuzz_mutate(rng: &mut TestkitRng, input: &String, pool: &List<String>) -> String {
     let dict = test_fuzz_dictionary();
@@ -678,26 +699,26 @@ fn test_fuzz_mutate(rng: &mut TestkitRng, input: &String, pool: &List<String>) -
         // Flip one byte.
         let at = testkit_rng_range(rng, 0, input.len());
         let flipped = (input.byte_at(at) + 1 + testkit_rng_range(rng, 0, 255)) % 256;
-        return input.slice(0, at) + byte_string(flipped) + input.slice(at + 1, input.len());
+        return test_byte_slice(input, 0, at) + byte_string(flipped) + test_byte_slice(input, at + 1, input.len());
     }
     if choice == 1 {
         // Insert a dictionary token.
         let at = testkit_rng_range(rng, 0, input.len() + 1);
         let tok = testkit_rng_range(rng, 0, dict.len());
-        return input.slice(0, at) + dict[tok] + input.slice(at, input.len());
+        return test_byte_slice(input, 0, at) + dict[tok] + test_byte_slice(input, at, input.len());
     }
     if choice == 2 {
         // Delete a slice.
         let at = testkit_rng_range(rng, 0, input.len());
         let span = 1 + testkit_rng_range(rng, 0, input.len() - at);
-        return input.slice(0, at) + input.slice(at + span, input.len());
+        return test_byte_slice(input, 0, at) + test_byte_slice(input, at + span, input.len());
     }
     if choice == 3 {
         // Duplicate a slice.
         let at = testkit_rng_range(rng, 0, input.len());
         let span = 1 + testkit_rng_range(rng, 0, input.len() - at);
-        let piece = input.slice(at, at + span);
-        return input.slice(0, at) + piece + piece + input.slice(at + span, input.len());
+        let piece = test_byte_slice(input, at, at + span);
+        return test_byte_slice(input, 0, at) + piece + piece + test_byte_slice(input, at + span, input.len());
     }
     if choice == 4 && pool.len() > 0 {
         // Splice with another pool input.
@@ -708,12 +729,12 @@ fn test_fuzz_mutate(rng: &mut TestkitRng, input: &String, pool: &List<String>) -
         if other.len() > 0 {
             cut_b = testkit_rng_range(rng, 0, other.len());
         }
-        return input.slice(0, cut_a) + other.slice(cut_b, other.len());
+        return test_byte_slice(input, 0, cut_a) + test_byte_slice(other, cut_b, other.len());
     }
     if choice == 5 {
         // Truncate.
         let at = testkit_rng_range(rng, 0, input.len());
-        return input.slice(0, at);
+        return test_byte_slice(input, 0, at);
     }
     if choice == 6 {
         // Repeat the whole input (bounded).
@@ -728,7 +749,7 @@ fn test_fuzz_mutate(rng: &mut TestkitRng, input: &String, pool: &List<String>) -
     // Insert one random byte.
     let at = testkit_rng_range(rng, 0, input.len() + 1);
     let byte = testkit_rng_range(rng, 0, 256);
-    return input.slice(0, at) + byte_string(byte) + input.slice(at, input.len());
+    return test_byte_slice(input, 0, at) + byte_string(byte) + test_byte_slice(input, at, input.len());
 }
 
 // Minimise a failing input by deleting chunks while the
@@ -741,7 +762,7 @@ fn test_fuzz_minimize(input: &String, target: fn(&String) -> Bool) -> String {
         var i = 0;
         var progressed = false;
         while i + chunk <= current.len() && steps < 512 {
-            let candidate = current.slice(0, i) + current.slice(i + chunk, current.len());
+            let candidate = test_byte_slice(&current, 0, i) + test_byte_slice(&current, i + chunk, current.len());
             steps = steps + 1;
             if !target(&candidate) {
                 current = candidate;
@@ -810,7 +831,7 @@ fn fuzz_run(name: &String, corpus: &List<String>, iterations: Int, seed: Int, ta
         let base = pool[base_at].slice(0, pool[base_at].len());
         var mutated = test_fuzz_mutate(&mut rng, &base, &pool);
         if mutated.len() > 8192 {
-            mutated = mutated.slice(0, 8192);
+            mutated = test_byte_slice(&mutated, 0, 8192);
         }
         ran = case_index + 1;
         if !target(&mutated) {

@@ -19,25 +19,25 @@ The audit counter counts components/libraries, not unit files: **8 components (1
 | [`biometric`](biometric.md) | (3) | `biometric` | not in (1)/(2) audit lists; named remainders remain (closure33-audit counter) | yes |
 | [`bluetooth_nfc`](bluetooth_nfc.md) | (3) | `bluetooth_nfc` | not in (1)/(2) audit lists; named remainders remain (closure33-audit counter) | yes |
 | [`camera`](camera.md) | (2) | `camera` | closure16-d (2) list #3 | yes |
-| [`cat1_booking`](cat1_booking.md) | (3) | `booking` | category-sweep group 1; live provider/device proof remains | no |
-| [`cat1_life`](cat1_life.md) | (3) | `life` | category-sweep group 1; live provider/device proof remains | no |
-| [`cat1_money`](cat1_money.md) | (3) | `money` | category-sweep group 1; live provider/device proof remains | no |
-| [`cat2_chat`](cat2_chat.md) | (3) | `chat` | category-sweep group 2; live provider/device proof remains | no |
-| [`cat2_device_probe`](cat2_device_probe.md) | (3) | `device` | category-sweep group 2; live provider/device proof remains | no |
-| [`cat2_iot`](cat2_iot.md) | (3) | `iot` | category-sweep group 2; live provider/device proof remains | no |
-| [`cat2_news`](cat2_news.md) | (3) | `news` | category-sweep group 2; live provider/device proof remains | no |
-| [`cat2_notify`](cat2_notify.md) | (3) | `notifications` | category-sweep group 2; live provider/device proof remains | no |
-| [`cat2_travel`](cat2_travel.md) | (3) | `travel` | category-sweep group 2; live provider/device proof remains | no |
-| [`cat2_weather`](cat2_weather.md) | (3) | `weather` | category-sweep group 2; live provider/device proof remains | no |
-| [`cat3_avi_audio`](cat3_avi_audio.md) | (3) | `media` | category-sweep group 3; live provider/device proof remains | no |
-| [`cat3_game_progress`](cat3_game_progress.md) | (3) | `game` | category-sweep group 3; live provider/device proof remains | no |
-| [`cat3_image_extra`](cat3_image_extra.md) | (3) | `image` | category-sweep group 3; live provider/device proof remains | no |
-| [`cat3_mp4_probe`](cat3_mp4_probe.md) | (3) | `media` | category-sweep group 3; live provider/device proof remains | no |
-| [`cat3_playlist`](cat3_playlist.md) | (3) | `media` | category-sweep group 3; live provider/device proof remains | no |
-| [`cat3_sync`](cat3_sync.md) | (3) | `cloud` | category-sweep group 3 file-sync planner; hosted sync proof remains | no |
-| [`cat4_a11y`](cat4_a11y.md) | (3) | `accessibility` | category-sweep group 4; live provider/device proof remains | no |
-| [`cat4_ai_text`](cat4_ai_text.md) | (3) | `ai` | category-sweep group 4; live provider/device proof remains | no |
-| [`cat4_auth`](cat4_auth.md) | (3) | `security/auth` | category-sweep group 4 HOTP/TOTP/JWT HS256; OAuth/OIDC client was the named remainder | no |
+| [`cat1_booking`](cat1_booking.md) | (3) | `booking` | category-sweep group 1; live provider/device proof remains | yes |
+| [`cat1_life`](cat1_life.md) | (3) | `life` | category-sweep group 1; live provider/device proof remains | yes |
+| [`cat1_money`](cat1_money.md) | (3) | `money` | category-sweep group 1; live provider/device proof remains | yes |
+| [`cat2_chat`](cat2_chat.md) | (3) | `chat` | category-sweep group 2; live provider/device proof remains | yes |
+| [`cat2_device_probe`](cat2_device_probe.md) | (3) | `device` | category-sweep group 2; live provider/device proof remains | yes |
+| [`cat2_iot`](cat2_iot.md) | (3) | `iot` | category-sweep group 2; live provider/device proof remains | yes |
+| [`cat2_news`](cat2_news.md) | (3) | `news` | category-sweep group 2; live provider/device proof remains | yes |
+| [`cat2_notify`](cat2_notify.md) | (3) | `notifications` | category-sweep group 2; live provider/device proof remains | yes |
+| [`cat2_travel`](cat2_travel.md) | (3) | `travel` | category-sweep group 2; live provider/device proof remains | yes |
+| [`cat2_weather`](cat2_weather.md) | (3) | `weather` | category-sweep group 2; live provider/device proof remains | yes |
+| [`cat3_avi_audio`](cat3_avi_audio.md) | (3) | `media` | category-sweep group 3; live provider/device proof remains | yes |
+| [`cat3_game_progress`](cat3_game_progress.md) | (3) | `game` | category-sweep group 3; live provider/device proof remains | yes |
+| [`cat3_image_extra`](cat3_image_extra.md) | (3) | `image` | category-sweep group 3; live provider/device proof remains | yes |
+| [`cat3_mp4_probe`](cat3_mp4_probe.md) | (3) | `media` | category-sweep group 3; live provider/device proof remains | yes |
+| [`cat3_playlist`](cat3_playlist.md) | (3) | `media` | category-sweep group 3; live provider/device proof remains | yes |
+| [`cat3_sync`](cat3_sync.md) | (3) | `cloud` | category-sweep group 3 file-sync planner; hosted sync proof remains | yes |
+| [`cat4_a11y`](cat4_a11y.md) | (3) | `accessibility` | category-sweep group 4; live provider/device proof remains | yes |
+| [`cat4_ai_text`](cat4_ai_text.md) | (3) | `ai` | category-sweep group 4; live provider/device proof remains | yes |
+| [`cat4_auth`](cat4_auth.md) | (3) | `security/auth` | category-sweep group 4 HOTP/TOTP/JWT HS256; OAuth/OIDC client was the named remainder | yes |
 | [`cbor`](cbor.md) | (3) | `data/json` | new unit (2026-12-29); named remainders in its header remain | yes |
 | [`cloud`](cloud.md) | (3) | `cloud` | not in (1)/(2) audit lists; named remainders remain (closure33-audit counter) | yes |
 | [`cloud_sync`](cloud_sync.md) | (3) | `cloud` | record sync engine with vector clocks, loopback-proven push/pull; hosted account and background sync remain | yes |

@@ -1,6 +1,9 @@
 # `std/cat3_image_extra.yev`
 
 YEV cat3 image-extra library (written in YEV, group3 sweep).
+Public name: `image_extra` (closure70-b alias; the file
+and API keep their historical `cat3_image_extra` names for
+compatibility -- import `std/cat3_image_extra.yev`).
 
 std/image.yev honestly states: no WebP/HEIC/AVIF codec
 exists in YEV yet, so WebP sniffs as unknown. This unit
@@ -31,7 +34,39 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat3_image_extra.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat3_image_extra.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat3_image_extra.yev (see docs/std/cat3_image_extra.md).
+// Build and run: yevc run examples/std/cat3_image_extra.yev
+// Expected stdout:
+// qoi=true
+// roundtrip=16x16
+// format=qoi
+// webp_bad=false
+import "../../std/cat3_image_extra.yev";
+fn main() -> Int {
+    let canvas = img_test_pattern(16, 16);
+    let qoi = cat3_qoi_encode(&canvas);
+    println("qoi=" + to_string(cat3_qoi_is_qoi(&qoi)));
+    match cat3_qoi_decode(&qoi) {
+        Some(back) => println("roundtrip=" + to_string(back.w) + "x" + to_string(back.h)),
+        None => println("roundtrip=failed"),
+    };
+    println("format=" + cat3_img_format_name(&qoi));
+    println("webp_bad=" + to_string(cat3_webp_probe(&"not webp").ok));
+    return 0;
+}
+```
+
+Output:
+
+```output
+qoi=true
+roundtrip=16x16
+format=qoi
+webp_bad=false
+```
 
 ## Types
 

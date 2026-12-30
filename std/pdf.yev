@@ -2,10 +2,27 @@
 // documents with text pages and correct xref offsets.
 // Scope, stated honestly: built-in Helvetica, Latin-1 text
 // (bytes 32..255 except controls are emitted as octal escapes),
-// multi-page text, title metadata. It is not a PDF reader,
-// and it does not embed fonts or shape Arabic inside PDF;
-// Arabic app text belongs in the UI/text engine, while this
-// unit is for reports/invoices/exports in Latin scripts.
+// multi-page text, title metadata (Arabic/non-ASCII titles
+// are stored as UTF-16BE hex strings and read back exact).
+// closure70-b adds a reader/probe: structure, page count,
+// title, xref-table validity, and text extraction from
+// uncompressed content streams.
+// closure71-b: extraction now decodes FlateDecode,
+// ASCII85Decode and ASCIIHexDecode stream filters (in
+// chain order, with PNG-predictor unfiltering), reads hex
+// strings as well as literal strings, honours ToUnicode
+// CMaps (bfchar/bfrange, tracked per font resource), and
+// pdf_render_compressed writes FlateDecode pages.
+// closure72-b: LZWDecode (EarlyChange 0 and 1) and
+// RunLengthDecode join the filter chain, and DecodeParms
+// predictors cover TIFF predictor 2 plus PNG predictors
+// for general /Colors and /BitsPerComponent layouts, not
+// only 1-component 8-bit. It still does not embed fonts
+// or shape Arabic page text inside PDF, does not
+// decrypt, and does not parse object streams or xref
+// streams (their text is skipped, never invented).
+
+import "media.yev";
 
 struct PdfDoc {
     title: String,
@@ -81,6 +98,17 @@ fn pdf_page_stream(text: &String) -> String {
 // Render the document. Object layout: 1 catalog, 2 pages,
 // 3 font, then page/content pairs, last info dictionary.
 fn pdf_render(doc: &PdfDoc) -> String {
+    return pdf_render_mode(doc, false);
+}
+
+// Same document with FlateDecode-compressed content
+// streams (what real producers emit; smaller files, and
+// pdf_extract_text / pdftotext read it back exactly).
+fn pdf_render_compressed(doc: &PdfDoc) -> String {
+    return pdf_render_mode(doc, true);
+}
+
+fn pdf_render_mode(doc: &PdfDoc, compress: Bool) -> String {
     let page_count = if doc.pages.len() == 0 { 1 }
                      else { doc.pages.len() };
     let object_count = 3 + page_count * 2 + 1;
@@ -107,12 +135,21 @@ fn pdf_render(doc: &PdfDoc) -> String {
         let text = if doc.pages.len() == 0 { "" }
                    else { doc.pages[p].slice(0, doc.pages[p].len()) };
         let stream = pdf_page_stream(&text);
-        objects.push("<< /Length " + to_string(stream.len())
-            + " >>\nstream\n" + stream + "endstream");
+        if compress {
+            let packed = media_zlib_compress(&stream);
+            objects.push("<< /Length "
+                + to_string(packed.len())
+                + " /Filter /FlateDecode >>\nstream\n"
+                + packed + "\nendstream");
+        } else {
+            objects.push("<< /Length "
+                + to_string(stream.len())
+                + " >>\nstream\n" + stream + "endstream");
+        }
         p = p + 1;
     }
-    objects.push("<< /Title (" + pdf_escape(&doc.title)
-        + ") /Producer (YEV std/pdf.yev) >>");
+    objects.push("<< /Title " + pdf_title_object(&doc.title)
+        + " /Producer (YEV std/pdf.yev) >>");
 
     var out = "%PDF-1.4\n";
     var offsets: List<Int> = [];
@@ -143,4 +180,1637 @@ fn pdf_is_valid_header(bytes: &String) -> Bool {
         && bytes.slice(0, 5) == "%PDF-"
         && bytes.slice(bytes.len() - 6, bytes.len())
             == "%%EOF\n";
+}
+
+// ---- reader / probe (closure70-b) ----
+// Honest scope: this reads the document structure of any
+// PDF (header, page objects, info title, xref table
+// validity, encryption/compression flags) and extracts
+// text from UNCOMPRESSED content streams (literal strings
+// shown with Tj / ' / " and TJ arrays -- exactly what
+// pdf_render emits and what simple producers emit).
+// FlateDecode streams are reported via
+// has_compressed_streams and their text is NOT extracted
+// (no guessing); embedded-font glyph mapping (ToUnicode
+// CMaps) is likewise not claimed.
+
+struct PdfInfo {
+    ok: Bool,
+    error: String,
+    version: String,
+    page_count: Int,
+    object_count: Int,
+    title: String,
+    has_xref: Bool,
+    xref_valid: Bool,
+    encrypted: Bool,
+    has_compressed_streams: Bool
+}
+
+// Byte-wise substring search (binary-safe); -1 when absent.
+fn pdf_find(data: &String, needle: &String, from: Int) -> Int {
+    var start = from;
+    if start < 0 { start = 0; }
+    if needle.len() == 0 { return start; }
+    var i = start;
+    while i + needle.len() <= data.len() {
+        var same = true;
+        var j = 0;
+        while j < needle.len() {
+            if data.byte_at(i + j) != needle.byte_at(j) {
+                same = false;
+            }
+            j = j + 1;
+        }
+        if same { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pdf_count_occurrences(data: &String, needle: &String) -> Int {
+    var count = 0;
+    var at = pdf_find(data, needle, 0);
+    while at >= 0 {
+        count = count + 1;
+        at = pdf_find(data, needle, at + needle.len());
+    }
+    return count;
+}
+
+// Parse a non-negative integer at/after `at` (skips spaces).
+// Returns -1 when no digit is found within 32 bytes.
+fn pdf_parse_int_at(data: &String, at: Int) -> Int {
+    var i = at;
+    while i < data.len() && i < at + 32
+        && (data.byte_at(i) == 32 || data.byte_at(i) == 10
+            || data.byte_at(i) == 13 || data.byte_at(i) == 9) {
+        i = i + 1;
+    }
+    var value = 0;
+    var digits = 0;
+    while i < data.len() && data.byte_at(i) >= 48
+        && data.byte_at(i) <= 57 {
+        value = value * 10 + (data.byte_at(i) - 48);
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if digits == 0 { return 0 - 1; }
+    return value;
+}
+
+fn pdf_utf8_encode_cp(cp: Int) -> String {
+    if cp < 128 { return byte_string(cp); }
+    if cp < 2048 {
+        return byte_string(192 | (cp >> 6))
+            + byte_string(128 | (cp & 63));
+    }
+    if cp < 65536 {
+        return byte_string(224 | (cp >> 12))
+            + byte_string(128 | ((cp >> 6) & 63))
+            + byte_string(128 | (cp & 63));
+    }
+    return byte_string(240 | (cp >> 18))
+        + byte_string(128 | ((cp >> 12) & 63))
+        + byte_string(128 | ((cp >> 6) & 63))
+        + byte_string(128 | (cp & 63));
+}
+
+// Decode UTF-8 bytes to codepoints; invalid bytes become
+// U+FFFD and consume one byte (never traps on binary data).
+fn pdf_utf8_decode_cps(text: &String) -> List<Int> {
+    var cps: List<Int> = [];
+    var i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b < 128 {
+            cps.push(b);
+            i = i + 1;
+        } else if b >= 194 && b <= 223 && i + 1 < text.len()
+            && text.byte_at(i + 1) >= 128
+            && text.byte_at(i + 1) <= 191 {
+            cps.push(((b & 31) << 6)
+                | (text.byte_at(i + 1) & 63));
+            i = i + 2;
+        } else if b >= 224 && b <= 239 && i + 2 < text.len()
+            && text.byte_at(i + 1) >= 128
+            && text.byte_at(i + 1) <= 191
+            && text.byte_at(i + 2) >= 128
+            && text.byte_at(i + 2) <= 191 {
+            cps.push(((b & 15) << 12)
+                | ((text.byte_at(i + 1) & 63) << 6)
+                | (text.byte_at(i + 2) & 63));
+            i = i + 3;
+        } else if b >= 240 && b <= 244 && i + 3 < text.len()
+            && text.byte_at(i + 1) >= 128
+            && text.byte_at(i + 1) <= 191
+            && text.byte_at(i + 2) >= 128
+            && text.byte_at(i + 2) <= 191
+            && text.byte_at(i + 3) >= 128
+            && text.byte_at(i + 3) <= 191 {
+            cps.push(((b & 7) << 18)
+                | ((text.byte_at(i + 1) & 63) << 12)
+                | ((text.byte_at(i + 2) & 63) << 6)
+                | (text.byte_at(i + 3) & 63));
+            i = i + 4;
+        } else {
+            cps.push(65533);
+            i = i + 1;
+        }
+    }
+    return cps;
+}
+
+fn pdf_hex_digit(v: Int) -> String {
+    let digits = "0123456789ABCDEF";
+    return digits.slice(v, v + 1);
+}
+
+// Info-dictionary title value: plain literal string for
+// ASCII, UTF-16BE hex string (PDFDocEncoding alternative
+// every reader accepts) as soon as any codepoint is
+// non-ASCII, so Arabic titles survive byte-exact.
+fn pdf_title_object(title: &String) -> String {
+    let cps = pdf_utf8_decode_cps(title);
+    var ascii = true;
+    var i = 0;
+    while i < cps.len() {
+        if cps[i] > 126 { ascii = false; }
+        i = i + 1;
+    }
+    if ascii {
+        return "(" + pdf_escape(title) + ")";
+    }
+    var out = "<FEFF";
+    i = 0;
+    while i < cps.len() {
+        var cp = cps[i];
+        if cp >= 65536 {
+            cp = cp - 65536;
+            let hi = 55296 + (cp >> 10);
+            let lo = 56320 + (cp & 1023);
+            out = out + pdf_hex_digit(hi >> 12)
+                + pdf_hex_digit((hi >> 8) & 15)
+                + pdf_hex_digit((hi >> 4) & 15)
+                + pdf_hex_digit(hi & 15)
+                + pdf_hex_digit(lo >> 12)
+                + pdf_hex_digit((lo >> 8) & 15)
+                + pdf_hex_digit((lo >> 4) & 15)
+                + pdf_hex_digit(lo & 15);
+        } else {
+            out = out + pdf_hex_digit(cp >> 12)
+                + pdf_hex_digit((cp >> 8) & 15)
+                + pdf_hex_digit((cp >> 4) & 15)
+                + pdf_hex_digit(cp & 15);
+        }
+        i = i + 1;
+    }
+    return out + ">";
+}
+
+// Parse a PDF literal string starting at the '(' byte.
+// Returns [end_index_after_close, ...] via a 2-list is not
+// available, so callers use pdf_literal_end + pdf_unescape.
+fn pdf_literal_end(data: &String, at: Int) -> Int {
+    var depth = 0;
+    var i = at;
+    while i < data.len() {
+        let b = data.byte_at(i);
+        if b == 92 {
+            i = i + 2;
+        } else if b == 40 {
+            depth = depth + 1;
+            i = i + 1;
+        } else if b == 41 {
+            depth = depth - 1;
+            i = i + 1;
+            if depth == 0 { return i; }
+        } else {
+            i = i + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+// Unescape the inside of a literal string (PDF 32000
+// 7.3.4.2: \n \r \t \b \f \( \) \\, \ddd octal, and a
+// backslash-newline line continuation).
+fn pdf_unescape(raw: &String) -> String {
+    var out = "";
+    var i = 0;
+    while i < raw.len() {
+        let b = raw.byte_at(i);
+        if b != 92 || i + 1 >= raw.len() {
+            out = out + byte_string(b);
+            i = i + 1;
+        } else {
+            let e = raw.byte_at(i + 1);
+            if e == 110 { out = out + "\n"; i = i + 2; }
+            else if e == 114 { out = out + "\r"; i = i + 2; }
+            else if e == 116 { out = out + "\t"; i = i + 2; }
+            else if e == 98 { out = out + byte_string(8); i = i + 2; }
+            else if e == 102 { out = out + byte_string(12); i = i + 2; }
+            else if e == 40 || e == 41 || e == 92 {
+                out = out + byte_string(e);
+                i = i + 2;
+            } else if e == 10 {
+                i = i + 2;
+            } else if e == 13 {
+                i = i + 2;
+                if i < raw.len() && raw.byte_at(i) == 10 {
+                    i = i + 1;
+                }
+            } else if e >= 48 && e <= 55 {
+                var value = e - 48;
+                var used = 1;
+                while used < 3 && i + 1 + used < raw.len()
+                    && raw.byte_at(i + 1 + used) >= 48
+                    && raw.byte_at(i + 1 + used) <= 55 {
+                    value = value * 8
+                        + (raw.byte_at(i + 1 + used) - 48);
+                    used = used + 1;
+                }
+                out = out + byte_string(value & 255);
+                i = i + 1 + used;
+            } else {
+                out = out + byte_string(e);
+                i = i + 2;
+            }
+        }
+    }
+    return out;
+}
+
+fn pdf_hex_value(b: Int) -> Int {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    return 0 - 1;
+}
+
+// Decode a hex string body; UTF-16BE (FEFF BOM) becomes
+// UTF-8 text, anything else is returned as raw bytes.
+fn pdf_decode_hex_body(body: &String) -> String {
+    var bytes: List<Int> = [];
+    var hi = 0 - 1;
+    var i = 0;
+    while i < body.len() {
+        let v = pdf_hex_value(body.byte_at(i));
+        if v >= 0 {
+            if hi < 0 {
+                hi = v;
+            } else {
+                bytes.push(hi * 16 + v);
+                hi = 0 - 1;
+            }
+        }
+        i = i + 1;
+    }
+    if hi >= 0 { bytes.push(hi * 16); }
+    if bytes.len() >= 2 && bytes[0] == 254 && bytes[1] == 255 {
+        var out = "";
+        var k = 2;
+        while k + 1 < bytes.len() {
+            var cp = bytes[k] * 256 + bytes[k + 1];
+            k = k + 2;
+            if cp >= 55296 && cp <= 56319
+                && k + 1 < bytes.len() {
+                let lo = bytes[k] * 256 + bytes[k + 1];
+                if lo >= 56320 && lo <= 57343 {
+                    cp = 65536 + ((cp - 55296) << 10)
+                        + (lo - 56320);
+                    k = k + 2;
+                }
+            }
+            out = out + pdf_utf8_encode_cp(cp);
+        }
+        return out;
+    }
+    var raw = "";
+    var k = 0;
+    while k < bytes.len() {
+        raw = raw + byte_string(bytes[k]);
+        k = k + 1;
+    }
+    return raw;
+}
+
+// The /Title from the info dictionary, "" when absent.
+// Handles both literal and hex (UTF-16BE) forms.
+fn pdf_read_title(data: &String) -> String {
+    let at = pdf_find(data, &"/Title", 0);
+    if at < 0 { return ""; }
+    var i = at + 6;
+    while i < data.len() && (data.byte_at(i) == 32
+        || data.byte_at(i) == 10 || data.byte_at(i) == 13) {
+        i = i + 1;
+    }
+    if i >= data.len() { return ""; }
+    if data.byte_at(i) == 40 {
+        let end = pdf_literal_end(data, i);
+        if end < 0 { return ""; }
+        var raw = "";
+        var k = i + 1;
+        while k < end - 1 {
+            raw = raw + byte_string(data.byte_at(k));
+            k = k + 1;
+        }
+        return pdf_unescape(&raw);
+    }
+    if data.byte_at(i) == 60 {
+        var body = "";
+        var k = i + 1;
+        while k < data.len() && data.byte_at(k) != 62 {
+            body = body + byte_string(data.byte_at(k));
+            k = k + 1;
+        }
+        return pdf_decode_hex_body(&body);
+    }
+    return "";
+}
+
+// Verify the classic xref table: startxref must point at
+// "xref", and every in-use entry's offset must point at
+// its "N 0 obj" header. Xref streams return false here
+// (has_xref still reports the startxref presence).
+fn pdf_xref_table_valid(data: &String) -> Bool {
+    let sx = pdf_find(data, &"startxref", 0);
+    if sx < 0 { return false; }
+    let xref_at = pdf_parse_int_at(data, sx + 9);
+    if xref_at < 0 || xref_at + 4 > data.len() {
+        return false;
+    }
+    if pdf_find(data, &"xref", xref_at) != xref_at {
+        return false;
+    }
+    var pos = xref_at + 4;
+    // Skip to the first subsection header line.
+    while pos < data.len() && data.byte_at(pos) != 10 {
+        pos = pos + 1;
+    }
+    pos = pos + 1;
+    let first = pdf_parse_int_at(data, pos);
+    if first < 0 { return false; }
+    // Advance past "first count" line.
+    while pos < data.len() && data.byte_at(pos) != 10 {
+        pos = pos + 1;
+    }
+    pos = pos + 1;
+    // Re-read the count: it is the second number on the
+    // header line, which we just skipped; recover it by
+    // scanning back is fragile, so instead walk entries
+    // while they look like 20-byte xref lines.
+    var obj = first;
+    var checked = 0;
+    while pos + 20 <= data.len() {
+        let b0 = data.byte_at(pos);
+        if b0 < 48 || b0 > 57 { break; }
+        let kind = data.byte_at(pos + 17);
+        if kind != 110 && kind != 102 { break; }
+        if kind == 110 {
+            let offset = pdf_parse_int_at(data, pos);
+            if offset < 0 || offset >= data.len() {
+                return false;
+            }
+            let header = to_string(obj) + " 0 obj";
+            if pdf_find(data, &header, offset) != offset {
+                return false;
+            }
+            checked = checked + 1;
+        }
+        obj = obj + 1;
+        pos = pos + 20;
+    }
+    return checked > 0;
+}
+
+fn pdf_probe(data: &String) -> PdfInfo {
+    var error = "";
+    var version = "";
+    var pages = 0;
+    if data.len() < 8 || pdf_find(data, &"%PDF-", 0) != 0 {
+        error = "missing %PDF- header";
+    } else {
+        var i = 5;
+        while i < data.len() && i < 12
+            && data.byte_at(i) != 10 && data.byte_at(i) != 13
+            && data.byte_at(i) != 32 {
+            version = &version + &byte_string(data.byte_at(i));
+            i = i + 1;
+        }
+        // Page objects: "/Type /Page" not followed by 's'
+        // (that would be the /Pages tree node).
+        var at = pdf_find(data, &"/Type /Page", 0);
+        while at >= 0 {
+            let after = at + 11;
+            if after >= data.len()
+                || data.byte_at(after) != 115 {
+                pages = pages + 1;
+            }
+            at = pdf_find(data, &"/Type /Page", at + 11);
+        }
+        if pages == 0 {
+            let count_at = pdf_find(data, &"/Count", 0);
+            if count_at >= 0 {
+                let n = pdf_parse_int_at(data, count_at + 6);
+                if n > 0 { pages = n; }
+            }
+        }
+        if pages == 0 || pdf_find(data, &"%%EOF", 0) < 0 {
+            error = "no pages or missing %%EOF";
+        }
+    }
+    let ok = error.len() == 0;
+    return PdfInfo {
+        ok: ok, error: error, version: version,
+        page_count: pages,
+        object_count: pdf_count_occurrences(data, &" 0 obj"),
+        title: pdf_read_title(data),
+        has_xref: pdf_find(data, &"startxref", 0) >= 0,
+        xref_valid: pdf_xref_table_valid(data),
+        encrypted: pdf_find(data, &"/Encrypt", 0) >= 0,
+        has_compressed_streams:
+            pdf_find(data, &"/FlateDecode", 0) >= 0
+    };
+}
+
+// ---- stream decoding + ToUnicode (closure71-b) ----
+
+fn pdf_byte_slice(data: &String, start: Int,
+                  end: Int) -> String {
+    var out = "";
+    var i = start;
+    while i < end && i < data.len() {
+        out = out + byte_string(data.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+struct PdfStream {
+    obj: Int,
+    body: String
+}
+
+// Object number of the "N 0 obj" enclosing position `at`,
+// -1 when none. Byte scan backwards for " obj" preceded
+// by "<digits> 0".
+fn pdf_obj_id_before(data: &String, at: Int) -> Int {
+    var i = at - 4;
+    while i >= 0 {
+        if data.byte_at(i) == 32 && data.byte_at(i + 1) == 111
+            && data.byte_at(i + 2) == 98
+            && data.byte_at(i + 3) == 106 {
+            // expect "<id> 0" before this space
+            var j = i - 1;
+            if j >= 0 && data.byte_at(j) == 48 {
+                j = j - 1;
+                if j >= 0 && data.byte_at(j) == 32 {
+                    j = j - 1;
+                    var id = 0;
+                    var mult = 1;
+                    var digits = 0;
+                    while j >= 0 && data.byte_at(j) >= 48
+                        && data.byte_at(j) <= 57 {
+                        id = id + (data.byte_at(j) - 48) * mult;
+                        mult = mult * 10;
+                        digits = digits + 1;
+                        j = j - 1;
+                    }
+                    if digits > 0 { return id; }
+                }
+            }
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn pdf_ascii85_decode(data: &String) -> Option<String> {
+    var out = "";
+    var group: List<Int> = [];
+    var i = 0;
+    if data.len() >= 2 && data.byte_at(0) == 60
+        && data.byte_at(1) == 126 {
+        i = 2;
+    }
+    while i < data.len() {
+        let b = data.byte_at(i);
+        i = i + 1;
+        if b == 126 { break; }
+        if b == 122 && group.len() == 0 {
+            out = out + byte_string(0) + byte_string(0)
+                + byte_string(0) + byte_string(0);
+        } else if b >= 33 && b <= 117 {
+            group.push(b - 33);
+            if group.len() == 5 {
+                var v = group[0];
+                var k = 1;
+                while k < 5 {
+                    v = v * 85 + group[k];
+                    k = k + 1;
+                }
+                out = out + byte_string((v >> 24) & 255)
+                    + byte_string((v >> 16) & 255)
+                    + byte_string((v >> 8) & 255)
+                    + byte_string(v & 255);
+                group = [];
+            }
+        } else if b != 32 && b != 9 && b != 10 && b != 13
+            && b != 12 && b != 0 {
+            return Option::None;
+        }
+    }
+    if group.len() == 1 {
+        return Option::None;
+    }
+    if group.len() > 1 {
+        var v = group[0];
+        var k = 1;
+        while k < 5 {
+            let d = if k < group.len() { group[k] }
+                    else { 84 };
+            v = v * 85 + d;
+            k = k + 1;
+        }
+        var bytes = byte_string((v >> 24) & 255)
+            + byte_string((v >> 16) & 255)
+            + byte_string((v >> 8) & 255)
+            + byte_string(v & 255);
+        out = out + pdf_byte_slice(&bytes, 0, group.len() - 1);
+    }
+    return Option::Some(out);
+}
+
+fn pdf_asciihex_decode(data: &String) -> String {
+    var out = "";
+    var hi = 0 - 1;
+    var i = 0;
+    while i < data.len() && data.byte_at(i) != 62 {
+        let v = pdf_hex_value(data.byte_at(i));
+        if v >= 0 {
+            if hi < 0 {
+                hi = v;
+            } else {
+                out = out + byte_string(hi * 16 + v);
+                hi = 0 - 1;
+            }
+        }
+        i = i + 1;
+    }
+    if hi >= 0 { out = out + byte_string(hi * 16); }
+    return out;
+}
+
+// PNG-predictor unfiltering (DecodeParms /Predictor >= 10,
+// one byte per pixel component row layout /Columns wide).
+// Returns None for layouts this does not claim.
+fn pdf_unpredict(data: &String, columns: Int)
+        -> Option<String> {
+    if columns <= 0 {
+        return Option::None;
+    }
+    let row_len = columns + 1;
+    if data.len() % row_len != 0 {
+        return Option::None;
+    }
+    var out = "";
+    var prev: List<Int> = [];
+    prev.resize(columns, 0);
+    var at = 0;
+    while at < data.len() {
+        let filter = data.byte_at(at);
+        var row: List<Int> = [];
+        var x = 0;
+        while x < columns {
+            let raw = data.byte_at(at + 1 + x);
+            let left = if x > 0 { row[x - 1] } else { 0 };
+            let up = prev[x];
+            let up_left = if x > 0 { prev[x - 1] }
+                          else { 0 };
+            var v = raw;
+            if filter == 1 {
+                v = raw + left;
+            } else if filter == 2 {
+                v = raw + up;
+            } else if filter == 3 {
+                v = raw + (left + up) / 2;
+            } else if filter == 4 {
+                let p = left + up - up_left;
+                var pa = p - left;
+                if pa < 0 { pa = 0 - pa; }
+                var pb = p - up;
+                if pb < 0 { pb = 0 - pb; }
+                var pc = p - up_left;
+                if pc < 0 { pc = 0 - pc; }
+                var pred = up_left;
+                if pa <= pb && pa <= pc {
+                    pred = left;
+                } else if pb <= pc {
+                    pred = up;
+                }
+                v = raw + pred;
+            } else if filter != 0 {
+                return Option::None;
+            }
+            row.push(v & 255);
+            x = x + 1;
+        }
+        x = 0;
+        while x < columns {
+            out = out + byte_string(row[x]);
+            x = x + 1;
+        }
+        prev = row;
+        at = at + row_len;
+    }
+    return Option::Some(out);
+}
+
+// Pairwise join (one-char-at-a-time concat is quadratic).
+fn pdf_join_pieces(parts: &List<String>) -> String {
+    var cur: List<String> = [];
+    var i = 0;
+    while i < parts.len() {
+        cur.push(parts[i].slice(0, parts[i].len()));
+        i = i + 1;
+    }
+    if cur.len() == 0 { return ""; }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var j = 0;
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(&cur[j] + &cur[j + 1]);
+            } else {
+                next.push(cur[j].slice(0, cur[j].len()));
+            }
+            j = j + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
+
+// LZWDecode (PDF 32000 7.4.4): MSB-first codes, 256 is
+// clear-table, 257 end-of-data, table entries from 258,
+// code width 9..12 bits. EarlyChange=1 (the default)
+// widens the code one entry earlier than EarlyChange=0:
+// after appending an entry the width grows when
+// table_len + early_change reaches 2^width. A code that
+// is neither in the table nor the one-past-the-end
+// KwKwK case, or a truncated code, gives None -- the
+// stream is skipped, never guessed at. Output is capped
+// at 64 MiB so a hostile stream cannot expand unbounded.
+fn pdf_lzw_decode(data: &String, early_change: Int)
+        -> Option<String> {
+    if early_change != 0 && early_change != 1 {
+        return Option::None;
+    }
+    var table: List<String> = [];
+    var b = 0;
+    while b < 256 {
+        table.push(byte_string(b));
+        b = b + 1;
+    }
+    table.push("");
+    table.push("");
+    var pieces: List<String> = [];
+    var out_len = 0;
+    var prev = "";
+    var have_prev = false;
+    var width = 9;
+    var bit_pos = 0;
+    let total_bits = data.len() * 8;
+    while bit_pos + width <= total_bits {
+        var code = 0;
+        var k = 0;
+        while k < width {
+            let at = bit_pos + k;
+            let bit = (data.byte_at(at / 8)
+                >> (7 - at % 8)) & 1;
+            code = code * 2 + bit;
+            k = k + 1;
+        }
+        bit_pos = bit_pos + width;
+        if code == 256 {
+            table = [];
+            b = 0;
+            while b < 256 {
+                table.push(byte_string(b));
+                b = b + 1;
+            }
+            table.push("");
+            table.push("");
+            prev = "";
+            have_prev = false;
+            width = 9;
+        } else if code == 257 {
+            return Option::Some(pdf_join_pieces(&pieces));
+        } else if !have_prev {
+            if code >= 256 {
+                return Option::None;
+            }
+            pieces.push(table[code].slice(0, 1));
+            out_len = out_len + 1;
+            prev = table[code].slice(0, 1);
+            have_prev = true;
+        } else {
+            var entry = "";
+            if code < table.len() {
+                entry = table[code].slice(
+                    0, table[code].len());
+            } else if code == table.len() {
+                entry = prev.slice(0, prev.len())
+                    + prev.slice(0, 1);
+            } else {
+                return Option::None;
+            }
+            if entry.len() == 0 {
+                return Option::None;
+            }
+            out_len = out_len + entry.len();
+            if out_len > 67108864 {
+                return Option::None;
+            }
+            pieces.push(entry.slice(0, entry.len()));
+            table.push(prev.slice(0, prev.len())
+                + entry.slice(0, 1));
+            if table.len() + early_change
+                    >= (1 << width) && width < 12 {
+                width = width + 1;
+            }
+            prev = entry;
+        }
+    }
+    // Ran out of bits without an end-of-data code: only
+    // an entirely empty stream is accepted.
+    if data.len() == 0 {
+        return Option::Some("");
+    }
+    return Option::None;
+}
+
+// RunLengthDecode (PDF 32000 7.4.5): a length byte
+// 0..127 copies that many + 1 literal bytes, 129..255
+// repeats the next byte 257 - length times, 128 is EOD.
+fn pdf_runlength_decode(data: &String) -> Option<String> {
+    var pieces: List<String> = [];
+    var out_len = 0;
+    var i = 0;
+    while i < data.len() {
+        let n = data.byte_at(i);
+        i = i + 1;
+        if n == 128 {
+            return Option::Some(pdf_join_pieces(&pieces));
+        } else if n < 128 {
+            let count = n + 1;
+            if i + count > data.len() {
+                return Option::None;
+            }
+            pieces.push(pdf_byte_slice(data, i, i + count));
+            out_len = out_len + count;
+            i = i + count;
+        } else {
+            if i >= data.len() {
+                return Option::None;
+            }
+            let count = 257 - n;
+            var run = "";
+            var k = 0;
+            while k < count {
+                run = run + byte_string(data.byte_at(i));
+                k = k + 1;
+            }
+            pieces.push(run);
+            out_len = out_len + count;
+            i = i + 1;
+        }
+        if out_len > 67108864 {
+            return Option::None;
+        }
+    }
+    return Option::Some(pdf_join_pieces(&pieces));
+}
+
+// General DecodeParms predictor (closure72-b).
+// Predictor 1: identity. Predictor 2: TIFF horizontal
+// differencing, 8-bit components, each sample adds the
+// sample `colors` positions to its left. Predictor
+// >= 10: PNG row filters, row byte length from
+// columns*colors*bits_per_component, left distance
+// ceil(colors*bits/8) bytes. Layouts outside these
+// (TIFF with bits != 8, bad geometry) give None.
+fn pdf_unpredict_ex(data: &String, predictor: Int,
+                    columns: Int, colors: Int,
+                    bits_per_component: Int)
+        -> Option<String> {
+    if predictor == 1 {
+        return Option::Some(
+            pdf_byte_slice(data, 0, data.len()));
+    }
+    if columns <= 0 || colors <= 0 || colors > 32
+        || bits_per_component <= 0
+        || bits_per_component > 16 {
+        return Option::None;
+    }
+    if predictor == 2 {
+        if bits_per_component != 8 {
+            return Option::None;
+        }
+        let row_len = columns * colors;
+        if data.len() % row_len != 0 {
+            return Option::None;
+        }
+        var pieces: List<String> = [];
+        var at = 0;
+        while at < data.len() {
+            var row: List<Int> = [];
+            var x = 0;
+            while x < row_len {
+                var v = data.byte_at(at + x);
+                if x >= colors {
+                    v = v + row[x - colors];
+                }
+                row.push(v & 255);
+                x = x + 1;
+            }
+            var text = "";
+            x = 0;
+            while x < row_len {
+                text = text + byte_string(row[x]);
+                x = x + 1;
+            }
+            pieces.push(text);
+            at = at + row_len;
+        }
+        return Option::Some(pdf_join_pieces(&pieces));
+    }
+    if predictor < 10 {
+        return Option::None;
+    }
+    let row_len = (columns * colors
+        * bits_per_component + 7) / 8;
+    var bpp = (colors * bits_per_component + 7) / 8;
+    if bpp < 1 { bpp = 1; }
+    if data.len() % (row_len + 1) != 0 {
+        return Option::None;
+    }
+    var pieces: List<String> = [];
+    var prev: List<Int> = [];
+    prev.resize(row_len, 0);
+    var at = 0;
+    while at < data.len() {
+        let filter = data.byte_at(at);
+        if filter > 4 {
+            return Option::None;
+        }
+        var row: List<Int> = [];
+        var x = 0;
+        while x < row_len {
+            let raw = data.byte_at(at + 1 + x);
+            let left = if x >= bpp { row[x - bpp] }
+                       else { 0 };
+            let up = prev[x];
+            let up_left = if x >= bpp { prev[x - bpp] }
+                          else { 0 };
+            var v = raw;
+            if filter == 1 {
+                v = raw + left;
+            } else if filter == 2 {
+                v = raw + up;
+            } else if filter == 3 {
+                v = raw + (left + up) / 2;
+            } else if filter == 4 {
+                let p = left + up - up_left;
+                var pa = p - left;
+                if pa < 0 { pa = 0 - pa; }
+                var pb = p - up;
+                if pb < 0 { pb = 0 - pb; }
+                var pc = p - up_left;
+                if pc < 0 { pc = 0 - pc; }
+                var pred = up_left;
+                if pa <= pb && pa <= pc {
+                    pred = left;
+                } else if pb <= pc {
+                    pred = up;
+                }
+                v = raw + pred;
+            }
+            row.push(v & 255);
+            x = x + 1;
+        }
+        var text = "";
+        x = 0;
+        while x < row_len {
+            text = text + byte_string(row[x]);
+            x = x + 1;
+        }
+        pieces.push(text);
+        prev = row;
+        at = at + row_len + 1;
+    }
+    return Option::Some(pdf_join_pieces(&pieces));
+}
+
+// Decode one stream body per its dictionary region.
+// Unknown filters (DCTDecode, CCITTFaxDecode, ...) give
+// None: the stream is skipped, never guessed at.
+fn pdf_decode_stream(dict: &String, raw: &String)
+        -> Option<String> {
+    // Filter names in dictionary order = application order.
+    var kinds: List<Int> = [];
+    var positions: List<Int> = [];
+    let names = ["/FlateDecode", "/ASCII85Decode",
+        "/ASCIIHexDecode", "/LZWDecode", "/DCTDecode",
+        "/CCITTFaxDecode", "/JBIG2Decode", "/JPXDecode",
+        "/Crypt", "/Fl", "/A85", "/AHx", "/LZW", "/DCT",
+        "/RunLengthDecode", "/RL"];
+    var n = 0;
+    while n < names.len() {
+        var at = pdf_find(dict, &names[n], 0);
+        while at >= 0 {
+            // Abbreviations must not be a prefix of a
+            // longer name ("/Fl" inside "/FlateDecode").
+            let after = at + names[n].len();
+            let after_b = if after < dict.len() {
+                dict.byte_at(after)
+            } else { 0 };
+            let after_letter = (after_b >= 65
+                    && after_b <= 90)
+                || (after_b >= 97 && after_b <= 122);
+            if after >= dict.len() || !after_letter {
+                kinds.push(n);
+                positions.push(at);
+            }
+            at = pdf_find(dict, &names[n], at + 1);
+        }
+        n = n + 1;
+    }
+    // Insertion sort by position (few filters).
+    var a = 1;
+    while a < kinds.len() {
+        var b = a;
+        while b > 0 && positions[b] < positions[b - 1] {
+            let tk = kinds[b];
+            kinds[b] = kinds[b - 1];
+            kinds[b - 1] = tk;
+            let tp = positions[b];
+            positions[b] = positions[b - 1];
+            positions[b - 1] = tp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    var cur = pdf_byte_slice(raw, 0, raw.len());
+    var f = 0;
+    while f < kinds.len() {
+        let kind = kinds[f];
+        if kind == 0 || kind == 9 {
+            match media_zlib_decompress(&cur) {
+                Some(v) => { cur = v; },
+                None => {
+                    match media_inflate(&cur) {
+                        Some(v) => { cur = v; },
+                        None => { return Option::None; },
+                    };
+                },
+            };
+        } else if kind == 1 || kind == 10 {
+            match pdf_ascii85_decode(&cur) {
+                Some(v) => { cur = v; },
+                None => { return Option::None; },
+            };
+        } else if kind == 2 || kind == 11 {
+            cur = pdf_asciihex_decode(&cur);
+        } else if kind == 3 || kind == 12 {
+            var early = 1;
+            let ec_at = pdf_find(dict, &"/EarlyChange", 0);
+            if ec_at >= 0 {
+                early = pdf_parse_int_at(dict, ec_at + 12);
+            }
+            match pdf_lzw_decode(&cur, early) {
+                Some(v) => { cur = v; },
+                None => { return Option::None; },
+            };
+        } else if kind == 14 || kind == 15 {
+            match pdf_runlength_decode(&cur) {
+                Some(v) => { cur = v; },
+                None => { return Option::None; },
+            };
+        } else {
+            return Option::None;
+        }
+        f = f + 1;
+    }
+    let pred_at = pdf_find(dict, &"/Predictor", 0);
+    if pred_at >= 0 {
+        let predictor = pdf_parse_int_at(dict, pred_at + 10);
+        if predictor > 1 {
+            var columns = 1;
+            let col_at = pdf_find(dict, &"/Columns", 0);
+            if col_at >= 0 {
+                let c = pdf_parse_int_at(dict, col_at + 8);
+                if c > 0 { columns = c; }
+            }
+            var colors = 1;
+            let colors_at = pdf_find(dict, &"/Colors", 0);
+            if colors_at >= 0 {
+                let c = pdf_parse_int_at(
+                    dict, colors_at + 7);
+                if c > 0 { colors = c; }
+            }
+            var bits = 8;
+            let bits_at = pdf_find(
+                dict, &"/BitsPerComponent", 0);
+            if bits_at >= 0 {
+                let bv = pdf_parse_int_at(
+                    dict, bits_at + 17);
+                if bv > 0 { bits = bv; }
+            }
+            match pdf_unpredict_ex(&cur, predictor,
+                    columns, colors, bits) {
+                Some(v) => { cur = v; },
+                None => { return Option::None; },
+            };
+        }
+    }
+    return Option::Some(cur);
+}
+
+// Every stream in the document, decoded. Streams whose
+// filter chain is not claimed are omitted.
+fn pdf_streams(data: &String) -> List<PdfStream> {
+    var out: List<PdfStream> = [];
+    var at = pdf_find(data, &"stream", 0);
+    while at >= 0 {
+        let is_end = at >= 3
+            && data.byte_at(at - 3) == 101
+            && data.byte_at(at - 2) == 110
+            && data.byte_at(at - 1) == 100;
+        if !is_end {
+            var start = at + 6;
+            if start + 1 < data.len()
+                && data.byte_at(start) == 13
+                && data.byte_at(start + 1) == 10 {
+                start = start + 2;
+            } else if start < data.len()
+                && (data.byte_at(start) == 10
+                    || data.byte_at(start) == 13) {
+                start = start + 1;
+            }
+            let end_at = pdf_find(data, &"endstream", start);
+            if end_at >= 0 {
+                // Dictionary region: from the enclosing
+                // object's start, so a previous stream's
+                // /Length or /Filter never leaks in.
+                var dict_from = 0;
+                var obj_at = pdf_find(data, &" obj", 0);
+                while obj_at >= 0 && obj_at < at {
+                    dict_from = obj_at;
+                    obj_at = pdf_find(data, &" obj",
+                                      obj_at + 1);
+                }
+                let dict = pdf_byte_slice(data, dict_from, at);
+                var raw_end = end_at;
+                // Exact /Length wins when it is a direct
+                // integer that lands inside the stream.
+                let len_at = pdf_find(&dict, &"/Length", 0);
+                if len_at >= 0 {
+                    let declared = pdf_parse_int_at(
+                        &dict, len_at + 7);
+                    if declared > 0
+                        && start + declared <= end_at {
+                        raw_end = start + declared;
+                    }
+                }
+                if raw_end == end_at {
+                    while raw_end > start
+                        && (data.byte_at(raw_end - 1) == 10
+                            || data.byte_at(raw_end - 1)
+                                == 13) {
+                        raw_end = raw_end - 1;
+                    }
+                }
+                let raw = pdf_byte_slice(data, start, raw_end);
+                match pdf_decode_stream(&dict, &raw) {
+                    Some(body) => {
+                        out.push(PdfStream {
+                            obj: pdf_obj_id_before(data, at),
+                            body: body
+                        });
+                    },
+                    None => {},
+                };
+            }
+        }
+        at = pdf_find(data, &"stream", at + 6);
+    }
+    return out;
+}
+
+struct PdfCMap {
+    obj: Int,
+    code_bytes: Int,
+    codes: List<Int>,
+    texts: List<String>
+}
+
+fn pdf_hex_token_value(body: &String) -> Int {
+    var v = 0;
+    var i = 0;
+    while i < body.len() {
+        let d = pdf_hex_value(body.byte_at(i));
+        if d >= 0 { v = v * 16 + d; }
+        i = i + 1;
+    }
+    return v;
+}
+
+// Next <hex> token at/after `from` in a CMap body.
+// Returns [start, end_after_gt] packed as start*2^24+end
+// via two parallel calls is ugly; instead callers scan
+// with pdf_cmap_tokens below.
+fn pdf_cmap_tokens(body: &String, from: Int, to: Int)
+        -> List<String> {
+    var tokens: List<String> = [];
+    var i = from;
+    while i < to {
+        if body.byte_at(i) == 60
+            && !(i + 1 < to && body.byte_at(i + 1) == 60) {
+            var j = i + 1;
+            var tok = "";
+            while j < to && body.byte_at(j) != 62 {
+                tok = tok + byte_string(body.byte_at(j));
+                j = j + 1;
+            }
+            tokens.push(tok);
+            i = j + 1;
+        } else if body.byte_at(i) == 91 {
+            tokens.push("[");
+            i = i + 1;
+        } else if body.byte_at(i) == 93 {
+            tokens.push("]");
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    return tokens;
+}
+
+fn pdf_cmap_dst_text(hex: &String, bump: Int) -> String {
+    let text = pdf_decode_hex_body(&("FEFF" + hex));
+    if bump != 0 {
+    let cps = pdf_utf8_decode_cps(&text);
+    var out = "";
+    var i = 0;
+    while i < cps.len() {
+        var cp = cps[i];
+        if i == cps.len() - 1 { cp = cp + bump; }
+        out = out + pdf_utf8_encode_cp(cp);
+        i = i + 1;
+    }
+    return out;
+    }
+    return text;
+}
+
+fn pdf_parse_cmap(obj: Int, body: &String) -> PdfCMap {
+    var codes: List<Int> = [];
+    var texts: List<String> = [];
+    var code_bytes = 1;
+    var at = pdf_find(body, &"beginbfchar", 0);
+    while at >= 0 {
+        let end = pdf_find(body, &"endbfchar", at);
+        if end < 0 { break; }
+        let tokens = pdf_cmap_tokens(body, at, end);
+        var i = 0;
+        while i + 1 < tokens.len() {
+            if tokens[i].len() / 2 > code_bytes {
+                code_bytes = tokens[i].len() / 2;
+            }
+            codes.push(pdf_hex_token_value(&tokens[i]));
+            texts.push(pdf_cmap_dst_text(&tokens[i + 1], 0));
+            i = i + 2;
+        }
+        at = pdf_find(body, &"beginbfchar", end);
+    }
+    at = pdf_find(body, &"beginbfrange", 0);
+    while at >= 0 {
+        let end = pdf_find(body, &"endbfrange", at);
+        if end < 0 { break; }
+        let tokens = pdf_cmap_tokens(body, at, end);
+        var i = 0;
+        while i + 2 < tokens.len() {
+            let lo = pdf_hex_token_value(&tokens[i]);
+            let hi = pdf_hex_token_value(&tokens[i + 1]);
+            if tokens[i].len() / 2 > code_bytes {
+                code_bytes = tokens[i].len() / 2;
+            }
+            if tokens[i + 2] == "[" {
+                var k = i + 3;
+                var code = lo;
+                while k < tokens.len() && tokens[k] != "]"
+                    && code <= hi {
+                    codes.push(code);
+                    texts.push(pdf_cmap_dst_text(
+                        &tokens[k], 0));
+                    code = code + 1;
+                    k = k + 1;
+                }
+                i = k + 1;
+            } else {
+                var code = lo;
+                var bump = 0;
+                while code <= hi && bump < 65536 {
+                    codes.push(code);
+                    texts.push(pdf_cmap_dst_text(
+                        &tokens[i + 2], bump));
+                    code = code + 1;
+                    bump = bump + 1;
+                }
+                i = i + 3;
+            }
+        }
+        at = pdf_find(body, &"beginbfrange", end);
+    }
+    return PdfCMap { obj: obj, code_bytes: code_bytes,
+                     codes: codes, texts: texts };
+}
+
+// Map raw shown bytes through a CMap. Unmapped multi-byte
+// codes become U+FFFD (named, not invented); unmapped
+// single bytes pass through as-is.
+fn pdf_map_codes(raw: &String, cmap: &PdfCMap) -> String {
+    if cmap.codes.len() == 0 {
+        return pdf_byte_slice(raw, 0, raw.len());
+    }
+    let unit = cmap.code_bytes;
+    var out = "";
+    var i = 0;
+    while i + unit <= raw.len() {
+        var code = 0;
+        var k = 0;
+        while k < unit {
+            code = code * 256 + raw.byte_at(i + k);
+            k = k + 1;
+        }
+        var found = 0 - 1;
+        var m = 0;
+        while m < cmap.codes.len() {
+            if cmap.codes[m] == code { found = m; }
+            m = m + 1;
+        }
+        if found >= 0 {
+            out = out + cmap.texts[found]
+                .slice(0, cmap.texts[found].len());
+        } else if unit == 1 {
+            out = out + byte_string(code);
+        } else {
+            out = out + pdf_utf8_encode_cp(65533);
+        }
+        i = i + unit;
+    }
+    while i < raw.len() {
+        out = out + byte_string(raw.byte_at(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Font resource name -> CMap object, from "/ToUnicode N 0 R"
+// inside font object F and "/Name F 0 R" in resources.
+// Parallel lists; empty when the document has no CMap.
+fn pdf_font_cmaps(data: &String, cmaps: &List<PdfCMap>)
+        -> (List<String>, List<Int>) {
+    var names: List<String> = [];
+    var objs: List<Int> = [];
+    var at = pdf_find(data, &"/ToUnicode", 0);
+    while at >= 0 {
+        let cmap_obj = pdf_parse_int_at(data, at + 10);
+        let font_obj = pdf_obj_id_before(data, at);
+        if cmap_obj > 0 && font_obj > 0 {
+            // Find "/Name <font_obj> 0 R" resource entries.
+            let needle = " " + to_string(font_obj) + " 0 R";
+            var hit = pdf_find(data, &needle, 0);
+            while hit >= 0 {
+                var j = hit - 1;
+                var name = "";
+                while j >= 0 && ((data.byte_at(j) >= 65
+                        && data.byte_at(j) <= 90)
+                    || (data.byte_at(j) >= 97
+                        && data.byte_at(j) <= 122)
+                    || (data.byte_at(j) >= 48
+                        && data.byte_at(j) <= 57)
+                    || data.byte_at(j) == 95
+                    || data.byte_at(j) == 45
+                    || data.byte_at(j) == 43) {
+                    name = byte_string(data.byte_at(j)) + name;
+                    j = j - 1;
+                }
+                if j >= 0 && data.byte_at(j) == 47
+                    && name.len() > 0 {
+                    names.push(name);
+                    objs.push(cmap_obj);
+                }
+                hit = pdf_find(data, &needle, hit + 1);
+            }
+        }
+        at = pdf_find(data, &"/ToUnicode", at + 10);
+    }
+    return (names, objs);
+}
+
+fn pdf_copy_ints(xs: &List<Int>) -> List<Int> {
+    var out: List<Int> = [];
+    var i = 0;
+    while i < xs.len() { out.push(xs[i]); i = i + 1; }
+    return out;
+}
+fn pdf_copy_strings(xs: &List<String>) -> List<String> {
+    var out: List<String> = [];
+    var i = 0;
+    while i < xs.len() {
+        out.push(xs[i].slice(0, xs[i].len()));
+        i = i + 1;
+    }
+    return out;
+}
+fn pdf_cmap_clone(c: &PdfCMap) -> PdfCMap {
+    return PdfCMap { obj: c.obj, code_bytes: c.code_bytes,
+        codes: pdf_copy_ints(&c.codes),
+        texts: pdf_copy_strings(&c.texts) };
+}
+
+fn pdf_pick_cmap(cmaps: &List<PdfCMap>, font_name: &String,
+                 names: &List<String>,
+                 objs: &List<Int>) -> PdfCMap {
+    var i = 0;
+    while i < names.len() {
+        if names[i] == font_name {
+            var k = 0;
+            while k < cmaps.len() {
+                if cmaps[k].obj == objs[i] {
+                    return pdf_cmap_clone(&cmaps[k]);
+                }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Single-CMap fallback only when no font-resource
+    // mapping could be read at all; with mappings known,
+    // an unmapped font (e.g. plain Helvetica /F1) must
+    // NOT inherit another font's CMap.
+    if cmaps.len() == 1 && names.len() == 0 {
+        return pdf_cmap_clone(&cmaps[0]);
+    }
+    return PdfCMap { obj: 0 - 1, code_bytes: 1,
+                     codes: [], texts: [] };
+}
+
+// Extract shown text from one content stream body.
+// Literal and hex strings shown with Tj / ' / " and inside
+// TJ arrays (a TJ kern <= -250 thousandths of an em is a
+// word space, as pdftotext treats it); T* / ' / " start a
+// new line; /Name .. Tf selects the ToUnicode CMap.
+fn pdf_extract_content(body: &String,
+                       cmaps: &List<PdfCMap>,
+                       names: &List<String>,
+                       objs: &List<Int>) -> String {
+    var out = "";
+    var font_name = "";
+    var cmap = pdf_pick_cmap(cmaps, &font_name, names, objs);
+    var in_array = 0;
+    var pending_space = false;
+    var i = 0;
+    while i < body.len() {
+        let b = body.byte_at(i);
+        if b == 47 {
+            // /Name -- remember it; Tf makes it current.
+            var j = i + 1;
+            var name = "";
+            while j < body.len()
+                && body.byte_at(j) != 32
+                && body.byte_at(j) != 10
+                && body.byte_at(j) != 13
+                && body.byte_at(j) != 9
+                && body.byte_at(j) != 47
+                && body.byte_at(j) != 60
+                && body.byte_at(j) != 62
+                && body.byte_at(j) != 91
+                && body.byte_at(j) != 93
+                && body.byte_at(j) != 40
+                && body.byte_at(j) != 41 {
+                name = name + byte_string(body.byte_at(j));
+                j = j + 1;
+            }
+            // Look ahead: <size> Tf ?
+            var k = j;
+            var saw_tf = false;
+            var steps = 0;
+            while k < body.len() && steps < 24 {
+                if body.byte_at(k) == 84
+                    && k + 1 < body.len()
+                    && body.byte_at(k + 1) == 102 {
+                    saw_tf = true;
+                }
+                k = k + 1;
+                steps = steps + 1;
+            }
+            if saw_tf && name.len() > 0 {
+                font_name = name;
+                cmap = pdf_pick_cmap(cmaps, &font_name,
+                                     names, objs);
+            }
+            i = j;
+        } else if b == 91 {
+            in_array = in_array + 1;
+            i = i + 1;
+        } else if b == 93 {
+            if in_array > 0 { in_array = in_array - 1; }
+            pending_space = false;
+            i = i + 1;
+        } else if b == 45 && in_array > 0 {
+            // TJ kern number: -250 or tighter = word gap.
+            let v = pdf_parse_int_at(body, i + 1);
+            if v >= 250 { pending_space = true; }
+            i = i + 1;
+            while i < body.len() && body.byte_at(i) >= 48
+                && body.byte_at(i) <= 57 {
+                i = i + 1;
+            }
+        } else if b == 40 || (b == 60
+                && !(i + 1 < body.len()
+                     && body.byte_at(i + 1) == 60)) {
+            var raw = "";
+            var end = 0 - 1;
+            if b == 40 {
+                end = pdf_literal_end(body, i);
+                if end >= 0 {
+                    var inner = "";
+                    var j = i + 1;
+                    while j < end - 1 {
+                        inner = inner
+                            + byte_string(body.byte_at(j));
+                        j = j + 1;
+                    }
+                    raw = pdf_unescape(&inner);
+                }
+            } else {
+                var j = i + 1;
+                var hex = "";
+                while j < body.len()
+                    && body.byte_at(j) != 62 {
+                    hex = hex + byte_string(body.byte_at(j));
+                    j = j + 1;
+                }
+                if j < body.len() {
+                    end = j + 1;
+                    raw = pdf_decode_hex_body(&hex);
+                    // A FEFF BOM was already decoded to
+                    // UTF-8 by pdf_decode_hex_body; only
+                    // map when it stayed raw bytes.
+                    if hex.len() >= 4
+                        && (hex.slice(0, 4) == "FEFF"
+                            || hex.slice(0, 4) == "feff") {
+                        cmap = PdfCMap { obj: 0 - 1,
+                            code_bytes: 1, codes: [],
+                            texts: [] };
+                        raw = pdf_map_codes(&raw, &cmap);
+                        cmap = pdf_pick_cmap(cmaps,
+                            &font_name, names, objs);
+                        // fall through with raw as text
+                        var k2 = end;
+                        while k2 < body.len()
+                            && (body.byte_at(k2) == 32
+                                || body.byte_at(k2) == 10
+                                || body.byte_at(k2) == 13
+                                || body.byte_at(k2) == 9) {
+                            k2 = k2 + 1;
+                        }
+                        var shown2 = in_array > 0;
+                        if k2 + 1 < body.len()
+                            && body.byte_at(k2) == 84
+                            && body.byte_at(k2 + 1) == 106 {
+                            shown2 = true;
+                        }
+                        if shown2 {
+                            if pending_space
+                                && out.len() > 0 {
+                                out = out + " ";
+                            }
+                            pending_space = false;
+                            out = out + raw;
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            if end < 0 {
+                i = body.len();
+            } else {
+                var k = end;
+                while k < body.len()
+                    && (body.byte_at(k) == 32
+                        || body.byte_at(k) == 10
+                        || body.byte_at(k) == 13
+                        || body.byte_at(k) == 9) {
+                    k = k + 1;
+                }
+                var shown = in_array > 0;
+                var newline = false;
+                if k + 1 < body.len()
+                    && body.byte_at(k) == 84
+                    && body.byte_at(k + 1) == 106 {
+                    shown = true;
+                }
+                if k < body.len()
+                    && (body.byte_at(k) == 39
+                        || body.byte_at(k) == 34) {
+                    shown = true;
+                    newline = true;
+                }
+                if shown {
+                    if newline && out.len() > 0
+                        && out.byte_at(out.len() - 1) != 10 {
+                        out = out + "\n";
+                    }
+                    if pending_space && out.len() > 0
+                        && out.byte_at(out.len() - 1) != 10
+                        && out.byte_at(out.len() - 1) != 32 {
+                        out = out + " ";
+                    }
+                    pending_space = false;
+                    out = out + pdf_map_codes(&raw, &cmap);
+                }
+                i = end;
+            }
+        } else if b == 84 && i + 1 < body.len()
+            && body.byte_at(i + 1) == 42 {
+            if out.len() > 0
+                && out.byte_at(out.len() - 1) != 10 {
+                out = out + "\n";
+            }
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// Extract the document's shown text, one line per shown
+// line, pages in stream order. Decodes FlateDecode /
+// ASCII85Decode / ASCIIHexDecode content streams and
+// applies ToUnicode CMaps; streams with unclaimed filters
+// (DCT images, CCITT, ...) and encrypted documents yield
+// no invented text.
+fn pdf_extract_text(data: &String) -> String {
+    if pdf_find(data, &"%PDF-", 0) != 0 {
+        return "";
+    }
+    if pdf_find(data, &"/Encrypt", 0) >= 0 {
+        return "";
+    }
+    let streams = pdf_streams(data);
+    var cmaps: List<PdfCMap> = [];
+    var s = 0;
+    while s < streams.len() {
+        if pdf_find(&streams[s].body, &"beginbfchar", 0) >= 0
+            || pdf_find(&streams[s].body,
+                        &"beginbfrange", 0) >= 0 {
+            cmaps.push(pdf_parse_cmap(streams[s].obj,
+                                      &streams[s].body));
+        }
+        s = s + 1;
+    }
+    let (names, objs) = pdf_font_cmaps(data, &cmaps);
+    var out = "";
+    s = 0;
+    var saw_content = false;
+    while s < streams.len() {
+        let body = streams[s].body.slice(
+            0, streams[s].body.len());
+        if pdf_find(&body, &"BT", 0) >= 0
+            && (pdf_find(&body, &"Tj", 0) >= 0
+                || pdf_find(&body, &"TJ", 0) >= 0) {
+            saw_content = true;
+            let text = pdf_extract_content(&body, &cmaps,
+                                           &names, &objs);
+            if text.len() > 0 {
+                if out.len() > 0 { out = out + "\n"; }
+                out = out + text;
+            }
+        }
+        s = s + 1;
+    }
+    if !saw_content && streams.len() == 0 {
+        // Stream-less oddity: scan the whole file as before.
+        return pdf_extract_content(data, &cmaps, &names,
+                                   &objs);
+    }
+    return out;
 }

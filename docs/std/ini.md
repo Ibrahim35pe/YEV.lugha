@@ -99,7 +99,7 @@ port=8080
 
 ## Functions
 
-49 top-level functions. Methods on the types above are documented by their declarations in `std/ini.yev` and by `yevc doc std/ini.yev`.
+53 top-level functions. Methods on the types above are documented by their declarations in `std/ini.yev` and by `yevc doc std/ini.yev`.
 
 ```text
 fn ini_join_pieces(parts: &List<String>) -> String
@@ -129,7 +129,11 @@ fn ini_defaults(ini: &Ini) -> List<String>
 fn ini_entry_count(ini: &Ini) -> Int
 fn ini_remove_option(ini: &mut Ini, section: &String, key: &String) -> Bool
 fn ini_remove_section(ini: &mut Ini, section: &String) -> Bool
+fn ini_codepoint_at(s: &String, i: Int) -> (Int, Int)
+fn ini_nd_digit(cp: Int) -> Int
+fn ini_is_unicode_space(cp: Int) -> Bool
 fn ini_strip_underscores(t: &String) -> Option<String>
+fn ini_normalize_number(s: &String) -> Option<String>
 fn ini_parse_int_text(s: &String) -> Option<Int>
 fn ini_get_int(ini: &Ini, section: &String, key: &String) -> Option<Int>
 fn ini_parse_float_text(s: &String) -> Option<Float>

@@ -1,6 +1,9 @@
 # `std/cat3_playlist.yev`
 
 YEV cat3 playlist library (written in YEV, group3 sweep).
+Public name: `playlist` (closure70-b alias; the file
+and API keep their historical `cat3_playlist` names for
+compatibility -- import `std/cat3_playlist.yev`).
 
 std/audio.yev + std/sound.yev synthesise and analyse sound;
 a music app above them still needs the queue every large
@@ -25,7 +28,42 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat3_playlist.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat3_playlist.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat3_playlist.yev (see docs/std/cat3_playlist.md).
+// Build and run: yevc run examples/std/cat3_playlist.yev
+// Expected stdout:
+// count=2
+// total_ms=380000
+// current=One
+// next=Two
+// m3u_roundtrip=2
+import "../../std/cat3_playlist.yev";
+fn main() -> Int {
+    var pl = cat3_playlist_new();
+    let _a = cat3_playlist_add(&mut pl, &"One", &"one.mp3", 180000);
+    let _b = cat3_playlist_add(&mut pl, &"Two", &"two.mp3", 200000);
+    println("count=" + to_string(cat3_playlist_count(&pl)));
+    println("total_ms=" + to_string(cat3_playlist_total_ms(&pl)));
+    println("current=" + cat3_playlist_current_title(&pl));
+    let _n = cat3_playlist_next(&mut pl);
+    println("next=" + cat3_playlist_current_title(&pl));
+    let back = cat3_playlist_from_m3u(&cat3_playlist_to_m3u(&pl));
+    println("m3u_roundtrip=" + to_string(cat3_playlist_count(&back)));
+    return 0;
+}
+```
+
+Output:
+
+```output
+count=2
+total_ms=380000
+current=One
+next=Two
+m3u_roundtrip=2
+```
 
 ## Types
 

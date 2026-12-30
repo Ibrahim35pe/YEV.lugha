@@ -1,6 +1,6 @@
 # The standard library
 
-The standard library is 131 units in `std/`, every one written in
+The standard library is 162 units in `std/`, every one written in
 YEV itself — from `core`, `text`, `collections`, `math`, `time`
 (with the full embedded IANA database, 498 zones) and
 `localization` (105 locales) to TLS 1.2/1.3, HTTP/2, QUIC, DNS,
@@ -10,8 +10,9 @@ camera, location, sensors and more, whose platform-independent
 decision logic is tested here and whose hardware adapters are
 device-stage work).
 
-Every unit has a reference page in [docs/std/](../std/README.md)
-with a runnable, output-verified example. The catalogued packages
+Every unit has a reference page in [docs/std/](../std/README.md);
+All 162 units have a runnable, output-verified example
+in `examples/std/`. The catalogued packages
 of spec chapter 20 (`yev.core` through `yev.localization`) state
 each function's effect, errors, approximate cost and permission
 requirements, in the unit header and its closure document.

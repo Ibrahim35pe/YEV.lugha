@@ -1,0 +1,20 @@
+// Runnable example for std/cat3_image_extra.yev (see docs/std/cat3_image_extra.md).
+// Build and run: yevc run examples/std/cat3_image_extra.yev
+// Expected stdout:
+// qoi=true
+// roundtrip=16x16
+// format=qoi
+// webp_bad=false
+import "../../std/cat3_image_extra.yev";
+fn main() -> Int {
+    let canvas = img_test_pattern(16, 16);
+    let qoi = cat3_qoi_encode(&canvas);
+    println("qoi=" + to_string(cat3_qoi_is_qoi(&qoi)));
+    match cat3_qoi_decode(&qoi) {
+        Some(back) => println("roundtrip=" + to_string(back.w) + "x" + to_string(back.h)),
+        None => println("roundtrip=failed"),
+    };
+    println("format=" + cat3_img_format_name(&qoi));
+    println("webp_bad=" + to_string(cat3_webp_probe(&"not webp").ok));
+    return 0;
+}
