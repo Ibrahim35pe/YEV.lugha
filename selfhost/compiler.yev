@@ -40,9 +40,10 @@
 //     and docs/closure32-b.md.
 //     fn main() -> Int is required; its value is the exit code.
 //   - Types: Int, Bool, String, Unit, Float, Float32, Int8,
-//     Int16, Int32, Byte, UInt16, UInt32, UInt64, Char
+//     Int16, Int32, Byte, UInt16, UInt32, UInt64, Char,
+//     Int128, UInt128, Float16
 //     (aliases Int64/UInt8/Float64 canonicalize), List<T>,
-//     Option<T>,
+//     Array<T, N>, dyn Trait, Option<T>,
 //     Result<T, E>, declared struct/enum/class types, Self inside
 //     impl/trait/class methods, and &T / &mut T
 //     (borrows are erased: the value itself is passed; ownership
@@ -106,6 +107,13 @@
 //     closure69-c Arabic-safe char API (byte_len, byte_slice,
 //     char_count, char_at, first_char, last_char, chars,
 //     slice_chars, is_valid_utf8; yev_str_char_op).
+//     Closure71-a slice semantics, identical to Stage 0:
+//     a bound inside a character traps only when the whole
+//     string is valid UTF-8; an already-invalid string is
+//     a byte buffer (binary file/network/codec data) and
+//     slices at arbitrary byte offsets, and an empty slice
+//     never traps. Valid Arabic text keeps the boundary
+//     trap exactly.
 //     List methods: len, is_empty, push, pop, get, remove,
 //     insert, clear, contains (scalar/Bool/String elements;
 //     Float contains is NaN-aware).
@@ -183,7 +191,15 @@
 //     IPv4 only)/tcp_send/tcp_recv/tcp_close/tcp_set_timeout,
 //     and udp_bind/udp_connect/udp_send/udp_send_to/udp_recv/
 //     udp_recv_from/udp_peer_host/udp_peer_port/udp_local_port/
-//     udp_close/udp_set_timeout with syscall semantics.
+//     udp_close/udp_set_timeout with syscall semantics, and
+//     proc_run(argv, stdin, timeout_ms, cwd, extra_env) ->
+//     Result<List<String>, Int> (execve directly, no shell,
+//     separate stdout/stderr capture, stdin fed while
+//     draining, timeout kills the process group, extra_env
+//     overlays the inherited environment, empty cwd
+//     inherits, Err(errno) when the program cannot start;
+//     each captured stream is capped at 64 MiB here before
+//     Err(27), where Stage 0 allows 128 MiB).
 //   - Lazy generators, channels, select, cancellation,
 //     defer/guard, type aliases, named/default arguments,
 //     pipeline `|>`, properties and const expressions
@@ -237,11 +253,48 @@
 //     record, union, when, spread lists, guard let, local
 //     functions and Char classification into the subset
 //     above. See docs/closure7-selfhost.md.
-// Not supported (each a clear subset error, never silent):
-// RAII destructors (`fn drop`), Array<T,N>, dyn Trait,
-// associated types, companion objects, lazy/static fields,
-// multiple bounds, Int128/UInt128/Float16, rich imports,
-// method/associated-function overloading.
+//   - Stage 5 forms via the same desugar (closure25-c,
+//     closure26-a, closure28-e, closure29-d, closure30-a/b,
+//     closure32-a/c; header corrected in closure70-a, which
+//     re-proved the fixed point on the merged tree):
+//     RAII destructors (`fn drop(self: &mut Self)` at scope
+//     exit in reverse order, on overwrite, on move into a
+//     call and on break/continue; fields in reverse order;
+//     explicit `value.drop()` is E102), Array<T, N>
+//     (length-checked literals in typed positions, nested,
+//     indexing/index assignment, for-each, deep equality;
+//     wrong length and printing are E102), dyn Trait
+//     (generic traits, Self-returning methods,
+//     associated-type bindings `dyn Iter<Item = Int>` and
+//     defaults, supertrait methods, `dyn B` -> `dyn A`
+//     upcasts, &dyn parameters, List<dyn Trait>), associated
+//     types (defaults, `T::Item`, `Counter::Item`, bound
+//     constraints `T: Iter<Item = Int>`), companion objects,
+//     lazy/static fields, multiple bounds (`T: A + B`),
+//     Int128/UInt128/Float16 (suffixed literals, arithmetic,
+//     exact float-to-wide conversion), rich imports
+//     (`import "lib.yev" as geo;`, grouped selection with
+//     renaming, `pub import` re-export, conditional
+//     imports), and method/associated-function overloading
+//     by argument type. Declared limits, never silent
+//     miscompilation: an unfixed associated type or a
+//     generic method through dyn is E205; a dyn Self
+//     argument of a different concrete type panics by name
+//     here where Stage 0 unwraps unchecked; closure71-a
+//     closed the bare-temporary no-drop and the unused
+//     Option<drop-type> defects in both implementations
+//     (a bare owned temporary now drops at statement end);
+//     closure72-a closed the field/method-receiver
+//     temporary remainder in both (`make(7).n` and
+//     `make(7).get()` destroy the receiver once the
+//     value exists, sparing a moved-out field; shapes
+//     whose types cannot be resolved here, async/dyn
+//     receivers and bound method values are named in
+//     docs/closure72-a.md); Array has
+//     no const-generic N
+//     expression or checked List conversion; trait renaming
+//     under rich imports has no renaming effect. See
+//     docs/closure70-a.md for the full remainder list.
 //   - Async/await (wave 8): `async fn` and the specification
 //     form `fn f(...) async -> T` for free functions (generic
 //     included), methods, associated functions, trait
@@ -4613,7 +4666,14 @@ fn add_var(ctx: &mut Ctx, name: &String, mutable: Int, ty: Int) -> Int {
         ctx.slots[ctx.count] = slot;
         ctx.muts[ctx.count] = mutable;
         ctx.var_tys[ctx.count] = ty;
-        ctx.var_must_use[ctx.count] = "";
+        // closure70-a: var_must_use is parallel to names;
+        // never index past its end if a direct writer
+        // (closure captures) left it shorter.
+        if ctx.count < ctx.var_must_use.len() {
+            ctx.var_must_use[ctx.count] = "";
+        } else {
+            ctx.var_must_use.push("");
+        }
     } else {
         ctx.names.push(dup(name));
         ctx.slots.push(slot);
@@ -5657,7 +5717,7 @@ fn runtime_asm() -> String {
     parts.push(".Lgc_st_stack:\n    cmp r12, r13\n    jae .Lgc_st_next\n    mov rdi, [r12]\n    call yev_gc_mark_word\n    add r12, 8\n    jmp .Lgc_st_stack\n.Lgc_st_next:\n    add rbx, 320\n    inc r14\n    jmp .Lgc_st_loop\n    # roots: .bss before the allocator internals\n.Lgc_scan_bss1:\n    lea r12, [rip + yev_bss_start]\n    lea r13, [rip + yev_gc_internal_start]\n.Lgc_scan_bss1_loop:\n    cmp r12, r13\n    jae .Lgc_scan_bss2\n    mov rdi, [r12]\n    call yev_gc_mark_word\n    add r12, 8\n    jmp .Lgc_scan_bss1_loop\n    # roots: .bss after the allocator internals\n.Lgc_scan_bss2:\n    lea r12, [rip + yev_gc_internal_end]\n    lea r13, [rip + yev_bss_end]\n.Lgc_scan_bss2_loop:\n    cmp r12, r13\n    jae .Lgc_drain\n    mov rdi, [r12]\n    call yev_gc_mark_word\n    add r12, 8\n    jmp .Lgc_scan_bss2_loop\n    # drain the mark stack, scanning payload words\n.Lgc_drain:\n    mov rax, [rip + yev_gc_mark_len]\n    test rax, rax\n    jz .Lgc_overflow_check\n    dec rax\n    mov [rip + yev_gc_mark_len], rax\n    mov rcx, [rip + yev_gc_mark_stack]\n    mov r14, [rcx + rax * 8]\n    mov rax, [r14]\n    and rax, -16\n    lea r15, [r14 + rax + 16]\n    add r14, 16\n.Lgc_drain_loop:\n    cmp r14, r15\n    jae .Lgc_drain\n    mov rdi, [r14]\n    call yev_gc_mark_word\n    add r14, 8\n    jmp .Lgc_drain_loop\n.Lgc_overflow_check:\n    mov rax, [rip + yev_gc_overflow]\n    test rax, rax\n    jz .Lgc_sweep\n    # Mark stack could not grow: rescan every marked\n    # block's payload until a pass adds no overflow.\n    mov qword ptr [rip + yev_gc_overflow], 0\n    mov r12, [rip + yev_heap_all]\n.Lgc_rescan:\n    test r12, r12\n    jz .Lgc_drain\n    mov rbx, [r12 + 8]\n    mov rax, [r12]\n    test rax, 1\n    jz .Lgc_rescan_next\n    and rax, -16\n    lea r15, [r12 + rax + 16]\n    lea r14, [r12 + 16]\n.Lgc_rescan_loop:\n    cmp r14, r15\n    jae .Lgc_rescan_next\n    mov rdi, [r14]\n    call yev_gc_mark_word\n    add r14, 8\n    jmp .Lgc_rescan_loop\n.Lgc_rescan_next:\n    mov r12, rbx\n    jmp .Lgc_rescan\n    # sweep: coalesce adjacent free blocks per chunk,\n    # rebuild bins and the all-blocks list, return empty\n    # chunks/pages to the OS.\n    # locals: +0 chunk idx, +8 chunk ptr, +16 base,\n    # +24 used_end, +32 p, +40 free_run, +48 dirty,\n    # +56 any_live, +64 is_current, +72 live_total,\n    # +80 all_new, +88 own stack top, +96 scratch\n.Lgc_sweep:\n    lea r12, [rip + yev_gc_bins]\n    xor ecx, ecx\n.Lgc_clear_bins:\n    cmp rcx, 128\n    jae .Lgc_sweep_init\n    mov qword ptr [r12 + rcx * 8], 0\n    inc rcx\n    jmp .Lgc_clear_bins\n.Lgc_sweep_init:\n    mov qword ptr [rsp], 0\n    mov qword ptr [rsp + 72], 0\n    mov qword ptr [rsp + 80], 0\n.Lgc_chunk_loop:\n    mov rax, [rsp]\n    cmp rax, [rip + yev_gc_nchunks]\n    jae .Lgc_sweep_done\n    lea rcx, [rip + yev_gc_chunks]\n    mov rax, [rsp]\n    shl rax, 5\n    add rcx, rax\n    mov [rsp + 8], rcx\n    mov rax, [rcx]\n    mov [rsp + 16], rax\n    mov rax, [rcx + 16]\n    mov [rsp + 24], rax\n    mov qword ptr [rsp + 56], 0\n    mov rax, [rsp + 16]\n    mov [rsp + 32], rax\n.Lgc_prescan:\n    mov rax, [rsp + 32]\n    cmp rax, [rsp + 24]\n    jae .Lgc_prescan_done\n    mov rcx, [rax]\n    test rcx, 1\n    jz .Lgc_prescan_next\n    mov qword ptr [rsp + 56], 1\n.Lgc_prescan_next:\n    and rcx, -16\n    add rax, rcx\n    add rax, 16\n    mov [rsp + 32], rax\n    jmp .Lgc_prescan\n.Lgc_prescan_done:\n    mov qword ptr [rsp + 64], 0\n    mov rax, [rsp + 8]\n    cmp rax, [rip + yev_gc_cur_chunk]\n    jne .Lgc_chunk_empty_check\n    mov qword ptr [rsp + 64], 1\n.Lgc_chunk_empty_check:\n    cmp qword ptr [rsp + 56], 0\n    jne .Lgc_chunk_walk_init\n    mov rax, [rsp + 24]\n    cmp rax, [rsp + 16]\n    je .Lgc_chunk_next\n    cmp qword ptr [rsp + 64], 0\n    je .Lgc_chunk_munmap\n    mov rax, [rsp + 24]\n    sub rax, [rsp + 16]\n    cmp rax, 16777216\n    jb .Lgc_chunk_walk_init\n    # empty current chunk: reset the bump pointer and\n    # release its resident pages; it stays mapped for\n    # reuse. Granule entries for the used range are\n    # cleared so stale words cannot find old headers.\n    mov rax, [rsp + 16]\n    mov [rip + yev_heap_cur], rax\n    mov rcx, [rsp + 8]\n    mov [rcx + 16], rax\n    mov rax, [rsp + 24]\n    sub rax, [rsp + 16]\n    shr rax, 8\n    mov rcx, [rsp + 8]\n    mov rcx, [rcx + 24]\n    xor edx, edx\n.Lgc_chunk_reset_granule:\n    cmp rdx, rax\n    ja .Lgc_chunk_reset_madvise\n    mov qword ptr [rcx + rdx * 8], 0\n    inc rdx\n    jmp .Lgc_chunk_reset_granule\n.Lgc_chunk_reset_madvise:\n    mov rcx, [rsp + 8]\n    mov rsi, [rcx + 8]\n    sub rsi, [rcx]\n    mov rdi, [rcx]\n    mov rdx, 4\n    mov rax, 28\n    syscall\n    jmp .Lgc_chunk_next\n.Lgc_chunk_munmap:\n    # wholly empty non-current chunk: unmap it and its\n    # granule table, shift the chunk array down.\n    mov rcx, [rsp + 8]\n    mov rsi, [rcx + 8]\n    sub rsi, [rcx]\n    mov [rsp + 96], rsi\n    mov rdi, [rcx]\n    mov rax, 11\n    syscall\n    mov rcx, [rsp + 8]\n    mov rdi, [rcx + 24]\n    mov rsi, [rsp + 96]\n    shr rsi, 5\n    mov rax, 11\n    syscall\n    mov rax, [rip + yev_gc_nchunks]\n    dec rax\n    mov [rip + yev_gc_nchunks], rax\n    mov rcx, [rsp]\n.Lgc_chunk_shift:\n    cmp rcx, [rip + yev_gc_nchunks]\n    jae .Lgc_chunk_loop\n    lea rdx, [rip + yev_gc_chunks]\n    mov rax, rcx\n    shl rax, 5\n    lea rsi, [rdx + rax]\n    lea rdi, [rsi + 32]\n    mov rax, [rdi]\n    mov [rsi], rax\n    mov rax, [rdi + 8]\n    mov [rsi + 8], rax\n    mov rax, [rdi + 16]\n    mov [rsi + 16], rax\n    mov rax, [rdi + 24]\n    mov [rsi + 24], rax\n    # cur_chunk pointer follows its entry when shifted\n    cmp [rip + yev_gc_cur_chunk], rdi\n    jne .Lgc_chunk_shift_next\n    mov [rip + yev_gc_cur_chunk], rsi\n.Lgc_chunk_shift_next:\n    inc rcx\n    jmp .Lgc_chunk_shift\n.Lgc_chunk_walk_init:\n    mov qword ptr [rsp + 40], 0\n    mov qword ptr [rsp + 48], 0\n    mov rax, [rsp + 16]\n    mov [rsp + 32], rax\n.Lgc_walk:\n    mov rax, [rsp + 32]\n    cmp rax, [rsp + 24]\n    jae .Lgc_walk_trailing\n    mov rcx, [rax]\n    mov rdx, rcx\n    and rdx, -16\n    lea rsi, [rax + rdx + 16]\n    mov [rsp + 96], rsi\n    test rcx, 1\n    jz .Lgc_walk_free\n    cmp qword ptr [rsp + 40], 0\n    je .Lgc_walk_live\n    mov rdi, [rsp + 40]\n    mov rsi, [rsp + 32]\n    mov rdx, [rsp + 80]\n    call yev_gc_flush_free\n    mov [rsp + 80], rax\n    mov qword ptr [rsp + 40], 0\n.Lgc_walk_live:\n    mov rax, [rsp + 32]\n    mov rcx, [rax]\n    and rcx, -16\n    mov [rax], rcx\n    add rcx, 16\n    add [rsp + 72], rcx\n    mov rcx, [rsp + 80]\n    mov [rax + 8], rcx\n    mov [rsp + 80], rax\n    jmp .Lgc_walk_next\n.Lgc_walk_free:\n    cmp qword ptr [rsp + 40], 0\n    jne .Lgc_walk_merge\n    mov rax, [rsp + 32]\n    mov [rsp + 40], rax\n    jmp .Lgc_walk_next\n.Lgc_walk_merge:\n    mov qword ptr [rsp + 48], 1\n.Lgc_walk_next:\n    mov rax, [rsp + 96]\n    mov [rsp + 32], rax\n    jmp .Lgc_walk\n.Lgc_walk_trailing:\n    cmp qword ptr [rsp + 40], 0\n    je .Lgc_chunk_granule\n    cmp qword ptr [rsp + 64], 0\n    je .Lgc_trailing_flush\n    mov rax, [rsp + 24]\n    cmp rax, [rip + yev_heap_cur]\n    jne .Lgc_trailing_flush\n    # trailing free run in the current chunk returns to\n    # the bump pointer; release its pages when large\n");
     parts.push("    mov rax, [rsp + 40]\n    mov [rip + yev_heap_cur], rax\n    mov rcx, [rsp + 8]\n    mov [rcx + 16], rax\n    mov qword ptr [rsp + 48], 1\n    mov rax, [rsp + 24]\n    sub rax, [rsp + 40]\n    cmp rax, 1048576\n    jb .Lgc_chunk_granule\n    mov rax, [rsp + 40]\n    add rax, 24\n    add rax, 4095\n    and rax, -4096\n    mov rcx, [rsp + 24]\n    and rcx, -4096\n    sub rcx, rax\n    cmp rcx, 65536\n    jb .Lgc_chunk_granule\n    mov rdi, rax\n    mov rsi, rcx\n    mov rdx, 4\n    mov rax, 28\n    syscall\n    jmp .Lgc_chunk_granule\n.Lgc_trailing_flush:\n    mov rdi, [rsp + 40]\n    mov rsi, [rsp + 24]\n    mov rdx, [rsp + 80]\n    call yev_gc_flush_free\n    mov [rsp + 80], rax\n.Lgc_chunk_granule:\n    cmp qword ptr [rsp + 48], 0\n    je .Lgc_chunk_next\n    # coalescing/trimming moved headers: rebuild this\n    # chunk's granule table from the surviving blocks.\n    # Zero up to the pre-trim used end ([rsp + 24]) so\n    # stale entries in a trimmed trailing region cannot\n    # send a later mark walk into payload bytes.\n    mov rax, [rsp + 24]\n    sub rax, [rsp + 16]\n    shr rax, 8\n    mov rcx, [rsp + 8]\n    mov rcx, [rcx + 24]\n    xor edx, edx\n.Lgc_granule_zero:\n    cmp rdx, rax\n    ja .Lgc_granule_walk_init\n    mov qword ptr [rcx + rdx * 8], 0\n    inc rdx\n    jmp .Lgc_granule_zero\n.Lgc_granule_walk_init:\n    mov rax, [rsp + 16]\n    mov [rsp + 32], rax\n.Lgc_granule_walk:\n    mov rcx, [rsp + 8]\n    mov rax, [rsp + 32]\n    cmp rax, [rcx + 16]\n    jae .Lgc_chunk_next\n    mov rdx, [rax]\n    and rdx, -16\n    lea rsi, [rax + rdx + 16]\n    mov [rsp + 96], rsi\n    mov rcx, [rsp + 8]\n    mov r10, [rcx + 24]\n    mov rdx, rax\n    sub rdx, [rsp + 16]\n    shr rdx, 8\n    lea r11, [rax + 14]\n    mov rax, [rsp + 96]\n    add r11, rax\n    sub r11, [rsp + 32]\n    sub r11, [rsp + 16]\n    shr r11, 8\n.Lgc_granule_set:\n    cmp rdx, r11\n    ja .Lgc_granule_next\n    cmp qword ptr [r10 + rdx * 8], 0\n    jne .Lgc_granule_set_next\n    mov rax, [rsp + 32]\n    mov [r10 + rdx * 8], rax\n.Lgc_granule_set_next:\n    inc rdx\n    jmp .Lgc_granule_set\n.Lgc_granule_next:\n    mov rax, [rsp + 96]\n    mov [rsp + 32], rax\n    jmp .Lgc_granule_walk\n.Lgc_chunk_next:\n    inc qword ptr [rsp]\n    jmp .Lgc_chunk_loop\n.Lgc_sweep_done:\n    mov rax, [rsp + 80]\n    mov [rip + yev_heap_all], rax\n    mov rax, [rsp + 72]\n    mov [rip + yev_gc_live], rax\n    mov qword ptr [rip + yev_gc_since], 0\n    call yev_gc_resume_world\n    add rsp, 104\n    pop rbp\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n.Lgc_ret0:\n    ret\n.Lgc_skip:\n    # Skipped (thread registering, no entry stack, or\n    # handshake abort): retry after half the churn window\n    # instead of on every allocation miss.\n    mov rax, [rip + yev_gc_since]\n    shr rax, 1\n    mov [rip + yev_gc_since], rax\n    add rsp, 104\n    pop rbp\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\n.Lgc_no_stack:\n    # No mark stack: never collect again (safe fallback).\n    mov qword ptr [rip + yev_gc_disabled], 1\n    add rsp, 104\n    pop rbp\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_gc_collect_end:\n\n# alloc_zero core: rdi = size -> rax = zeroed payload.\n# Caller holds the allocator lock and has saved every\n# register on the stack for the root scan.\nyev_alloc_core:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    push rbp\n    push rax\n    push rcx\n    push rdx\n    push rsi\n    push rdi\n    push r8\n    push r9\n    push r10\n    push r11\n    mov rbx, rdi\n    add rbx, 15\n    and rbx, -16\n    cmp rbx, 16\n    jae .Laz_size_ok\n    mov rbx, 16\n.Laz_size_ok:\n    xor r15d, r15d\n    # Churn-triggered collection even when a bin hit\n    # would satisfy this allocation: splitting a large\n    # coalesced run must not starve the collector.\n    mov rax, [rip + yev_gc_disabled]\n    test rax, rax\n    jnz .Laz_search_bins\n    mov rax, [rip + yev_gc_live]\n    shr rax, 1\n    add rax, 16777216\n    mov rcx, [rip + yev_gc_since]\n    cmp rcx, rax\n    jbe .Laz_search_bins\n    mov r15, 1\n    push rbx\n    call yev_gc_collect\n    pop rbx\n.Laz_search_bins:\n    mov rdi, rbx\n    call yev_gc_bin_index\n    mov r12, rax\n    lea r14, [rax + 4]\n    cmp r14, 128\n    jbe .Laz_bin_range_ok\n    mov r14, 128\n.Laz_bin_range_ok:\n.Laz_bin_loop:\n    cmp r12, r14\n    jae .Laz_search_large\n    lea r13, [rip + yev_gc_bins]\n    lea r13, [r13 + r12 * 8]\n    mov rcx, [r13]\n    mov r10, 128\n.Laz_block_loop:\n    test rcx, rcx\n    jz .Laz_next_bin\n    mov rax, [rcx]\n    and rax, -16\n    cmp rax, rbx\n    jae .Laz_found\n    lea r13, [rcx + 16]\n    mov rcx, [r13]\n    dec r10\n    jnz .Laz_block_loop\n.Laz_next_bin:\n    inc r12\n    jmp .Laz_bin_loop\n.Laz_found:\n    # unlink rcx (size rax) from its bin\n    mov rdx, [rcx + 16]\n    mov [r13], rdx\n    mov r14, rcx\n    lea rdx, [rbx + 64]\n    cmp rax, rdx\n    jb .Laz_use_whole\n    # split the remainder back into its bin\n    lea r13, [r14 + rbx + 16]\n    mov rcx, rax\n    sub rcx, rbx\n    sub rcx, 16\n    mov rdx, rcx\n    or rdx, 2\n    mov [r13], rdx\n    mov rdx, [r14 + 8]\n    mov [r13 + 8], rdx\n    mov [r14 + 8], r13\n    mov [r14], rbx\n    mov rdi, r13\n    call yev_gc_bin_push\n    mov rax, rbx\n    jmp .Laz_zero\n.Laz_use_whole:\n    mov [r14], rax\n.Laz_zero:\n    # Point granule entries that start inside this\n    # block straight at its header. Without this, a\n    # mark walk for a block split from a coalesced run\n    # traverses every earlier split (the gen-1 compile\n    # was quadratic). Entries for the partial first\n    # granule keep the earliest touching header.\n    push rax\n    xor r8d, r8d\n    mov r9, [rip + yev_gc_nchunks]\n    lea r10, [rip + yev_gc_chunks]\n.Laz_gran_chunk:\n    cmp r8, r9\n    jae .Laz_gran_done\n    mov rax, r8\n    shl rax, 5\n    lea r11, [r10 + rax]\n    cmp r14, [r11]\n    jb .Laz_gran_next\n    cmp r14, [r11 + 16]\n    jae .Laz_gran_next\n    mov rcx, r14\n    sub rcx, [r11]\n    add rcx, 255\n    shr rcx, 8\n    mov rdx, [rsp]\n    lea rdx, [r14 + rdx + 16]\n    sub rdx, [r11]\n    add rdx, 255\n    shr rdx, 8\n    mov rsi, [r11 + 24]\n.Laz_gran_set:\n    cmp rcx, rdx\n    jae .Laz_gran_done\n    mov [rsi + rcx * 8], r14\n    inc rcx\n    jmp .Laz_gran_set\n.Laz_gran_next:\n    inc r8\n    jmp .Laz_gran_chunk\n.Laz_gran_done:\n    pop rax\n    lea rcx, [r14 + 16]\n    xor edx, edx\n.Laz_zero_loop:\n    cmp rdx, rax\n    jae .Laz_account\n    mov qword ptr [rcx + rdx], 0\n    add rdx, 8\n    jmp .Laz_zero_loop\n.Laz_account:\n    mov rax, [rip + yev_gc_since]\n    lea rax, [rax + rbx + 16]\n    mov [rip + yev_gc_since], rax\n    lea rax, [r14 + 16]\n    jmp .Laz_ret\n    # Coalesced free runs sit in large bins; a small\n    # allocation must be able to split one instead of\n    # bump-allocating past it (batch 9: without this the\n    # gen-1 compile grew past 4 GiB).\n.Laz_search_large:\n    cmp r12, 128\n    jae .Laz_miss\n    lea r13, [rip + yev_gc_bins]\n    lea r13, [r13 + r12 * 8]\n    mov rcx, [r13]\n    mov r10, 128\n.Laz_large_loop:\n    test rcx, rcx\n    jz .Laz_large_next\n    mov rax, [rcx]\n    and rax, -16\n    cmp rax, rbx\n    jae .Laz_found\n    lea r13, [rcx + 16]\n");
     parts.push("    mov rcx, [r13]\n    dec r10\n    jnz .Laz_large_loop\n.Laz_large_next:\n    inc r12\n    jmp .Laz_search_large\n.Laz_miss:\n    test r15, r15\n    jnz .Laz_bump\n    mov r15, 1\n    mov rax, [rip + yev_gc_disabled]\n    test rax, rax\n    jnz .Laz_bump\n    # collect only after enough churn since the last one\n    mov rax, [rip + yev_gc_live]\n    shr rax, 1\n    add rax, 16777216\n    mov rcx, [rip + yev_gc_since]\n    cmp rcx, rax\n    jbe .Laz_bump\n    call yev_gc_collect\n    jmp .Laz_search_bins\n.Laz_bump:\n    mov rax, [rip + yev_heap_cur]\n    test rax, rax\n    jz .Laz_need_chunk\n    lea rcx, [rax + rbx + 16]\n    cmp rcx, [rip + yev_heap_end]\n    ja .Laz_need_chunk\n    mov [rip + yev_heap_cur], rcx\n    mov rdx, [rip + yev_gc_cur_chunk]\n    mov [rdx + 16], rcx\n    mov r14, rax\n    mov [r14], rbx\n    mov rax, [rip + yev_heap_all]\n    mov [r14 + 8], rax\n    mov [rip + yev_heap_all], r14\n    # granule table entries for this block\n    mov rdx, [rip + yev_gc_cur_chunk]\n    mov r10, [rdx + 24]\n    mov rcx, r14\n    sub rcx, [rdx]\n    shr rcx, 8\n    lea r11, [r14 + rbx + 15]\n    sub r11, [rdx]\n    shr r11, 8\n.Laz_granule_loop:\n    cmp rcx, r11\n    ja .Laz_bump_zero\n    cmp qword ptr [r10 + rcx * 8], 0\n    jne .Laz_granule_next\n    mov [r10 + rcx * 8], r14\n.Laz_granule_next:\n    inc rcx\n    jmp .Laz_granule_loop\n.Laz_bump_zero:\n    mov rax, rbx\n    jmp .Laz_zero\n.Laz_need_chunk:\n    test r15, r15\n    jnz .Laz_new_chunk\n    mov r15, 1\n    mov rax, [rip + yev_gc_disabled]\n    test rax, rax\n    jnz .Laz_new_chunk\n    call yev_gc_collect\n    jmp .Laz_search_bins\n.Laz_new_chunk:\n    mov rax, [rip + yev_gc_nchunks]\n    cmp rax, 64\n    jae .Laz_oom\n    mov r12, 1073741824\n    lea rcx, [rbx + 8192]\n    cmp rcx, r12\n    jbe .Laz_chunk_size_ok\n    mov r12, rcx\n    add r12, 4095\n    and r12, -4096\n.Laz_chunk_size_ok:\n    mov rax, 9\n    xor edi, edi\n    mov rsi, r12\n    mov rdx, 3\n    mov r10, 34\n    mov r8, -1\n    xor r9d, r9d\n    syscall\n    cmp rax, -4095\n    jae .Laz_oom\n    mov r13, rax\n    mov rax, 9\n    xor edi, edi\n    mov rsi, r12\n    shr rsi, 5\n    mov rdx, 3\n    mov r10, 34\n    mov r8, -1\n    xor r9d, r9d\n    syscall\n    cmp rax, -4095\n    jae .Laz_oom\n    lea rcx, [rip + yev_gc_chunks]\n    mov rdx, [rip + yev_gc_nchunks]\n    shl rdx, 5\n    add rcx, rdx\n    mov [rcx], r13\n    lea rdx, [r13 + r12]\n    mov [rcx + 8], rdx\n    mov [rcx + 16], r13\n    mov [rcx + 24], rax\n    mov [rip + yev_gc_cur_chunk], rcx\n    mov rax, [rip + yev_gc_nchunks]\n    inc rax\n    mov [rip + yev_gc_nchunks], rax\n    mov [rip + yev_heap_cur], r13\n    lea rax, [r13 + r12]\n    mov [rip + yev_heap_end], rax\n    mov rax, [rip + yev_gc_heap_lo]\n    test rax, rax\n    jz .Laz_lo_set\n    cmp r13, rax\n    jae .Laz_hi_check\n.Laz_lo_set:\n    mov [rip + yev_gc_heap_lo], r13\n.Laz_hi_check:\n    lea rax, [r13 + r12]\n    cmp rax, [rip + yev_gc_heap_hi]\n    jbe .Laz_bump\n    mov [rip + yev_gc_heap_hi], rax\n    jmp .Laz_bump\n.Laz_oom:\n    jmp yev_oom\n.Laz_ret:\n    pop r11\n    pop r10\n    pop r9\n    pop r8\n    pop rdi\n    pop rsi\n    pop rdx\n    pop rcx\n    add rsp, 8\n    pop rbp\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\n\n# free core: rdi = payload pointer from the allocator.\n# Double free is ignored; the block returns to its bin.\n# Caller holds the allocator lock.\nyev_free_core:\n    test rdi, rdi\n    jz .Lf_done\n    push rbx\n    lea rbx, [rdi - 16]\n    mov rax, [rbx]\n    test rax, 2\n    jnz .Lf_pop\n    or rax, 2\n    mov [rbx], rax\n    mov rdi, rbx\n    call yev_gc_bin_push\n.Lf_pop:\n    pop rbx\n.Lf_done:\n    ret\n\n");
-    parts.push("yev_write_all:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n.Lyev_wa_loop:\n    test r13, r13\n    jz .Lyev_wa_done\n    mov rax, 1\n    mov rdi, rbx\n    mov rsi, r12\n    mov rdx, r13\n    syscall\n    test rax, rax\n    jle .Lyev_wa_done\n    add r12, rax\n    sub r13, rax\n    jmp .Lyev_wa_loop\n.Lyev_wa_done:\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_print_int:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 40\n    mov rbx, rsi\n    mov r13, rdx\n    lea r12, [rsp + 40]\n    mov rax, rdi\n    xor r8d, r8d\n    test rax, rax\n    jns .Lyev_pi_digits\n    mov r8, 1\n    neg rax\n.Lyev_pi_digits:\n    mov rcx, 10\n.Lyev_pi_loop:\n    xor edx, edx\n    div rcx\n    add dl, 48\n    dec r12\n    mov [r12], dl\n    test rax, rax\n    jnz .Lyev_pi_loop\n    test r8, r8\n    jz .Lyev_pi_write\n    dec r12\n    mov byte ptr [r12], 45\n.Lyev_pi_write:\n    lea rdx, [rsp + 40]\n    sub rdx, r12\n    mov rdi, r13\n    mov rsi, r12\n    call yev_write_all\n    test rbx, rbx\n    jz .Lyev_pi_done\n    lea rsi, [rip + .Lyev_newline]\n    mov rdi, r13\n    mov rdx, 1\n    call yev_write_all\n.Lyev_pi_done:\n    add rsp, 40\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_print_str:\n    push rbx\n    push r12\n    mov rbx, rsi\n    mov r12, rdx\n    mov rdx, [rdi]\n    lea rsi, [rdi + 8]\n    mov rdi, r12\n    call yev_write_all\n    test rbx, rbx\n    jz .Lyev_ps_done\n    lea rsi, [rip + .Lyev_newline]\n    mov rdi, r12\n    mov rdx, 1\n    call yev_write_all\n.Lyev_ps_done:\n    pop r12\n    pop rbx\n    ret\nyev_print_bool:\n    test rdi, rdi\n    jz .Lyev_pb_false\n    lea rdi, [rip + .Lyev_true_str]\n    jmp yev_print_str\n.Lyev_pb_false:\n    lea rdi, [rip + .Lyev_false_str]\n    jmp yev_print_str\nyev_bool_to_string:\n    test rdi, rdi\n    jz .Lyev_bts_false\n    lea rax, [rip + .Lyev_true_str]\n    ret\n.Lyev_bts_false:\n    lea rax, [rip + .Lyev_false_str]\n    ret\nyev_overflow:\n    lea rsi, [rip + .Lyev_msg_overflow]\n    mov rdi, 2\n    mov rdx, 22\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_div_zero:\n    lea rsi, [rip + .Lyev_msg_div_zero]\n    mov rdi, 2\n    mov rdx, 22\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_bounds:\n    lea rsi, [rip + .Lyev_msg_bounds]\n    mov rdi, 2\n    mov rdx, 30\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_str_bounds:\n    lea rsi, [rip + .Lyev_msg_str_bounds]\n    mov rdi, 2\n    mov rdx, 32\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_slice_boundary:\n    lea rsi, [rip + .Lyev_msg_slice_boundary]\n    mov rdi, 2\n    mov rdx, 55\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_shift_panic:\n    lea rsi, [rip + .Lyev_msg_shift]\n    mov rdi, 2\n    mov rdx, 31\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_match_panic:\n    lea rsi, [rip + .Lyev_msg_match]\n    mov rdi, 2\n    mov rdx, 27\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_no_value:\n    lea rsi, [rip + .Lyev_msg_no_value]\n    mov rdi, 2\n    mov rdx, 19\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_oom:\n    lea rsi, [rip + .Lyev_msg_oom]\n    mov rdi, 2\n    mov rdx, 20\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_panic_msg:\n    push rbx\n    mov rbx, rdi\n    lea rsi, [rip + .Lyev_msg_panic]\n    mov rdi, 2\n    mov rdx, 11\n    call yev_write_all\n    mov rdx, [rbx]\n    lea rsi, [rbx + 8]\n    mov rdi, 2\n    call yev_write_all\n    lea rsi, [rip + .Lyev_newline]\n    mov rdi, 2\n    mov rdx, 1\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_enum_make:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov r12, rsi\n    mov rdi, 16\n    call yev_alloc\n    mov [rax], rbx\n    mov [rax + 8], r12\n    pop r12\n    pop rbx\n    ret\nyev_str_concat:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov rdi, [rbx]\n    add rdi, [r12]\n    add rdi, 8\n    call yev_alloc\n    mov r13, rax\n    mov rcx, [rbx]\n    add rcx, [r12]\n    mov [r13], rcx\n    lea rsi, [rbx + 8]\n    lea rdi, [r13 + 8]\n    mov rcx, [rbx]\n    rep movsb\n    lea rsi, [r12 + 8]\n    mov rcx, [r12]\n    rep movsb\n    mov rax, r13\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_str_cmp:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov r12, rsi\n    xor r8d, r8d\n    mov rcx, [rbx]\n    cmp rcx, [r12]\n    jbe .Lyev_sc_loop\n    mov rcx, [r12]\n.Lyev_sc_loop:\n    cmp r8, rcx\n    jae .Lyev_sc_len\n    movzx eax, byte ptr [rbx + r8 + 8]\n    movzx edx, byte ptr [r12 + r8 + 8]\n    cmp eax, edx\n    jb .Lyev_sc_less\n    ja .Lyev_sc_greater\n    inc r8\n    jmp .Lyev_sc_loop\n.Lyev_sc_len:\n    mov rax, [rbx]\n    cmp rax, [r12]\n    jb .Lyev_sc_less\n    ja .Lyev_sc_greater\n    xor eax, eax\n    jmp .Lyev_sc_done\n.Lyev_sc_less:\n    mov rax, -1\n    jmp .Lyev_sc_done\n.Lyev_sc_greater:\n    mov rax, 1\n.Lyev_sc_done:\n    pop r12\n    pop rbx\n    ret\nyev_str_eq:\n    call yev_str_cmp\n    test rax, rax\n    sete al\n    movzx eax, al\n    ret\nyev_str_slice:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n    test r12, r12\n    js yev_str_bounds\n    cmp r13, [rbx]\n    ja yev_str_bounds\n    cmp r12, r13\n    jg yev_str_bounds\n    test r12, r12\n    jz .Lyev_slice_hi\n    cmp r12, [rbx]\n    jae .Lyev_slice_hi\n    movzx eax, byte ptr [rbx + r12 + 8]\n    and eax, 192\n    cmp eax, 128\n    je yev_slice_boundary\n.Lyev_slice_hi:\n    test r13, r13\n    jz .Lyev_slice_ok\n    cmp r13, [rbx]\n    jae .Lyev_slice_ok\n    movzx eax, byte ptr [rbx + r13 + 8]\n    and eax, 192\n    cmp eax, 128\n    je yev_slice_boundary\n.Lyev_slice_ok:\n    lea rdi, [r13 + 8]\n    sub rdi, r12\n");
+    parts.push("yev_write_all:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n.Lyev_wa_loop:\n    test r13, r13\n    jz .Lyev_wa_done\n    mov rax, 1\n    mov rdi, rbx\n    mov rsi, r12\n    mov rdx, r13\n    syscall\n    test rax, rax\n    jle .Lyev_wa_done\n    add r12, rax\n    sub r13, rax\n    jmp .Lyev_wa_loop\n.Lyev_wa_done:\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_print_int:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 40\n    mov rbx, rsi\n    mov r13, rdx\n    lea r12, [rsp + 40]\n    mov rax, rdi\n    xor r8d, r8d\n    test rax, rax\n    jns .Lyev_pi_digits\n    mov r8, 1\n    neg rax\n.Lyev_pi_digits:\n    mov rcx, 10\n.Lyev_pi_loop:\n    xor edx, edx\n    div rcx\n    add dl, 48\n    dec r12\n    mov [r12], dl\n    test rax, rax\n    jnz .Lyev_pi_loop\n    test r8, r8\n    jz .Lyev_pi_write\n    dec r12\n    mov byte ptr [r12], 45\n.Lyev_pi_write:\n    lea rdx, [rsp + 40]\n    sub rdx, r12\n    mov rdi, r13\n    mov rsi, r12\n    call yev_write_all\n    test rbx, rbx\n    jz .Lyev_pi_done\n    lea rsi, [rip + .Lyev_newline]\n    mov rdi, r13\n    mov rdx, 1\n    call yev_write_all\n.Lyev_pi_done:\n    add rsp, 40\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_print_str:\n    push rbx\n    push r12\n    mov rbx, rsi\n    mov r12, rdx\n    mov rdx, [rdi]\n    lea rsi, [rdi + 8]\n    mov rdi, r12\n    call yev_write_all\n    test rbx, rbx\n    jz .Lyev_ps_done\n    lea rsi, [rip + .Lyev_newline]\n    mov rdi, r12\n    mov rdx, 1\n    call yev_write_all\n.Lyev_ps_done:\n    pop r12\n    pop rbx\n    ret\nyev_print_bool:\n    test rdi, rdi\n    jz .Lyev_pb_false\n    lea rdi, [rip + .Lyev_true_str]\n    jmp yev_print_str\n.Lyev_pb_false:\n    lea rdi, [rip + .Lyev_false_str]\n    jmp yev_print_str\nyev_bool_to_string:\n    test rdi, rdi\n    jz .Lyev_bts_false\n    lea rax, [rip + .Lyev_true_str]\n    ret\n.Lyev_bts_false:\n    lea rax, [rip + .Lyev_false_str]\n    ret\nyev_overflow:\n    lea rsi, [rip + .Lyev_msg_overflow]\n    mov rdi, 2\n    mov rdx, 22\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_div_zero:\n    lea rsi, [rip + .Lyev_msg_div_zero]\n    mov rdi, 2\n    mov rdx, 22\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_bounds:\n    lea rsi, [rip + .Lyev_msg_bounds]\n    mov rdi, 2\n    mov rdx, 30\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_str_bounds:\n    lea rsi, [rip + .Lyev_msg_str_bounds]\n    mov rdi, 2\n    mov rdx, 32\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_slice_boundary:\n    lea rsi, [rip + .Lyev_msg_slice_boundary]\n    mov rdi, 2\n    mov rdx, 55\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_shift_panic:\n    lea rsi, [rip + .Lyev_msg_shift]\n    mov rdi, 2\n    mov rdx, 31\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_match_panic:\n    lea rsi, [rip + .Lyev_msg_match]\n    mov rdi, 2\n    mov rdx, 27\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_no_value:\n    lea rsi, [rip + .Lyev_msg_no_value]\n    mov rdi, 2\n    mov rdx, 19\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_oom:\n    lea rsi, [rip + .Lyev_msg_oom]\n    mov rdi, 2\n    mov rdx, 20\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_panic_msg:\n    push rbx\n    mov rbx, rdi\n    lea rsi, [rip + .Lyev_msg_panic]\n    mov rdi, 2\n    mov rdx, 11\n    call yev_write_all\n    mov rdx, [rbx]\n    lea rsi, [rbx + 8]\n    mov rdi, 2\n    call yev_write_all\n    lea rsi, [rip + .Lyev_newline]\n    mov rdi, 2\n    mov rdx, 1\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_enum_make:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov r12, rsi\n    mov rdi, 16\n    call yev_alloc\n    mov [rax], rbx\n    mov [rax + 8], r12\n    pop r12\n    pop rbx\n    ret\nyev_str_concat:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov rdi, [rbx]\n    add rdi, [r12]\n    add rdi, 8\n    call yev_alloc\n    mov r13, rax\n    mov rcx, [rbx]\n    add rcx, [r12]\n    mov [r13], rcx\n    lea rsi, [rbx + 8]\n    lea rdi, [r13 + 8]\n    mov rcx, [rbx]\n    rep movsb\n    lea rsi, [r12 + 8]\n    mov rcx, [r12]\n    rep movsb\n    mov rax, r13\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_str_cmp:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov r12, rsi\n    xor r8d, r8d\n    mov rcx, [rbx]\n    cmp rcx, [r12]\n    jbe .Lyev_sc_loop\n    mov rcx, [r12]\n.Lyev_sc_loop:\n    cmp r8, rcx\n    jae .Lyev_sc_len\n    movzx eax, byte ptr [rbx + r8 + 8]\n    movzx edx, byte ptr [r12 + r8 + 8]\n    cmp eax, edx\n    jb .Lyev_sc_less\n    ja .Lyev_sc_greater\n    inc r8\n    jmp .Lyev_sc_loop\n.Lyev_sc_len:\n    mov rax, [rbx]\n    cmp rax, [r12]\n    jb .Lyev_sc_less\n    ja .Lyev_sc_greater\n    xor eax, eax\n    jmp .Lyev_sc_done\n.Lyev_sc_less:\n    mov rax, -1\n    jmp .Lyev_sc_done\n.Lyev_sc_greater:\n    mov rax, 1\n.Lyev_sc_done:\n    pop r12\n    pop rbx\n    ret\nyev_str_eq:\n    call yev_str_cmp\n    test rax, rax\n    sete al\n    movzx eax, al\n    ret\nyev_str_slice:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n    test r12, r12\n    js yev_str_bounds\n    cmp r13, [rbx]\n    ja yev_str_bounds\n    cmp r12, r13\n    jg yev_str_bounds\n    cmp r12, r13\n    je .Lyev_slice_ok\n    test r12, r12\n    jz .Lyev_slice_hi\n    cmp r12, [rbx]\n    jae .Lyev_slice_hi\n    movzx eax, byte ptr [rbx + r12 + 8]\n    and eax, 192\n    cmp eax, 128\n    je .Lyev_slice71_check\n.Lyev_slice_hi:\n    test r13, r13\n    jz .Lyev_slice_ok\n    cmp r13, [rbx]\n    jae .Lyev_slice_ok\n    movzx eax, byte ptr [rbx + r13 + 8]\n    and eax, 192\n    cmp eax, 128\n    je .Lyev_slice71_check\n    jmp .Lyev_slice_ok\n.Lyev_slice71_check:\n    xor ecx, ecx\n    mov r8, [rbx]\n.Lyev_slice71_scan:\n    cmp rcx, r8\n    jae yev_slice_boundary\n    movzx r9d, byte ptr [rbx + rcx + 8]\n    cmp r9, 128\n    jb .Lyev_slice71_ascii\n    cmp r9, 194\n    jb .Lyev_slice_ok\n    cmp r9, 224\n    jb .Lyev_slice71_want2\n    cmp r9, 240\n    jb .Lyev_slice71_want3\n    cmp r9, 244\n    ja .Lyev_slice_ok\n    mov r10, 4\n    jmp .Lyev_slice71_have\n.Lyev_slice71_want3:\n    mov r10, 3\n    jmp .Lyev_slice71_have\n.Lyev_slice71_want2:\n    mov r10, 2\n.Lyev_slice71_have:\n    lea r11, [rcx + r10]\n    cmp r11, r8\n    ja .Lyev_slice_ok\n    movzx r11d, byte ptr [rbx + rcx + 9]\n    cmp r11, 128\n    jb .Lyev_slice_ok\n    cmp r11, 191\n    ja .Lyev_slice_ok\n    cmp r9, 224\n    jne .Lyev_slice71_not_e0\n    cmp r11, 160\n    jb .Lyev_slice_ok\n.Lyev_slice71_not_e0:\n    cmp r9, 237\n    jne .Lyev_slice71_not_ed\n    cmp r11, 159\n    ja .Lyev_slice_ok\n.Lyev_slice71_not_ed:\n    cmp r9, 240\n    jne .Lyev_slice71_not_f0\n    cmp r11, 144\n    jb .Lyev_slice_ok\n.Lyev_slice71_not_f0:\n    cmp r9, 244\n    jne .Lyev_slice71_rest\n    cmp r11, 143\n    ja .Lyev_slice_ok\n.Lyev_slice71_rest:\n    cmp r10, 3\n    jb .Lyev_slice71_advance\n    movzx r11d, byte ptr [rbx + rcx + 10]\n    cmp r11, 128\n    jb .Lyev_slice_ok\n    cmp r11, 191\n    ja .Lyev_slice_ok\n    cmp r10, 4\n    jb .Lyev_slice71_advance\n    movzx r11d, byte ptr [rbx + rcx + 11]\n    cmp r11, 128\n    jb .Lyev_slice_ok\n    cmp r11, 191\n    ja .Lyev_slice_ok\n.Lyev_slice71_advance:\n    add rcx, r10\n    jmp .Lyev_slice71_scan\n.Lyev_slice71_ascii:\n    inc rcx\n    jmp .Lyev_slice71_scan\n.Lyev_slice_ok:\n    lea rdi, [r13 + 8]\n    sub rdi, r12\n");
     parts.push("    call yev_alloc\n    mov r8, rax\n    mov rcx, r13\n    sub rcx, r12\n    mov [r8], rcx\n    lea rsi, [rbx + r12 + 8]\n    lea rdi, [r8 + 8]\n    rep movsb\n    mov rax, r8\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_str_search:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n    mov rax, [r12]\n    cmp rax, [rbx]\n    ja .Lyev_ss_no\n    cmp r13, 1\n    je .Lyev_ss_start\n    cmp r13, 2\n    je .Lyev_ss_end\n    mov r15, [rbx]\n    sub r15, [r12]\n    xor r14d, r14d\n.Lyev_ss_loop:\n    cmp r14, r15\n    ja .Lyev_ss_no\n    call .Lyev_str_at\n    test rax, rax\n    jnz .Lyev_ss_yes\n    inc r14\n    jmp .Lyev_ss_loop\n.Lyev_ss_start:\n    xor r14d, r14d\n    call .Lyev_str_at\n    jmp .Lyev_ss_done\n.Lyev_ss_end:\n    mov r14, [rbx]\n    sub r14, [r12]\n    call .Lyev_str_at\n    jmp .Lyev_ss_done\n.Lyev_ss_no:\n    xor eax, eax\n    jmp .Lyev_ss_done\n.Lyev_ss_yes:\n    mov rax, 1\n.Lyev_ss_done:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\n.Lyev_str_at:\n    xor r8d, r8d\n.Lyev_sa_loop:\n    cmp r8, [r12]\n    jae .Lyev_sa_yes\n    lea rcx, [rbx + r14]\n    movzx eax, byte ptr [rcx + r8 + 8]\n    movzx edx, byte ptr [r12 + r8 + 8]\n    cmp eax, edx\n    jne .Lyev_sa_no\n    inc r8\n    jmp .Lyev_sa_loop\n.Lyev_sa_yes:\n    mov rax, 1\n    ret\n.Lyev_sa_no:\n    xor eax, eax\n    ret\nyev_str_repeat:\n    push rbx\n    push r12\n    push r13\n    push r14\n    mov rbx, rdi\n    mov r12, rsi\n    test r12, r12\n    jle .Lyev_sr_empty\n    cmp r12, 16777216\n    ja yev_oom\n    mov rax, [rbx]\n    imul rax, r12\n    mov r13, rax\n    lea rdi, [rax + 8]\n    call yev_alloc\n    mov r14, rax\n    mov [r14], r13\n    lea rdi, [r14 + 8]\n.Lyev_sr_loop:\n    test r12, r12\n    jz .Lyev_sr_done\n    lea rsi, [rbx + 8]\n    mov rcx, [rbx]\n    rep movsb\n    dec r12\n    jmp .Lyev_sr_loop\n.Lyev_sr_done:\n    mov rax, r14\n    jmp .Lyev_sr_ret\n.Lyev_sr_empty:\n    lea rax, [rip + .Lyev_empty_str]\n.Lyev_sr_ret:\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_str_case:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov rdi, [rbx]\n    add rdi, 8\n    call yev_alloc\n    mov r13, rax\n    mov rcx, [rbx]\n    mov [r13], rcx\n    lea rsi, [rbx + 8]\n    lea rdi, [r13 + 8]\n    rep movsb\n    xor r8d, r8d\n.Lyev_scase_loop:\n    cmp r8, [r13]\n    jae .Lyev_scase_done\n    movzx eax, byte ptr [r13 + r8 + 8]\n    test r12, r12\n    jnz .Lyev_scase_lower\n    cmp eax, 97\n    jb .Lyev_scase_next\n    cmp eax, 122\n    ja .Lyev_scase_next\n    sub eax, 32\n    jmp .Lyev_scase_store\n.Lyev_scase_lower:\n    cmp eax, 65\n    jb .Lyev_scase_next\n    cmp eax, 90\n    ja .Lyev_scase_next\n    add eax, 32\n.Lyev_scase_store:\n    mov [r13 + r8 + 8], al\n.Lyev_scase_next:\n    inc r8\n    jmp .Lyev_scase_loop\n.Lyev_scase_done:\n    mov rax, r13\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_str_trim:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    xor r12d, r12d\n    mov r13, [rbx]\n.Lyev_st_head:\n    cmp r12, r13\n    jae .Lyev_st_tail\n    movzx eax, byte ptr [rbx + r12 + 8]\n    call .Lyev_is_ws\n    test rax, rax\n    jz .Lyev_st_tail\n    inc r12\n    jmp .Lyev_st_head\n.Lyev_st_tail:\n    cmp r13, r12\n    jbe .Lyev_st_done\n    movzx eax, byte ptr [rbx + r13 + 7]\n    call .Lyev_is_ws\n    test rax, rax\n    jz .Lyev_st_done\n    dec r13\n    jmp .Lyev_st_tail\n.Lyev_st_done:\n    mov rdi, rbx\n    mov rsi, r12\n    mov rdx, r13\n    pop r13\n    pop r12\n    pop rbx\n    jmp yev_str_slice\n.Lyev_is_ws:\n    cmp eax, 32\n    je .Lyev_ws_yes\n    cmp eax, 9\n    je .Lyev_ws_yes\n    cmp eax, 10\n    je .Lyev_ws_yes\n    cmp eax, 13\n    je .Lyev_ws_yes\n    xor eax, eax\n    ret\n.Lyev_ws_yes:\n    mov rax, 1\n    ret\nyev_int_to_string:\n    push rbx\n    push r12\n    push r13\n    sub rsp, 40\n    lea r12, [rsp + 40]\n    mov rax, rdi\n    xor ebx, ebx\n    test rax, rax\n    jns .Lyev_its_digits\n    mov rbx, 1\n    neg rax\n.Lyev_its_digits:\n    mov rcx, 10\n.Lyev_its_loop:\n    xor edx, edx\n    div rcx\n    add dl, 48\n    dec r12\n    mov [r12], dl\n    test rax, rax\n    jnz .Lyev_its_loop\n    test rbx, rbx\n    jz .Lyev_its_alloc\n    dec r12\n    mov byte ptr [r12], 45\n.Lyev_its_alloc:\n    lea r13, [rsp + 40]\n    sub r13, r12\n    lea rdi, [r13 + 8]\n    call yev_alloc\n    mov [rax], r13\n    mov r8, rax\n    lea rdi, [rax + 8]\n    mov rsi, r12\n    mov rcx, r13\n    rep movsb\n    mov rax, r8\n    add rsp, 40\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_list_push:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov rax, [rbx]\n    mov rcx, [rax]\n    cmp rcx, [rax + 8]\n    jb .Lyev_lp_append\n    mov r13, [rax + 8]\n    test r13, r13\n    jnz .Lyev_lp_double\n    mov r13, 4\n    jmp .Lyev_lp_grow\n.Lyev_lp_double:\n    add r13, r13\n.Lyev_lp_grow:\n    lea rdi, [r13 * 8 + 16]\n    call yev_alloc\n    mov rcx, [rbx]\n    mov r8, rax\n    mov rdi, rax\n    mov rsi, rcx\n    mov rcx, [rcx]\n    lea rcx, [rcx * 8 + 16]\n    rep movsb\n    mov rax, r8\n    mov [rax + 8], r13\n    mov [rbx], rax\n.Lyev_lp_append:\n    mov rcx, [rax]\n    mov [rax + rcx * 8 + 16], r12\n    inc rcx\n    mov [rax], rcx\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_list_insert:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n    mov rax, [rbx]\n    cmp r12, [rax]\n    ja yev_bounds\n    mov rdi, rbx\n    xor esi, esi\n    call yev_list_push\n    mov rax, [rbx]\n    mov rcx, [rax]\n    dec rcx\n.Lyev_li_loop:\n    cmp rcx, r12\n    jbe .Lyev_li_done\n    mov rdx, [rax + rcx * 8 + 8]\n    mov [rax + rcx * 8 + 16], rdx\n    dec rcx\n    jmp .Lyev_li_loop\n.Lyev_li_done:\n    mov [rax + r12 * 8 + 16], r13\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_list_resize:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rsi\n    mov r13, rdx\n    test r12, r12\n    jns .Lyev_lr_grow\n    xor r12d, r12d\n.Lyev_lr_grow:\n    mov rax, [rbx]\n    cmp [rax], r12\n    jae .Lyev_lr_done\n    mov rdi, rbx\n    mov rsi, r13\n    call yev_list_push\n    jmp .Lyev_lr_grow\n.Lyev_lr_done:\n    mov rax, [rbx]\n    mov [rax], r12\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_list_pop_raw:\n    mov rdi, [rdi]\n    mov rcx, [rdi]\n    test rcx, rcx\n    jz .Lyev_lpop_none\n    dec rcx\n    mov [rdi], rcx\n    mov rax, [rdi + rcx * 8 + 16]\n    mov rdx, 1\n    ret\n.Lyev_lpop_none:\n    xor eax, eax\n    xor edx, edx\n    ret\nyev_list_get_raw:\n    mov rdi, [rdi]\n    cmp rsi, [rdi]\n    jae .Lyev_lpop_none\n");
     parts.push("    mov rax, [rdi + rsi * 8 + 16]\n    mov rdx, 1\n    ret\nyev_list_remove_raw:\n    mov rdi, [rdi]\n    cmp rsi, [rdi]\n    jae .Lyev_lpop_none\n    mov rax, [rdi + rsi * 8 + 16]\n    mov rcx, rsi\n    mov rdx, [rdi]\n    dec rdx\n.Lyev_lrem_loop:\n    cmp rcx, rdx\n    jae .Lyev_lrem_done\n    mov r8, [rdi + rcx * 8 + 24]\n    mov [rdi + rcx * 8 + 16], r8\n    inc rcx\n    jmp .Lyev_lrem_loop\n.Lyev_lrem_done:\n    mov [rdi], rdx\n    mov rdx, 1\n    ret\nyev_list_contains_int:\n    mov rdi, [rdi]\n    xor r8d, r8d\n.Lyev_lci_loop:\n    cmp r8, [rdi]\n    jae .Lyev_lci_no\n    cmp [rdi + r8 * 8 + 16], rsi\n    je .Lyev_lci_yes\n    inc r8\n    jmp .Lyev_lci_loop\n.Lyev_lci_yes:\n    mov rax, 1\n    ret\n.Lyev_lci_no:\n    xor eax, eax\n    ret\nyev_list_contains_str:\n    push rbx\n    push r12\n    push r13\n    mov rbx, [rdi]\n    mov r12, rsi\n    xor r13d, r13d\n.Lyev_lcs_loop:\n    cmp r13, [rbx]\n    jae .Lyev_lcs_no\n    mov rdi, [rbx + r13 * 8 + 16]\n    mov rsi, r12\n    call yev_str_eq\n    test rax, rax\n    jnz .Lyev_lcs_yes\n    inc r13\n    jmp .Lyev_lcs_loop\n.Lyev_lcs_yes:\n    mov rax, 1\n    jmp .Lyev_lcs_done\n.Lyev_lcs_no:\n    xor eax, eax\n.Lyev_lcs_done:\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_str_cstr:\n    push rbx\n    mov rbx, rdi\n    mov rdi, [rbx]\n    inc rdi\n    call yev_alloc\n    mov r8, rax\n    mov rdi, rax\n    lea rsi, [rbx + 8]\n    mov rcx, [rbx]\n    rep movsb\n    mov rax, r8\n    pop rbx\n    ret\nyev_cstr_to_string:\n    push rbx\n    push r12\n    mov rbx, rdi\n    xor r12d, r12d\n.Lyev_cts_len:\n    cmp byte ptr [rbx + r12], 0\n    je .Lyev_cts_alloc\n    inc r12\n    jmp .Lyev_cts_len\n.Lyev_cts_alloc:\n    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov [rax], r12\n    mov r8, rax\n    lea rdi, [rax + 8]\n    mov rsi, rbx\n    mov rcx, r12\n    rep movsb\n    mov rax, r8\n    pop r12\n    pop rbx\n    ret\nyev_read_file:\n    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    xor esi, esi\n    xor edx, edx\n    syscall\n    test rax, rax\n    js .Lyev_rf_err\n    mov rbx, rax\n    mov r12, 65536\n    xor r13d, r13d\n    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov r14, rax\n.Lyev_rf_loop:\n    cmp r13, r12\n    jb .Lyev_rf_read\n    add r12, r12\n    lea rdi, [r12 + 8]\n    call yev_alloc\n    mov r15, rax\n    lea rdi, [rax + 8]\n    lea rsi, [r14 + 8]\n    mov rcx, r13\n    rep movsb\n    mov r14, r15\n.Lyev_rf_read:\n    mov rax, 0\n    mov rdi, rbx\n    lea rsi, [r14 + r13 + 8]\n    mov rdx, r12\n    sub rdx, r13\n    syscall\n    test rax, rax\n    js .Lyev_rf_err_close\n    jz .Lyev_rf_done\n    add r13, rax\n    jmp .Lyev_rf_loop\n.Lyev_rf_done:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov [r14], r13\n    xor edi, edi\n    mov rsi, r14\n    call yev_enum_make\n    jmp .Lyev_rf_ret\n.Lyev_rf_err_close:\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n.Lyev_rf_err:\n    mov rdi, 1\n    lea rsi, [rip + .Lyev_read_err]\n    call yev_enum_make\n.Lyev_rf_ret:\n    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_write_file:\n    push rbx\n    push r12\n    push r13\n    mov r12, rsi\n    mov r13, 577\n    test rdx, rdx\n    jz .Lyev_wf_open\n    mov r13, 1089\n.Lyev_wf_open:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 2\n    mov rsi, r13\n    mov rdx, 420\n    syscall\n    test rax, rax\n    js .Lyev_wf_no\n    mov rbx, rax\n    mov rdi, rbx\n    lea rsi, [r12 + 8]\n    mov rdx, [r12]\n    call yev_write_all\n    mov rax, 3\n    mov rdi, rbx\n    syscall\n    mov rax, 1\n    jmp .Lyev_wf_done\n.Lyev_wf_no:\n    xor eax, eax\n.Lyev_wf_done:\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_file_exists:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 21\n    xor esi, esi\n    syscall\n    test rax, rax\n    sete al\n    movzx eax, al\n    ret\nyev_remove_file:\n    call yev_str_cstr\n    mov rdi, rax\n    mov rax, 87\n    syscall\n    test rax, rax\n    sete al\n    movzx eax, al\n    ret\nyev_env:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, [rip + yev_envp]\n.Lyev_env_loop:\n    mov r13, [r12]\n    test r13, r13\n    jz .Lyev_env_none\n    xor ecx, ecx\n.Lyev_env_cmp:\n    cmp rcx, [rbx]\n    jae .Lyev_env_eq\n    movzx eax, byte ptr [r13 + rcx]\n    movzx edx, byte ptr [rbx + rcx + 8]\n    cmp eax, edx\n    jne .Lyev_env_next\n    inc rcx\n    jmp .Lyev_env_cmp\n.Lyev_env_eq:\n    cmp byte ptr [r13 + rcx], 61\n    jne .Lyev_env_next\n    lea rdi, [r13 + rcx + 1]\n    call yev_cstr_to_string\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n    jmp .Lyev_env_done\n.Lyev_env_next:\n    add r12, 8\n    jmp .Lyev_env_loop\n.Lyev_env_none:\n    xor edi, edi\n    xor esi, esi\n    call yev_enum_make\n.Lyev_env_done:\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_arg:\n    cmp rdi, [rip + yev_argc]\n    jae .Lyev_arg_empty\n    mov rax, [rip + yev_argv]\n    mov rdi, [rax + rdi * 8]\n    jmp yev_cstr_to_string\n.Lyev_arg_empty:\n    lea rax, [rip + .Lyev_empty_str]\n    ret\nyev_input:\n    push rbx\n    push r12\n    push r13\n    mov rbx, 256\n    xor r12d, r12d\n    lea rdi, [rbx + 8]\n    call yev_alloc\n    mov r13, rax\n.Lyev_in_loop:\n    cmp r12, rbx\n    jb .Lyev_in_read\n    add rbx, rbx\n    lea rdi, [rbx + 8]\n    call yev_alloc\n    mov r8, rax\n    lea rdi, [rax + 8]\n    lea rsi, [r13 + 8]\n    mov rcx, r12\n    rep movsb\n    mov r13, r8\n.Lyev_in_read:\n    mov rax, 0\n    xor edi, edi\n    lea rsi, [r13 + r12 + 8]\n    mov rdx, 1\n    syscall\n    test rax, rax\n    jle .Lyev_in_done\n    cmp byte ptr [r13 + r12 + 8], 10\n    je .Lyev_in_done\n    inc r12\n    jmp .Lyev_in_loop\n.Lyev_in_done:\n    test r12, r12\n    jz .Lyev_in_store\n    cmp byte ptr [r13 + r12 + 7], 13\n    jne .Lyev_in_store\n    dec r12\n.Lyev_in_store:\n    mov [r13], r12\n    mov rax, r13\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_time_ms:\n    sub rsp, 32\n    mov rax, 228\n    xor edi, edi\n    mov rsi, rsp\n    syscall\n    mov rax, [rsp]\n    imul rax, rax, 1000\n    mov rcx, rax\n    mov rax, [rsp + 8]\n    xor edx, edx\n    mov r8, 1000000\n    div r8\n    add rax, rcx\n    add rsp, 32\n    ret\nyev_monotonic_ms:\n    sub rsp, 32\n    mov rax, 228\n    mov edi, 1\n    mov rsi, rsp\n    syscall\n    mov rax, [rsp]\n    imul rax, rax, 1000\n    mov rcx, rax\n    mov rax, [rsp + 8]\n    xor edx, edx\n    mov r8, 1000000\n    div r8\n    add rax, rcx\n    add rsp, 32\n    ret\nyev_sleep_ms:\n    test rdi, rdi\n");
     parts.push("    jle .Lyev_sleep_done\n    sub rsp, 32\n    mov rax, rdi\n    xor edx, edx\n    mov rcx, 1000\n    div rcx\n    mov [rsp], rax\n    imul rdx, rdx, 1000000\n    mov [rsp + 8], rdx\n    mov rax, 35\n    mov rdi, rsp\n    xor esi, esi\n    syscall\n    add rsp, 32\n.Lyev_sleep_done:\n    ret\nyev_char_string:\n    push rbx\n    push r12\n    mov rbx, rdi\n    test rbx, rbx\n    js .Lyev_cs_bad\n    cmp rbx, 1114111\n    ja .Lyev_cs_bad\n    cmp rbx, 55296\n    jb .Lyev_cs_ok\n    cmp rbx, 57343\n    jbe .Lyev_cs_bad\n    jmp .Lyev_cs_ok\n.Lyev_cs_bad:\n    mov rbx, 65533\n.Lyev_cs_ok:\n    mov rdi, 16\n    call yev_alloc\n    mov r12, rax\n    cmp rbx, 128\n    jb .Lyev_cs_1\n    cmp rbx, 2048\n    jb .Lyev_cs_2\n    cmp rbx, 65536\n    jb .Lyev_cs_3\n    mov qword ptr [r12], 4\n    mov rax, rbx\n    shr rax, 18\n    or rax, 240\n    mov [r12 + 8], al\n    mov rax, rbx\n    shr rax, 12\n    and rax, 63\n    or rax, 128\n    mov [r12 + 9], al\n    mov rax, rbx\n    shr rax, 6\n    and rax, 63\n    or rax, 128\n    mov [r12 + 10], al\n    mov rax, rbx\n    and rax, 63\n    or rax, 128\n    mov [r12 + 11], al\n    jmp .Lyev_cs_done\n.Lyev_cs_3:\n    mov qword ptr [r12], 3\n    mov rax, rbx\n    shr rax, 12\n    or rax, 224\n    mov [r12 + 8], al\n    mov rax, rbx\n    shr rax, 6\n    and rax, 63\n    or rax, 128\n    mov [r12 + 9], al\n    mov rax, rbx\n    and rax, 63\n    or rax, 128\n    mov [r12 + 10], al\n    jmp .Lyev_cs_done\n.Lyev_cs_2:\n    mov qword ptr [r12], 2\n    mov rax, rbx\n    shr rax, 6\n    or rax, 192\n    mov [r12 + 8], al\n    mov rax, rbx\n    and rax, 63\n    or rax, 128\n    mov [r12 + 9], al\n    jmp .Lyev_cs_done\n.Lyev_cs_1:\n    mov qword ptr [r12], 1\n    mov [r12 + 8], bl\n.Lyev_cs_done:\n    mov rax, r12\n    pop r12\n    pop rbx\n    ret\nyev_byte_string:\n    push rbx\n    mov rbx, rdi\n    mov rdi, 16\n    call yev_alloc\n    mov qword ptr [rax], 1\n    mov [rax + 8], bl\n    pop rbx\n    ret\nyev_os_random:\n    push rbx\n    push r12\n    push r13\n    cmp rdi, 0\n    jle .Lyev_osr_empty\n    cmp rdi, 1048576\n    jg .Lyev_osr_empty\n    mov rbx, rdi\n    lea rdi, [rbx + 8]\n    call yev_alloc\n    mov r12, rax\n    mov [r12], rbx\n    xor r13, r13\n.Lyev_osr_loop:\n    cmp r13, rbx\n    jae .Lyev_osr_done\n    mov rax, 318\n    lea rdi, [r12 + r13 + 8]\n    mov rsi, rbx\n    sub rsi, r13\n    xor edx, edx\n    syscall\n    cmp rax, -4\n    je .Lyev_osr_loop\n    test rax, rax\n    jle .Lyev_osr_empty\n    add r13, rax\n    jmp .Lyev_osr_loop\n.Lyev_osr_done:\n    mov rax, r12\n    pop r13\n    pop r12\n    pop rbx\n    ret\n.Lyev_osr_empty:\n    lea rax, [rip + .Lyev_empty_str]\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_task_join:\n    push rbx\n    mov rbx, rdi\n.Lyev_tj_loop:\n    mov eax, [rbx]\n    test eax, eax\n    jnz .Lyev_tj_done\n    mov rax, 202\n    mov rdi, rbx\n    xor esi, esi\n    xor edx, edx\n    xor r10d, r10d\n    syscall\n    jmp .Lyev_tj_loop\n.Lyev_tj_done:\n    mov rax, [rbx + 8]\n    push rax\n    mov rdi, rbx\n    call yev_gc_thread_clear\n    pop rax\n    pop rbx\n    ret\nyev_task_start:\n    push rbx\n    push r12\n    call yev_gc_spawn_begin\n    mov rbx, rdi\n    mov rax, 9\n    xor edi, edi\n    mov rsi, 8392704\n    mov rdx, 3\n    mov r10, 34\n    mov r8, -1\n    xor r9d, r9d\n    syscall\n    test rax, rax\n    js yev_oom\n    mov r12, rax\n    mov rax, 10\n    mov rdi, r12\n    mov rsi, 4096\n    xor edx, edx\n    syscall\n    lea rsi, [r12 + 8392688]\n    mov rax, 56\n    mov rdi, 331520\n    xor edx, edx\n    xor r10d, r10d\n    xor r8d, r8d\n    syscall\n    test rax, rax\n    jz .Lyev_task_child\n    js yev_oom\n    mov rax, rbx\n    pop r12\n    pop rbx\n    ret\n.Lyev_task_child:\n    mov rdi, rsp\n    mov rsi, rbx\n    call yev_gc_thread_register\n    mov rcx, [rbx + 32]\n    lea rdx, [rcx - 1]\n.Lyev_tc_stack:\n    cmp rdx, 6\n    jl .Lyev_tc_regs\n    push qword ptr [rbx + rdx * 8 + 40]\n    dec rdx\n    jmp .Lyev_tc_stack\n.Lyev_tc_regs:\n    mov r10, rcx\n    cmp r10, 6\n    jl .Lyev_tc_no6\n    mov r9, [rbx + 80]\n.Lyev_tc_no6:\n    cmp r10, 5\n    jl .Lyev_tc_no5\n    mov r8, [rbx + 72]\n.Lyev_tc_no5:\n    cmp r10, 1\n    jl .Lyev_tc_call\n    mov rdi, [rbx + 40]\n    cmp r10, 2\n    jl .Lyev_tc_call\n    mov rsi, [rbx + 48]\n    cmp r10, 3\n    jl .Lyev_tc_call\n    mov rdx, [rbx + 56]\n    cmp r10, 4\n    jl .Lyev_tc_call\n    mov rcx, [rbx + 64]\n.Lyev_tc_call:\n    mov r12, [rbx + 24]\n    call qword ptr [rbx + 16]\n    mov rcx, [rbx + 32]\n    cmp rcx, 6\n    jle .Lyev_tc_done\n    lea rcx, [rcx - 6]\n    lea rsp, [rsp + rcx * 8]\n.Lyev_tc_done:\n    mov [rbx + 8], rax\n    call yev_gc_thread_exit\n    mov eax, 1\n    xchg [rbx], eax\n    mov rax, 202\n    mov rdi, rbx\n    mov rsi, 1\n    mov rdx, 2147483647\n    syscall\n    mov rax, 60\n    xor edi, edi\n    syscall\nyev_mbox_lock:\n    mov rax, [rdi]\n.Lyev_mb_lock_ticket:\n    lea rcx, [rax + 1]\n    lock cmpxchg qword ptr [rdi], rcx\n    jne .Lyev_mb_lock_ticket\n    cmp rax, [rdi + 64]\n    je .Lyev_mb_lock_done\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r12, rax\n    mov r13, 64\n.Lyev_mb_lock_spin:\n    mov rax, [rbx + 64]\n    cmp rax, r12\n    je .Lyev_mb_lock_acquired\n    pause\n    dec r13\n    jnz .Lyev_mb_lock_spin\n.Lyev_mb_lock_wait:\n    mov rax, [rbx + 64]\n    cmp rax, r12\n    je .Lyev_mb_lock_acquired\n    mov edx, eax\n    lea rdi, [rbx + 64]\n    xor esi, esi\n    xor r10d, r10d\n    mov rax, 202\n    syscall\n    jmp .Lyev_mb_lock_wait\n.Lyev_mb_lock_acquired:\n    pop r13\n    pop r12\n    pop rbx\n.Lyev_mb_lock_done:\n    ret\nyev_mbox_unlock:\n    mov rax, [rdi + 64]\n    inc rax\n    mov [rdi + 64], rax\n    cmp rax, [rdi]\n    je .Lyev_mb_unlock_done\n    lea rdi, [rdi + 64]\n    mov esi, 1\n    mov edx, 2147483647\n    mov rax, 202\n    syscall\n.Lyev_mb_unlock_done:\n    ret\nyev_mbox_wait:\n    mov edx, esi\n    xor esi, esi\n    xor r10d, r10d\n    mov rax, 202\n    syscall\n    ret\nyev_mbox_wake:\n    mov edx, esi\n    mov esi, 1\n    mov rax, 202\n    syscall\n    ret\nyev_mbox_bump_wake:\n    xor eax, eax\n    mov rcx, [rbx + 72]\n    cmp rcx, [rbx + 80]\n    je .Lyev_mb_bw_no_send\n    or eax, 1\n.Lyev_mb_bw_no_send:\n    mov rcx, [rbx + 88]\n    cmp rcx, [rbx + 96]\n    je .Lyev_mb_bw_no_recv\n    or eax, 2\n.Lyev_mb_bw_no_recv:\n    push rax\n    inc qword ptr [rbx + 48]\n    inc qword ptr [rbx + 56]\n    mov rdi, rbx\n    call yev_mbox_unlock\n    mov rax, [rsp]\n    and eax, 1\n    cmp eax, 0\n    je .Lyev_mb_bw_skip_send\n    lea rdi, [rbx + 48]\n    mov esi, 2147483647\n    call yev_mbox_wake\n.Lyev_mb_bw_skip_send:\n    mov rax, [rsp]\n    and eax, 2\n    cmp eax, 0\n    je .Lyev_mb_bw_skip_recv\n    lea rdi, [rbx + 56]\n    mov esi, 2147483647\n    call yev_mbox_wake\n.Lyev_mb_bw_skip_recv:\n    pop rax\n    ret\nyev_mbox_new:\n    push rbx\n    mov rbx, rdi\n    cmp rbx, 1\n    jl yev_mbox_bad_cap\n    cmp rbx, 1048576\n    jg yev_mbox_bad_cap\n    lea rdi, [rbx * 8 + 104]\n    call yev_alloc\n    mov [rax + 16], rbx\n    pop rbx\n    ret\nyev_mbox_bad_cap:\n    lea rsi, [rip + .Lyev_msg_mbox_cap]\n    mov rdi, 2\n    mov rdx, 52\n    call yev_write_all\n    mov rax, 231\n    mov rdi, 101\n    syscall\nyev_mbox_send:\n    push rbx\n    push r12\n    push r13\n    push r14\n    mov rbx, rdi\n    mov r12, rsi\n    xor r14d, r14d\n    mov rdi, rbx\n    call yev_mbox_lock\n.Lyev_mb_send_loop:\n    cmp qword ptr [rbx + 8], 0\n    jne .Lyev_mb_send_closed\n    mov rax, [rbx + 24]\n    cmp rax, [rbx + 16]\n    jae .Lyev_mb_send_queue\n    test r14, r14\n    jnz .Lyev_mb_send_ticket\n    mov rax, [rbx + 72]\n    cmp rax, [rbx + 80]\n    je .Lyev_mb_send_enqueue\n    jmp .Lyev_mb_send_queue\n.Lyev_mb_send_ticket:\n    mov rax, r13\n    cmp rax, [rbx + 80]\n    je .Lyev_mb_send_enqueue\n    jmp .Lyev_mb_send_wait\n.Lyev_mb_send_closed:\n    test r14, r14\n    jz .Lyev_mb_send_reject\n    mov rax, r13\n    cmp rax, [rbx + 80]\n    jne .Lyev_mb_send_wait\n    inc qword ptr [rbx + 80]\n    call yev_mbox_bump_wake\n    xor eax, eax\n    jmp .Lyev_mb_send_ret\n.Lyev_mb_send_queue:\n    test r14, r14\n    jnz .Lyev_mb_send_wait\n    mov rax, [rbx + 72]\n    mov r13, rax\n    inc qword ptr [rbx + 72]\n    mov r14, 1\n.Lyev_mb_send_wait:\n    mov rax, [rbx + 48]\n    push rax\n    mov rdi, rbx\n    call yev_mbox_unlock\n    lea rdi, [rbx + 48]\n    pop rsi\n    call yev_mbox_wait\n    mov rdi, rbx\n    call yev_mbox_lock\n    jmp .Lyev_mb_send_loop\n.Lyev_mb_send_enqueue:\n    test r14, r14\n    jz .Lyev_mb_send_place\n    inc qword ptr [rbx + 80]\n.Lyev_mb_send_place:\n    mov rax, [rbx + 40]\n    lea rcx, [rbx + 104]\n    mov [rcx + rax * 8], r12\n    inc rax\n    cmp rax, [rbx + 16]\n    jb .Lyev_mb_send_tail_ok\n    xor eax, eax\n.Lyev_mb_send_tail_ok:\n    mov [rbx + 40], rax\n    inc qword ptr [rbx + 24]\n    call yev_mbox_bump_wake\n    mov rax, 1\n    jmp .Lyev_mb_send_ret\n.Lyev_mb_send_reject:\n    mov rdi, rbx\n    call yev_mbox_unlock\n    xor eax, eax\n.Lyev_mb_send_ret:\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_mbox_recv:\n    push rbx\n    push r12\n    push r13\n    push r14\n    mov rbx, rdi\n    xor r14d, r14d\n    mov rdi, rbx\n    call yev_mbox_lock\n.Lyev_mb_recv_loop:\n    cmp qword ptr [rbx + 24], 0\n    ja .Lyev_mb_recv_have\n    cmp qword ptr [rbx + 8], 0\n    jne .Lyev_mb_recv_closed\n    jmp .Lyev_mb_recv_queue\n.Lyev_mb_recv_have:\n    test r14, r14\n    jnz .Lyev_mb_recv_ticket\n    mov rax, [rbx + 88]\n    cmp rax, [rbx + 96]\n    je .Lyev_mb_recv_dequeue\n    jmp .Lyev_mb_recv_queue\n.Lyev_mb_recv_ticket:\n    mov rax, r13\n    cmp rax, [rbx + 96]\n    je .Lyev_mb_recv_dequeue\n    jmp .Lyev_mb_recv_wait\n.Lyev_mb_recv_closed:\n    test r14, r14\n    jz .Lyev_mb_recv_none\n    mov rax, r13\n    cmp rax, [rbx + 96]\n    jne .Lyev_mb_recv_wait\n    inc qword ptr [rbx + 96]\n    call yev_mbox_bump_wake\n    xor eax, eax\n    jmp .Lyev_mb_recv_ret\n.Lyev_mb_recv_queue:\n    test r14, r14\n    jnz .Lyev_mb_recv_wait\n    mov rax, [rbx + 88]\n    mov r13, rax\n    inc qword ptr [rbx + 88]\n    mov r14, 1\n.Lyev_mb_recv_wait:\n    mov rax, [rbx + 56]\n    push rax\n    mov rdi, rbx\n    call yev_mbox_unlock\n    lea rdi, [rbx + 56]\n    pop rsi\n    call yev_mbox_wait\n    mov rdi, rbx\n    call yev_mbox_lock\n    jmp .Lyev_mb_recv_loop\n.Lyev_mb_recv_dequeue:\n    test r14, r14\n    jz .Lyev_mb_recv_place\n    inc qword ptr [rbx + 96]\n.Lyev_mb_recv_place:\n    mov rax, [rbx + 32]\n    lea rcx, [rbx + 104]\n    mov r12, [rcx + rax * 8]\n    mov qword ptr [rcx + rax * 8], 0\n    inc rax\n    cmp rax, [rbx + 16]\n    jb .Lyev_mb_recv_head_ok\n    xor eax, eax\n.Lyev_mb_recv_head_ok:\n    mov [rbx + 32], rax\n    dec qword ptr [rbx + 24]\n    call yev_mbox_bump_wake\n    mov rax, r12\n    jmp .Lyev_mb_recv_ret\n.Lyev_mb_recv_none:\n    mov rdi, rbx\n    call yev_mbox_unlock\n    xor eax, eax\n.Lyev_mb_recv_ret:\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_mbox_close:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov rdi, rbx\n    call yev_mbox_lock\n    cmp qword ptr [rbx + 8], 0\n    jne .Lyev_mb_close_already\n    mov qword ptr [rbx + 8], 1\n    inc qword ptr [rbx + 48]\n    inc qword ptr [rbx + 56]\n    mov r12, 1\n    jmp .Lyev_mb_close_wake\n.Lyev_mb_close_already:\n    xor r12d, r12d\n.Lyev_mb_close_wake:\n    mov rdi, rbx\n    call yev_mbox_unlock\n    test r12, r12\n    jz .Lyev_mb_close_ret\n    lea rdi, [rbx + 48]\n    mov esi, 2147483647\n    call yev_mbox_wake\n    lea rdi, [rbx + 56]\n    mov esi, 2147483647\n    call yev_mbox_wake\n.Lyev_mb_close_ret:\n    mov rax, r12\n    pop r12\n    pop rbx\n    ret\nyev_mbox_is_closed:\n    mov esi, 8\n    jmp yev_mbox_field\nyev_mbox_len:\n    mov esi, 24\n    jmp yev_mbox_field\nyev_mbox_capacity:\n    mov esi, 16\n    jmp yev_mbox_field\nyev_mbox_field:\n    push rbx\n    push r12\n    push r13\n    mov rbx, rdi\n    mov r13, rsi\n    mov rdi, rbx\n    call yev_mbox_lock\n    mov r12, [rbx + r13]\n    mov rdi, rbx\n    call yev_mbox_unlock\n    mov rax, r12\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_mbox_try_send:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov r12, rsi\n    mov rdi, rbx\n    call yev_mbox_lock\n    cmp qword ptr [rbx + 8], 0\n    jne .Lyev_mb_ts_reject\n    mov rax, [rbx + 72]\n    cmp rax, [rbx + 80]\n    jne .Lyev_mb_ts_reject\n    mov rax, [rbx + 24]\n    cmp rax, [rbx + 16]\n    jae .Lyev_mb_ts_reject\n    mov rax, [rbx + 40]\n    lea rcx, [rbx + 104]\n    mov [rcx + rax * 8], r12\n    inc rax\n    cmp rax, [rbx + 16]\n    jb .Lyev_mb_ts_tail\n    xor eax, eax\n.Lyev_mb_ts_tail:\n    mov [rbx + 40], rax\n    inc qword ptr [rbx + 24]\n    call yev_mbox_bump_wake\n    mov rax, 1\n    jmp .Lyev_mb_ts_ret\n.Lyev_mb_ts_reject:\n    mov rdi, rbx\n    call yev_mbox_unlock\n    xor eax, eax\n.Lyev_mb_ts_ret:\n    pop r12\n    pop rbx\n    ret\nyev_mbox_try_recv:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov rdi, rbx\n    call yev_mbox_lock\n    mov rax, [rbx + 88]\n    cmp rax, [rbx + 96]\n    jne .Lyev_mb_tr_none\n    cmp qword ptr [rbx + 24], 0\n    je .Lyev_mb_tr_none\n    mov rax, [rbx + 32]\n    lea rcx, [rbx + 104]\n    mov r12, [rcx + rax * 8]\n    mov qword ptr [rcx + rax * 8], 0\n    inc rax\n    cmp rax, [rbx + 16]\n    jb .Lyev_mb_tr_head\n    xor eax, eax\n.Lyev_mb_tr_head:\n    mov [rbx + 32], rax\n    dec qword ptr [rbx + 24]\n    call yev_mbox_bump_wake\n    mov rax, r12\n    mov rdx, 1\n    jmp .Lyev_mb_tr_ret\n.Lyev_mb_tr_none:\n    mov rdi, rbx\n    call yev_mbox_unlock\n    xor eax, eax\n    xor edx, edx\n.Lyev_mb_tr_ret:\n    pop r12\n    pop rbx\n    ret\nyev_mbox_recv2:\n    push rbx\n    push r12\n    push r13\n    push r14\n    mov rbx, rdi\n    xor r14d, r14d\n    mov rdi, rbx\n    call yev_mbox_lock\n.Lyev_mb_r2_loop:\n    cmp qword ptr [rbx + 24], 0\n    ja .Lyev_mb_r2_have\n    cmp qword ptr [rbx + 8], 0\n    jne .Lyev_mb_r2_closed\n    jmp .Lyev_mb_r2_queue\n.Lyev_mb_r2_have:\n    test r14, r14\n    jnz .Lyev_mb_r2_ticket\n    mov rax, [rbx + 88]\n    cmp rax, [rbx + 96]\n    je .Lyev_mb_r2_dequeue\n    jmp .Lyev_mb_r2_queue\n.Lyev_mb_r2_ticket:\n    mov rax, r13\n    cmp rax, [rbx + 96]\n    je .Lyev_mb_r2_dequeue\n    jmp .Lyev_mb_r2_wait\n.Lyev_mb_r2_closed:\n    test r14, r14\n    jz .Lyev_mb_r2_none\n    mov rax, r13\n    cmp rax, [rbx + 96]\n    jne .Lyev_mb_r2_wait\n    inc qword ptr [rbx + 96]\n    call yev_mbox_bump_wake\n    xor eax, eax\n    xor edx, edx\n    jmp .Lyev_mb_r2_ret\n.Lyev_mb_r2_queue:\n    test r14, r14\n    jnz .Lyev_mb_r2_wait\n    mov rax, [rbx + 88]\n    mov r13, rax\n    inc qword ptr [rbx + 88]\n    mov r14, 1\n.Lyev_mb_r2_wait:\n    mov rax, [rbx + 56]\n    push rax\n    mov rdi, rbx\n    call yev_mbox_unlock\n    lea rdi, [rbx + 56]\n    pop rsi\n    call yev_mbox_wait\n    mov rdi, rbx\n    call yev_mbox_lock\n    jmp .Lyev_mb_r2_loop\n.Lyev_mb_r2_dequeue:\n    test r14, r14\n    jz .Lyev_mb_r2_place\n    inc qword ptr [rbx + 96]\n.Lyev_mb_r2_place:\n    mov rax, [rbx + 32]\n    lea rcx, [rbx + 104]\n    mov r12, [rcx + rax * 8]\n    mov qword ptr [rcx + rax * 8], 0\n    inc rax\n    cmp rax, [rbx + 16]\n    jb .Lyev_mb_r2_head\n    xor eax, eax\n.Lyev_mb_r2_head:\n    mov [rbx + 32], rax\n    dec qword ptr [rbx + 24]\n    call yev_mbox_bump_wake\n    mov rax, r12\n    mov rdx, 1\n    jmp .Lyev_mb_r2_ret\n.Lyev_mb_r2_none:\n    mov rdi, rbx\n    call yev_mbox_unlock\n    xor eax, eax\n    xor edx, edx\n.Lyev_mb_r2_ret:\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n    ret\nyev_gen_close:\n    push rbx\n    push r12\n    mov rbx, rdi\n    cmp qword ptr [rbx + 16], 0\n    jne .Lyev_gen_close_done0\n    mov qword ptr [rbx + 16], 1\n    mov rdi, [rbx]\n    call yev_mbox_close\n    mov r12, rax\n    mov rdi, [rbx + 8]\n    call yev_task_join\n    mov rax, r12\n    jmp .Lyev_gen_close_ret\n.Lyev_gen_close_done0:\n    xor eax, eax\n.Lyev_gen_close_ret:\n    pop r12\n    pop rbx\n    ret\nyev_gen_next:\n    push rbx\n    push r12\n    mov rbx, rdi\n    cmp qword ptr [rbx + 16], 0\n    jne .Lyev_gen_next_none\n    mov rdi, [rbx]\n    call yev_mbox_recv2\n    test rdx, rdx\n    jz .Lyev_gen_next_exhausted\n    mov rsi, rax\n    mov rdi, 1\n    call yev_enum_make\n    jmp .Lyev_gen_next_ret\n.Lyev_gen_next_exhausted:\n    mov qword ptr [rbx + 16], 1\n    mov rdi, [rbx + 8]\n    call yev_task_join\n.Lyev_gen_next_none:\n    xor edi, edi\n    xor esi, esi\n    call yev_enum_make\n.Lyev_gen_next_ret:\n    pop r12\n    pop rbx\n    ret\nyev_gen_is_closed:\n    push rbx\n    mov rbx, rdi\n    cmp qword ptr [rbx + 16], 0\n    jne .Lyev_gen_ic_yes\n    mov rdi, [rbx]\n    call yev_mbox_is_closed\n    pop rbx\n    ret\n.Lyev_gen_ic_yes:\n    mov rax, 1\n    pop rbx\n    ret\nyev_sleep_cancellable:\n    push rbx\n    push r12\n    mov rbx, rdi\n    mov r12, rsi\n    mov rdi, rbx\n    call yev_mbox_is_closed\n    test rax, rax\n");
@@ -24843,6 +24903,19 @@ fn compile_closure_body(ctx: &mut Ctx, src: &String,
             ctx.slots.push(0 - (i + 1));
             ctx.muts.push(ctx.cl_cap_mut[ctx.cl_cap_off[idx] + i]);
             ctx.var_tys.push(ctx.cl_cap_ty[ctx.cl_cap_off[idx] + i]);
+        }
+        // closure70-a: keep var_must_use the same length
+        // as names/slots/muts/var_tys. Captures bypass
+        // add_var, so without this the parallel list lagged
+        // by the capture count and a later add_var in a
+        // second closure body indexed past its end
+        // ("list index out of bounds" compiling e.g. a
+        // dyn Self-returning trait, whose wrapper literal
+        // holds two closures after a local).
+        if ctx.count < ctx.var_must_use.len() {
+            ctx.var_must_use[ctx.count] = "";
+        } else {
+            ctx.var_must_use.push("");
         }
         ctx.count = ctx.count + 1;
         i = i + 1;
@@ -59959,6 +60032,13 @@ fn lt_wide_support_text() -> String {
 fn lt_drop_contains(d: &LtDecls, owners: &List<String>,
                     ty: &String, depth: Int) -> Bool {
     if depth > 8 { return false; }
+    // closure70-a: a borrowed value (&T / &mut T) is not
+    // owned here and must not drop; the owner drops it.
+    // (Without this, a &Res parameter dropped at return
+    // once the first-statement return drop was fixed.)
+    if ty.len() > 0 && ty.byte_at(0) == 38 {
+        return false;
+    }
     let head: String = lt_type_head(ty);
     if lt_in_list(owners, &head) { return true; }
     if str_eq(&head, &"List") || str_eq(&head, &"Array") {
@@ -59986,6 +60066,16 @@ fn lt_drop_contains(d: &LtDecls, owners: &List<String>,
             return true;
         }
         i = i + 1;
+    }
+    // Closure72-a: an inherited destructor or drop
+    // field counts too (`class Child extends Base`
+    // where Base declares drop).
+    let ti: Int = lt_find_type(d, &head);
+    if ti >= 0 && d.ty_parent[ti].len() > 0 {
+        return lt_drop_contains(
+            d, owners,
+            &lt_type_head(&d.ty_parent[ti]),
+            depth + 1);
     }
     return false;
 }
@@ -60078,31 +60168,1287 @@ fn lt_drop_stmt(d: &LtDecls, owners: &List<String>,
 fn lt_drop_stmt_full(d: &LtDecls, owners: &List<String>,
                      place: &String, ty: &String,
                      uid: Int) -> String {
-    var out: String = lt_drop_stmt(
-        d, owners, place, ty, 0, uid);
-    // Own destructor first, then fields (Stage 0 order for
-    // a containing type that also declares drop).
+    // Closure72-a: the full recursive statement (own
+    // destructor, inherited destructors, then fields /
+    // payload / elements in reverse order) is shared
+    // with receiver-temporary drops below.
+    return lt_temp_drop_stmt(
+        d, owners, place, ty, &"", uid, 0);
+}
+
+// Closure72-a: field/method-receiver temporaries.
+// `make(7).n`, `make(7).get()` and
+// `make(8).n + make(9).n` produced a value and then
+// leaked the receiver temporary: no destructor ran in
+// either implementation (the closure71-a remainder).
+// Stage 0 now destroys an owned receiver temporary in
+// YIR once the field value or method result exists,
+// sparing a field moved out of it (`outer().inner`
+// destroys the outer value except `inner`). Here the
+// same shapes are rewritten before the binding scan
+// below: a postfix chain whose receiver (or an
+// intermediate result) is an owned temporary of a
+// destructor-bearing type becomes a block expression
+// that binds each step, runs the same drop statement a
+// named binding would after the step that consumes the
+// temporary, and yields the final value. A bare chain
+// statement also drops a destructor-bearing final
+// result, and a let-bound chain result is annotated so
+// the binding scan collects it. Owning-self receivers
+// drop after the call here (the callee drops them in
+// Stage 0, where this desugar's self parameter is not
+// collected); async receivers, dyn receivers, bound
+// method values and shapes whose types cannot be
+// resolved from same-file declarations are left alone
+// and named in docs/closure72-a.md.
+
+struct LtChain {
+    end: Int,
+    text: String
+}
+
+struct LtRecv {
+    end: Int,
+    ty: String,
+    owned: Int
+}
+
+struct LtTempGate {
+    call_names: List<String>,
+    assoc_owners: List<String>,
+    type_names: List<String>,
+    method_names: List<String>
+}
+
+fn lt_recv_bad() -> LtRecv {
+    return LtRecv { end: 0 - 1, ty: "", owned: 0 };
+}
+
+fn lt_chain_bad() -> LtChain {
+    return LtChain { end: 0 - 1, text: "" };
+}
+
+fn lt_temp_norm_ty(ty: &String) -> String {
+    // A tuple type text `(Res, Int)` becomes the
+    // internal `Tuple<Res,Int>` the drop helpers use.
+    if ty.len() > 2 && ty.byte_at(0) == 40
+        && ty.byte_at(ty.len() - 1) == 41
+        && lt_contains(ty, &",") {
+        return "Tuple<"
+            + &ty.slice(1, ty.len() - 1) + ">";
+    }
+    return dup(ty);
+}
+
+fn lt_temp_drop_contains(d: &LtDecls,
+                         owners: &List<String>,
+                         ty: &String,
+                         depth: Int) -> Bool {
+    if depth > 8 { return false; }
+    if ty.len() > 0 && ty.byte_at(0) == 38 {
+        return false;
+    }
     let head: String = lt_type_head(ty);
+    if lt_in_list(owners, &head) { return true; }
+    if str_eq(&head, &"List")
+        || str_eq(&head, &"Array")
+        || str_eq(&head, &"Option")
+        || str_eq(&head, &"Tuple")
+        || str_eq(&head, &"Result") {
+        let args: List<String> = lt_type_args(ty);
+        var ai: Int = 0;
+        while ai < args.len() {
+            if lt_temp_drop_contains(
+                    d, owners, &args[ai], depth + 1) {
+                return true;
+            }
+            ai = ai + 1;
+        }
+        return false;
+    }
+    var i: Int = 0;
+    while i < d.fld_owner.len() {
+        if str_eq(&d.fld_owner[i], &head)
+            && lt_temp_drop_contains(
+                d, owners, &d.fld_ty[i], depth + 1) {
+            return true;
+        }
+        i = i + 1;
+    }
+    let ti: Int = lt_find_type(d, &head);
+    if ti >= 0 && d.ty_parent[ti].len() > 0 {
+        return lt_temp_drop_contains(
+            d, owners,
+            &lt_type_head(&d.ty_parent[ti]),
+            depth + 1);
+    }
+    return false;
+}
+
+// Full drop statement for a place of type `ty`, sparing
+// the named field slot `except` ("" spares none) when a
+// field was moved out of an owned temporary. Own
+// destructor first, then fields/payload/elements in
+// reverse order, recursively, as Stage 0.
+fn lt_temp_drop_stmt(d: &LtDecls,
+                     owners: &List<String>,
+                     place: &String,
+                     ty: &String,
+                     except: &String,
+                     uid: Int,
+                     depth: Int) -> String {
+    if depth > 8 { return ""; }
+    if !lt_temp_drop_contains(d, owners, ty, 0) {
+        return "";
+    }
+    let head: String = lt_type_head(ty);
+    var own: String = "";
     if lt_in_list(owners, &head) {
-        var fields: String = "";
+        let tmp: String = "__yev_dt_"
+            + &int_to_string(uid);
+        own = "{ var " + tmp + " = " + place
+            + "; " + tmp + ".__yev_drop_impl(); }; ";
+    }
+    if str_eq(&head, &"List")
+        || str_eq(&head, &"Array") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() == 0 { return dup(&own); }
+        let idx: String = "__yev_di_"
+            + &int_to_string(uid);
+        var out: String = dup(&own) + "{ var " + idx
+            + " = " + place
+            + ".len() - 1; while " + idx + " >= 0 { ";
+        out = out + &lt_temp_drop_stmt(
+            d, owners,
+            &(place + "[" + idx + "]"),
+            &args[0], &"", uid + 1000, depth + 1);
+        out = out + idx + " -= 1; } }; ";
+        return out;
+    }
+    if str_eq(&head, &"Option") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() == 0 { return dup(&own); }
+        let vv: String = "__yev_dv_"
+            + &int_to_string(uid);
+        return dup(&own) + "match " + place + " { Some("
+            + vv + ") => { "
+            + &lt_temp_drop_stmt(
+                d, owners, &vv, &args[0], &"",
+                uid + 2000, depth + 1)
+            + "}, None => {} }; ";
+    }
+    if str_eq(&head, &"Result") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() < 2 { return dup(&own); }
+        let vv: String = "__yev_dv_"
+            + &int_to_string(uid);
+        return dup(&own) + "match " + place + " { Ok("
+            + vv + ") => { "
+            + &lt_temp_drop_stmt(
+                d, owners, &vv, &args[0], &"",
+                uid + 2000, depth + 1)
+            + "}, Err(" + vv + ") => { "
+            + &lt_temp_drop_stmt(
+                d, owners, &vv, &args[1], &"",
+                uid + 3000, depth + 1)
+            + "} }; ";
+    }
+    if str_eq(&head, &"Tuple") {
+        let args: List<String> = lt_type_args(ty);
+        var out2: String = dup(&own);
+        var ti: Int = args.len() - 1;
+        while ti >= 0 {
+            if !str_eq(except, &int_to_string(ti)) {
+                out2 = out2 + &lt_temp_drop_stmt(
+                    d, owners,
+                    &(place + "."
+                        + &int_to_string(ti)),
+                    &args[ti], &"",
+                    uid + ti + 1, depth + 1);
+            }
+            ti = ti - 1;
+        }
+        return out2;
+    }
+    let eti: Int = lt_find_type(d, &head);
+    if eti >= 0 && str_eq(&d.ty_kind[eti], &"enum") {
+        var out3: String = dup(&own) + "match " + place
+            + " { ";
+        var vi: Int = 0;
+        while vi < d.fld_owner.len() {
+            if str_eq(&d.fld_owner[vi], &head) {
+                if d.fld_ty[vi].len() > 0
+                    && lt_temp_drop_contains(
+                        d, owners, &d.fld_ty[vi], 0) {
+                    let vv2: String = "__yev_dv_"
+                        + &int_to_string(uid + vi);
+                    out3 = out3 + &d.fld_name[vi] + "("
+                        + vv2 + ") => { "
+                        + &lt_temp_drop_stmt(
+                            d, owners, &vv2,
+                            &d.fld_ty[vi], &"",
+                            uid + vi + 50, depth + 1)
+                        + "}, ";
+                } else if d.fld_ty[vi].len() > 0 {
+                    out3 = out3 + &d.fld_name[vi]
+                        + "(_) => {}, ";
+                } else {
+                    out3 = out3 + &d.fld_name[vi]
+                        + " => {}, ";
+                }
+            }
+            vi = vi + 1;
+        }
+        out3 = out3 + "}; ";
+        return out3;
+    }
+    // Struct/class: inherited destructors after the
+    // own one, then fields in reverse order, subclass
+    // level first (Stage 0 order).
+    var out4: String = dup(&own);
+    var cur: String = dup(&head);
+    var hops: Int = 0;
+    while cur.len() > 0 && hops < 16 {
+        let ti2: Int = lt_find_type(d, &cur);
+        if ti2 < 0 || d.ty_parent[ti2].len() == 0 {
+            cur = "";
+        } else {
+            cur = lt_type_head(&d.ty_parent[ti2]);
+            if lt_in_list(owners, &cur) {
+                let tmp2: String = "__yev_dt_"
+                    + &int_to_string(
+                        uid + 500 + hops);
+                out4 = out4 + "{ var " + tmp2
+                    + " = " + place + "; " + tmp2
+                    + ".__yev_drop_impl(); }; ";
+            }
+        }
+        hops = hops + 1;
+    }
+    cur = dup(&head);
+    hops = 0;
+    while cur.len() > 0 && hops < 16 {
         var i: Int = d.fld_owner.len() - 1;
         while i >= 0 {
-            if str_eq(&d.fld_owner[i], &head)
-                && lt_drop_contains(
-                    d, owners, &d.fld_ty[i], 0) {
-                fields = fields + &lt_drop_stmt(
+            if str_eq(&d.fld_owner[i], &cur)
+                && !str_eq(&d.fld_name[i], except) {
+                out4 = out4 + &lt_temp_drop_stmt(
                     d, owners,
                     &(place + "." + &d.fld_name[i]),
-                    &d.fld_ty[i], 1, uid + i + 1);
+                    &d.fld_ty[i], &"",
+                    uid + i + 1, depth + 1);
             }
             i = i - 1;
         }
-        out = out + fields;
+        let ti3: Int = lt_find_type(d, &cur);
+        if ti3 < 0 || d.ty_parent[ti3].len() == 0 {
+            cur = "";
+        } else {
+            cur = lt_type_head(&d.ty_parent[ti3]);
+        }
+        hops = hops + 1;
+    }
+    return out4;
+}
+
+fn lt_temp_subst(d: &LtDecls, recv_ty: &String,
+                 ty: &String) -> String {
+    var out: String = lt_temp_norm_ty(ty);
+    let head: String = lt_type_head(recv_ty);
+    out = lt_replace_all(&out, &"Self", &head);
+    let ti: Int = lt_find_type(d, &head);
+    if ti >= 0 && d.ty_params[ti].len() > 0 {
+        let params: List<String> =
+            lt_split(&d.ty_params[ti], 44);
+        let args: List<String> =
+            lt_type_args(recv_ty);
+        if params.len() == args.len()
+            && params.len() > 0 {
+            out = lt_subst_type(&out, &params, &args);
+        }
     }
     return out;
 }
 
+// Field or property type of `field` on `recv_ty`, or ""
+// when it cannot be resolved from the declarations.
+fn lt_temp_field_type(toks: &List<MTok>,
+                      d: &LtDecls, recv_ty: &String,
+                      field: &String) -> String {
+    let head: String = lt_type_head(recv_ty);
+    if str_eq(&head, &"Tuple") {
+        let args: List<String> = lt_type_args(recv_ty);
+        var n: Int = 0;
+        var ok: Bool = field.len() > 0;
+        var ci: Int = 0;
+        while ci < field.len() {
+            let b: Int = field.byte_at(ci);
+            if b < 48 || b > 57 { ok = false; }
+            n = n * 10 + (b - 48);
+            ci = ci + 1;
+        }
+        if ok && n < args.len() {
+            return dup(&args[n]);
+        }
+        return "";
+    }
+    var cur: String = dup(&head);
+    var hops: Int = 0;
+    while cur.len() > 0 && hops < 16 {
+        var i: Int = 0;
+        while i < d.fld_owner.len() {
+            if str_eq(&d.fld_owner[i], &cur)
+                && str_eq(&d.fld_name[i], field)
+                && d.fld_ty[i].len() > 0 {
+                return lt_temp_subst(
+                    d, recv_ty, &d.fld_ty[i]);
+            }
+            i = i + 1;
+        }
+        // Property getter: declared `get name -> T`,
+        // scanned as a method named name or $get$name.
+        i = 0;
+        while i < d.fn_name.len() {
+            if str_eq(&d.fn_owner[i], &cur)
+                && (str_eq(&d.fn_name[i], field)
+                    || str_eq(&d.fn_name[i],
+                              &("$get$" + field))
+                    || str_eq(&d.fn_name[i],
+                              &("$get_" + field))) {
+                var pi: Int = 0;
+                var has_self: Bool = false;
+                while pi < d.par_name.len() {
+                    if d.par_fn[pi] == i
+                        && d.par_self[pi] > 0 {
+                        has_self = true;
+                    }
+                    pi = pi + 1;
+                }
+                if has_self
+                    || lt_starts(
+                        &d.fn_name[i], &"$get") {
+                    return lt_temp_subst(
+                        d, recv_ty, &d.fn_ret[i]);
+                }
+            }
+            i = i + 1;
+        }
+        let ti: Int = lt_find_type(d, &cur);
+        if ti < 0 || d.ty_parent[ti].len() == 0 {
+            cur = "";
+        } else {
+            cur = lt_type_head(&d.ty_parent[ti]);
+        }
+        hops = hops + 1;
+    }
+    // A class property `get area -> Int { .. }` is not
+    // recorded as a declaration; resolve it from the
+    // tokens when every such getter agrees on the type.
+    var found: String = "";
+    var gi: Int = 0;
+    while gi + 3 < toks.len() {
+        if lt_is(toks, gi, &"get")
+            && str_eq(&lt_txt(toks, gi + 1), field)
+            && (lt_is(toks, gi + 2, &"->")
+                || lt_is(toks, gi + 2, &":")) {
+            let te: Int = lt_type_end(toks, gi + 3);
+            let ty: String = lt_temp_subst(
+                d, recv_ty,
+                &lt_join(toks, gi + 3, te));
+            if found.len() > 0
+                && !str_eq(&found, &ty) {
+                return "";
+            }
+            found = ty;
+        }
+        gi = gi + 1;
+    }
+    return found;
+}
+
+fn lt_temp_self_kind(d: &LtDecls, fi: Int) -> Int {
+    var pi: Int = 0;
+    while pi < d.par_name.len() {
+        if d.par_fn[pi] == fi && d.par_self[pi] > 0 {
+            return d.par_self[pi];
+        }
+        pi = pi + 1;
+    }
+    return 0;
+}
+
+fn lt_temp_param_count(d: &LtDecls, fi: Int) -> Int {
+    var n: Int = 0;
+    var pi: Int = 0;
+    while pi < d.par_name.len() {
+        if d.par_fn[pi] == fi { n = n + 1; }
+        pi = pi + 1;
+    }
+    return n;
+}
+
+// Method declaration index for `method` on `recv_ty`
+// with `argc` explicit arguments: -1 when none, -2
+// when the choice is ambiguous from declarations.
+fn lt_temp_method_index(d: &LtDecls,
+                        recv_ty: &String,
+                        method: &String,
+                        argc: Int) -> Int {
+    let head: String = lt_type_head(recv_ty);
+    var cur: String = dup(&head);
+    var hops: Int = 0;
+    while cur.len() > 0 && hops < 16 {
+        var found: Int = 0 - 1;
+        var i: Int = 0;
+        while i < d.fn_name.len() {
+            if str_eq(&d.fn_owner[i], &cur)
+                && str_eq(&d.fn_name[i], method)
+                && lt_temp_self_kind(d, i) > 0 {
+                let pc: Int =
+                    lt_temp_param_count(d, i) - 1;
+                if pc == argc {
+                    if found >= 0
+                        && !str_eq(&d.fn_ret[found],
+                                   &d.fn_ret[i]) {
+                        return 0 - 2;
+                    }
+                    if found < 0 { found = i; }
+                }
+            }
+            i = i + 1;
+        }
+        if found >= 0 { return found; }
+        let ti: Int = lt_find_type(d, &cur);
+        if ti < 0 || d.ty_parent[ti].len() == 0 {
+            return 0 - 1;
+        }
+        cur = lt_type_head(&d.ty_parent[ti]);
+        hops = hops + 1;
+    }
+    return 0 - 1;
+}
+
+fn lt_temp_returns_self(toks: &List<MTok>,
+                        d: &LtDecls, fi: Int) -> Bool {
+    if d.fn_body_a[fi] < 0 { return false; }
+    var i: Int = d.fn_body_a[fi];
+    while i + 2 <= d.fn_body_b[fi] {
+        if lt_is(toks, i, &"return")
+            && lt_is(toks, i + 1, &"self")
+            && (lt_is(toks, i + 2, &";")
+                || lt_is(toks, i + 2, &"}")) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn lt_temp_argc(toks: &List<MTok>, open: Int) -> Int {
+    let close: Int = lt_match(toks, open);
+    if close <= open + 2 { return 0; }
+    let pieces: LtRanges =
+        lt_split_top(toks, open + 1, close - 1, &",");
+    return pieces.starts.len();
+}
+
+// Type produced by a call starting at i (free function,
+// associated function or enum variant constructor), or
+// "" when unresolved. End is just past the call.
+fn lt_temp_call_recv(toks: &List<MTok>, d: &LtDecls,
+                     i: Int) -> LtRecv {
+    if mt_kind(toks, i) != 0 { return lt_recv_bad(); }
+    let name: String = lt_txt(toks, i);
+    if lt_is(toks, i + 1, &"(") {
+        let argc: Int = lt_temp_argc(toks, i + 1);
+        var found: String = "";
+        var fi: Int = 0;
+        while fi < d.fn_name.len() {
+            if str_eq(&d.fn_name[fi], &name)
+                && d.fn_owner[fi].len() == 0
+                && lt_temp_param_count(d, fi) == argc
+                && !lt_flags_has(
+                    &d.fn_flags[fi], &"async") {
+                let ret: String =
+                    lt_temp_norm_ty(&d.fn_ret[fi]);
+                if found.len() > 0
+                    && !str_eq(&found, &ret) {
+                    return lt_recv_bad();
+                }
+                found = ret;
+            }
+            fi = fi + 1;
+        }
+        if found.len() == 0 { return lt_recv_bad(); }
+        return LtRecv {
+            end: lt_match(toks, i + 1),
+            ty: found, owned: 1
+        };
+    }
+    if lt_is(toks, i + 1, &"::")
+        && mt_kind(toks, i + 2) == 0
+        && lt_is(toks, i + 3, &"(") {
+        let mname: String = lt_txt(toks, i + 2);
+        let argc2: Int = lt_temp_argc(toks, i + 3);
+        var found2: String = "";
+        var fi2: Int = 0;
+        while fi2 < d.fn_name.len() {
+            if str_eq(&d.fn_name[fi2], &mname)
+                && str_eq(&d.fn_owner[fi2], &name)
+                && lt_temp_self_kind(d, fi2) == 0
+                && lt_temp_param_count(d, fi2)
+                    == argc2
+                && !lt_flags_has(
+                    &d.fn_flags[fi2], &"async") {
+                let ret2: String =
+                    lt_temp_subst(
+                        d, &name, &d.fn_ret[fi2]);
+                if found2.len() > 0
+                    && !str_eq(&found2, &ret2) {
+                    return lt_recv_bad();
+                }
+                found2 = ret2;
+            }
+            fi2 = fi2 + 1;
+        }
+        if found2.len() == 0 {
+            // Enum variant constructor `Wrap::One(x)`.
+            let ti: Int = lt_find_type(d, &name);
+            if ti >= 0
+                && str_eq(&d.ty_kind[ti], &"enum") {
+                var vi: Int = 0;
+                while vi < d.fld_owner.len() {
+                    if str_eq(&d.fld_owner[vi], &name)
+                        && str_eq(
+                            &d.fld_name[vi], &mname) {
+                        found2 = dup(&name);
+                    }
+                    vi = vi + 1;
+                }
+            }
+        }
+        if found2.len() == 0 { return lt_recv_bad(); }
+        return LtRecv {
+            end: lt_match(toks, i + 3),
+            ty: found2, owned: 1
+        };
+    }
+    return lt_recv_bad();
+}
+
+// Element type guess for a list/tuple element starting
+// at i and ending at `end` (exclusive), or "".
+fn lt_temp_elem_type(toks: &List<MTok>, d: &LtDecls,
+                     vars: &LtVars, i: Int,
+                     end: Int) -> String {
+    if i >= end { return ""; }
+    if mt_kind(toks, i) == 1 {
+        if lt_contains(&lt_txt(toks, i), &".") {
+            return "Float";
+        }
+        return "Int";
+    }
+    if mt_kind(toks, i) == 2 { return "String"; }
+    if lt_is(toks, i, &"true")
+        || lt_is(toks, i, &"false") {
+        return "Bool";
+    }
+    if lt_is(toks, i, &"[") {
+        let close: Int = lt_match(toks, i);
+        if close > i + 2 {
+            let pieces: LtRanges = lt_split_top(
+                toks, i + 1, close - 1, &",");
+            if pieces.starts.len() > 0 {
+                let inner: String = lt_temp_elem_type(
+                    toks, d, vars, pieces.starts[0],
+                    pieces.ends[0]);
+                if inner.len() > 0 {
+                    return "List<" + inner + ">";
+                }
+            }
+        }
+        return "";
+    }
+    if mt_kind(toks, i) == 0
+        && lt_is(toks, i + 1, &"{")
+        && lt_find_type(d, &lt_txt(toks, i)) >= 0 {
+        return lt_txt(toks, i);
+    }
+    let call: LtRecv = lt_temp_call_recv(toks, d, i);
+    if call.end == end { return dup(&call.ty); }
+    if mt_kind(toks, i) == 0 && i + 1 == end {
+        return lt_var_type(
+            vars, &lt_txt(toks, i), i);
+    }
+    return "";
+}
+
+// Receiver value starting at i: a call/struct/list/
+// tuple literal temporary, a parenthesized temporary,
+// a literal, or a named place. End is just past the
+// receiver; owned is 1 for a fresh temporary.
+fn lt_temp_receiver(toks: &List<MTok>, d: &LtDecls,
+                    vars: &LtVars, i: Int) -> LtRecv {
+    if mt_kind(toks, i) == 2 {
+        return LtRecv {
+            end: i + 1, ty: "String", owned: 1
+        };
+    }
+    if mt_kind(toks, i) == 1 {
+        var ty1: String = "Int";
+        if lt_contains(&lt_txt(toks, i), &".") {
+            ty1 = "Float";
+        }
+        return LtRecv {
+            end: i + 1, ty: ty1, owned: 1
+        };
+    }
+    if lt_is(toks, i, &"true")
+        || lt_is(toks, i, &"false") {
+        return LtRecv {
+            end: i + 1, ty: "Bool", owned: 1
+        };
+    }
+    if lt_is(toks, i, &"[") {
+        let close: Int = lt_match(toks, i);
+        if close <= i + 2 { return lt_recv_bad(); }
+        let pieces: LtRanges = lt_split_top(
+            toks, i + 1, close - 1, &",");
+        if pieces.starts.len() == 0 { return lt_recv_bad(); }
+        let elem: String = lt_temp_elem_type(
+            toks, d, vars, pieces.starts[0],
+            pieces.ends[0]);
+        if elem.len() == 0 { return lt_recv_bad(); }
+        return LtRecv {
+            end: close,
+            ty: "List<" + elem + ">", owned: 1
+        };
+    }
+    if lt_is(toks, i, &"(") {
+        let close2: Int = lt_match(toks, i);
+        if close2 <= i + 2 { return lt_recv_bad(); }
+        // A rewritten chain result `({ var __yev_rr_N:
+        // T = ...; __yev_rr_N })` carries its type in
+        // the result binding annotation.
+        if lt_is(toks, i + 1, &"{") {
+            var ann: String = "";
+            var j: Int = i + 2;
+            while j + 1 < close2 {
+                if mt_kind(toks, j) == 0
+                    && lt_starts(
+                        &lt_txt(toks, j),
+                        &"__yev_rr_")
+                    && lt_is(toks, j + 1, &":") {
+                    let te: Int =
+                        lt_type_end(toks, j + 2);
+                    ann = lt_temp_norm_ty(
+                        &lt_join(toks, j + 2, te));
+                }
+                j = j + 1;
+            }
+            if ann.len() > 0 {
+                return LtRecv {
+                    end: close2, ty: ann, owned: 1
+                };
+            }
+            // Single-expression block `({ make(1) })`.
+            let inner: LtRecv = lt_temp_receiver(
+                toks, d, vars, i + 2);
+            if inner.end > 0
+                && inner.end == close2 - 2
+                && lt_is(toks, inner.end, &"}") {
+                return LtRecv {
+                    end: close2,
+                    ty: dup(&inner.ty), owned: 1
+                };
+            }
+            return lt_recv_bad();
+        }
+        let pieces2: LtRanges = lt_split_top(
+            toks, i + 1, close2 - 1, &",");
+        if pieces2.starts.len() > 1 {
+            var tys: List<String> = [];
+            var pi: Int = 0;
+            while pi < pieces2.starts.len() {
+                let et: String = lt_temp_elem_type(
+                    toks, d, vars,
+                    pieces2.starts[pi],
+                    pieces2.ends[pi]);
+                if et.len() == 0 { return lt_recv_bad(); }
+                tys.push(et);
+                pi = pi + 1;
+            }
+            return LtRecv {
+                end: close2,
+                ty: "Tuple<"
+                    + &lt_join_list(&tys, &",")
+                    + ">",
+                owned: 1
+            };
+        }
+        let inner2: LtRecv = lt_temp_receiver(
+            toks, d, vars, i + 1);
+        if inner2.end == close2 - 1 {
+            return LtRecv {
+                end: close2,
+                ty: dup(&inner2.ty),
+                owned: inner2.owned
+            };
+        }
+        return lt_recv_bad();
+    }
+    if mt_kind(toks, i) != 0 { return lt_recv_bad(); }
+    let name: String = lt_txt(toks, i);
+    if lt_is(toks, i + 1, &"(")
+        || lt_is(toks, i + 1, &"::") {
+        return lt_temp_call_recv(toks, d, i);
+    }
+    if lt_is(toks, i + 1, &"{")
+        && lt_find_type(d, &name) >= 0 {
+        let prev: String = lt_txt(toks, i - 1);
+        if str_eq(&prev, &"impl")
+            || str_eq(&prev, &"struct")
+            || str_eq(&prev, &"class")
+            || str_eq(&prev, &"enum")
+            || str_eq(&prev, &"trait")
+            || str_eq(&prev, &"if")
+            || str_eq(&prev, &"while")
+            || str_eq(&prev, &"for")
+            || str_eq(&prev, &"match") {
+            return lt_recv_bad();
+        }
+        return LtRecv {
+            end: lt_match(toks, i + 1),
+            ty: dup(&name), owned: 1
+        };
+    }
+    if str_eq(&name, &"self") {
+        let fi: Int = lt_enclosing_fn(d, i);
+        if fi >= 0 && d.fn_owner[fi].len() > 0 {
+            return LtRecv {
+                end: i + 1,
+                ty: dup(&d.fn_owner[fi]), owned: 0
+            };
+        }
+        return lt_recv_bad();
+    }
+    let vty: String = lt_var_type(vars, &name, i);
+    if vty.len() == 0 { return lt_recv_bad(); }
+    var clean: String = dup(&vty);
+    while lt_starts(&clean, &"&") {
+        clean = clean.slice(1, clean.len());
+        if lt_starts(&clean, &"mut") {
+            clean = clean.slice(3, clean.len());
+        }
+    }
+    return LtRecv {
+        end: i + 1,
+        ty: lt_temp_norm_ty(&clean), owned: 0
+    };
+}
+
+fn lt_temp_annotatable(ty: &String) -> String {
+    if ty.len() == 0 { return ""; }
+    if lt_starts(ty, &"Tuple<") {
+        let args: List<String> = lt_type_args(ty);
+        if args.len() == 0 { return ""; }
+        return "(" + &lt_join_list(&args, &", ")
+            + ")";
+    }
+    if lt_contains(ty, &"Self") { return ""; }
+    return dup(ty);
+}
+
+// One postfix chain starting at i, rewritten as a
+// block expression, or end -1 when it is not a chain
+// this pass owns (no segment, unresolved type, or no
+// destructor would run and no binding needs the
+// annotation).
+fn lt_temp_chain_at(toks: &List<MTok>, d: &LtDecls,
+                    owners: &List<String>,
+                    vars: &LtVars,
+                    gate: &LtTempGate,
+                    i: Int) -> LtChain {
+    let prev: String = lt_txt(toks, i - 1);
+    if str_eq(&prev, &".") || str_eq(&prev, &"fn")
+        || str_eq(&prev, &"::")
+        || str_eq(&prev, &"struct")
+        || str_eq(&prev, &"class")
+        || str_eq(&prev, &"enum")
+        || str_eq(&prev, &"trait")
+        || str_eq(&prev, &"impl") {
+        return lt_chain_bad();
+    }
+    if lt_enclosing_fn(d, i) < 0 { return lt_chain_bad(); }
+    // Quick gate so ordinary code in a file with a
+    // destructor is not rescanned against every
+    // declaration at every identifier.
+    var gated: Bool = false;
+    if mt_kind(toks, i) == 0 {
+        let nm: String = lt_txt(toks, i);
+        if lt_is(toks, i + 1, &"(")
+            && lt_in_list(&gate.call_names, &nm) {
+            gated = true;
+        }
+        if lt_is(toks, i + 1, &"::")
+            && lt_in_list(&gate.assoc_owners, &nm) {
+            gated = true;
+        }
+        if lt_is(toks, i + 1, &"{")
+            && lt_in_list(&gate.type_names, &nm) {
+            gated = true;
+        }
+        if lt_is(toks, i + 1, &".")
+            && mt_kind(toks, i + 2) == 0
+            && lt_in_list(
+                &gate.method_names,
+                &lt_txt(toks, i + 2)) {
+            gated = true;
+        }
+        // Named place, field, then a method whose
+        // result carries a destructor: `a.inner.again()`
+        // is not owned here (the field is the owner's),
+        // but `a.again()` above is; a bare/let chain on
+        // a named receiver is gated by its method.
+    } else if lt_is(toks, i, &"[")
+        || lt_is(toks, i, &"(") {
+        let close_g: Int = lt_match(toks, i);
+        if lt_is(toks, close_g, &".")
+            || lt_is(toks, close_g, &"[") {
+            gated = true;
+        }
+    }
+    if !gated { return lt_chain_bad(); }
+    let recv: LtRecv = lt_temp_receiver(toks, d, vars, i);
+    if recv.end <= i || recv.ty.len() == 0 {
+        return lt_chain_bad();
+    }
+    var cur_ty: String = dup(&recv.ty);
+    var cur_owned: Int = recv.owned;
+    var pos: Int = recv.end;
+    var seg_texts: List<String> = [];
+    var seg_tys: List<String> = [];
+    var seg_drops: List<String> = [];
+    var drops: Int = 0;
+    var first_seg: Bool = true;
+    while pos < toks.len() {
+        let place: String = if seg_texts.len() == 0 {
+            "__yev_rt_" + &int_to_string(i)
+        } else {
+            "__yev_rr_" + &int_to_string(i) + "_"
+                + &int_to_string(seg_texts.len() - 1)
+        };
+        var result_ty: String = "";
+        var result_owned: Int = 1;
+        var except: String = "";
+        var seg_end: Int = 0 - 1;
+        if lt_is(toks, pos, &".")
+            && mt_kind(toks, pos + 1) == 0
+            && lt_is(toks, pos + 2, &"(") {
+            // Method segment.
+            let method: String = lt_txt(toks, pos + 1);
+            let argc: Int = lt_temp_argc(toks, pos + 2);
+            seg_end = lt_match(toks, pos + 2);
+            let head: String = lt_type_head(&cur_ty);
+            let fi: Int = lt_temp_method_index(
+                d, &cur_ty, &method, argc);
+            if fi >= 0 {
+                if lt_flags_has(
+                        &d.fn_flags[fi], &"async") {
+                    return lt_chain_bad();
+                }
+                let sk: Int = lt_temp_self_kind(d, fi);
+                if cur_owned == 0 && first_seg
+                    && sk != 2 {
+                    // A named receiver consumed or
+                    // mutated through a copied binding
+                    // would mask the checker's verdict
+                    // and double-drop at scope exit.
+                    return lt_chain_bad();
+                }
+                if sk == 2
+                    && lt_temp_returns_self(toks, d, fi) {
+                    return lt_chain_bad();
+                }
+                result_ty = lt_temp_subst(
+                    d, &cur_ty, &d.fn_ret[fi]);
+            } else if fi == 0 - 2 {
+                return lt_chain_bad();
+            } else if (str_eq(&head, &"List")
+                    || str_eq(&head, &"Array"))
+                && (str_eq(&method, &"len")
+                    || str_eq(&method, &"pop")
+                    || str_eq(&method, &"get")
+                    || str_eq(&method, &"remove")
+                    || str_eq(&method, &"copy")) {
+                let args: List<String> =
+                    lt_type_args(&cur_ty);
+                if args.len() == 0 { return lt_chain_bad(); }
+                if str_eq(&method, &"len") {
+                    result_ty = "Int";
+                } else if str_eq(&method, &"copy") {
+                    result_ty = dup(&cur_ty);
+                } else {
+                    result_ty = "Option<"
+                        + &args[0] + ">";
+                }
+            } else if str_eq(&head, &"String")
+                && (str_eq(&method, &"len")
+                    || str_eq(&method, &"byte_len")
+                    || str_eq(&method, &"char_count")
+                    || str_eq(&method, &"byte_at")) {
+                result_ty = "Int";
+            } else if str_eq(&head, &"String")
+                && (str_eq(&method, &"slice")
+                    || str_eq(&method, &"byte_slice")
+                    || str_eq(&method, &"to_string")) {
+                result_ty = "String";
+            } else if str_eq(&head, &"String")
+                && str_eq(&method, &"is_valid_utf8") {
+                result_ty = "Bool";
+            } else {
+                return lt_chain_bad();
+            }
+            result_owned = 1;
+        } else if lt_is(toks, pos, &".")
+            && mt_kind(toks, pos + 1) == 0 {
+            // Field / property segment. A numeric field
+            // (tuple index) lexes as a number token.
+            let field: String = lt_txt(toks, pos + 1);
+            result_ty = lt_temp_field_type(
+                toks, d, &cur_ty, &field);
+            if result_ty.len() == 0 { return lt_chain_bad(); }
+            except = dup(&field);
+            seg_end = pos + 2;
+            result_owned = cur_owned;
+        } else if lt_is(toks, pos, &".")
+            && mt_kind(toks, pos + 1) == 1 {
+            let field2: String = lt_txt(toks, pos + 1);
+            result_ty = lt_temp_field_type(
+                toks, d, &cur_ty, &field2);
+            if result_ty.len() == 0 { return lt_chain_bad(); }
+            except = dup(&field2);
+            seg_end = pos + 2;
+            result_owned = cur_owned;
+        } else if lt_is(toks, pos, &"[") {
+            // Index segment.
+            seg_end = lt_match(toks, pos);
+            let head2: String = lt_type_head(&cur_ty);
+            if str_eq(&head2, &"List")
+                || str_eq(&head2, &"Array") {
+                let args2: List<String> =
+                    lt_type_args(&cur_ty);
+                if args2.len() == 0 { return lt_chain_bad(); }
+                result_ty = dup(&args2[0]);
+            } else {
+                let fi2: Int = lt_temp_method_index(
+                    d, &cur_ty, &"get", 1);
+                if fi2 < 0 { return lt_chain_bad(); }
+                if lt_temp_self_kind(d, fi2) != 2
+                    && lt_temp_self_kind(d, fi2) != 3 {
+                    return lt_chain_bad();
+                }
+                result_ty = lt_temp_subst(
+                    d, &cur_ty, &d.fn_ret[fi2]);
+            }
+            result_owned = 1;
+        } else {
+            break;
+        }
+        if result_ty.len() == 0
+            || lt_starts(&result_ty, &"&") {
+            return lt_chain_bad();
+        }
+        var drop_stmt: String = "";
+        if cur_owned == 1 {
+            drop_stmt = lt_temp_drop_stmt(
+                d, owners, &place, &cur_ty, &except,
+                i * 13 + seg_texts.len() * 101 + 7, 0);
+            if drop_stmt.len() > 0 {
+                drops = drops + 1;
+            }
+        }
+        seg_texts.push(
+            lt_join_sp(toks, pos, seg_end));
+        cur_ty = dup(&result_ty);
+        seg_tys.push(result_ty);
+        seg_drops.push(drop_stmt);
+        cur_owned = result_owned;
+        pos = seg_end;
+        first_seg = false;
+    }
+    if seg_texts.len() == 0 { return lt_chain_bad(); }
+    let next: String = lt_txt(toks, pos);
+    if str_eq(&next, &"=") || str_eq(&next, &"+=")
+        || str_eq(&next, &"-=")
+        || str_eq(&next, &"*=")
+        || str_eq(&next, &"/=")
+        || str_eq(&next, &"%=")
+        || str_eq(&next, &"?") {
+        return lt_chain_bad();
+    }
+    let bare: Bool = (i == 0
+            || str_eq(&prev, &";")
+            || str_eq(&prev, &"{")
+            || str_eq(&prev, &"}"))
+        && str_eq(&next, &";");
+    let let_init: Bool = str_eq(&prev, &"=")
+        && mt_kind(toks, i - 2) == 0
+        && (lt_is(toks, i - 3, &"let")
+            || lt_is(toks, i - 3, &"var"));
+    let final_drop: Bool = bare && cur_owned == 1
+        && lt_temp_drop_contains(
+            d, owners, &cur_ty, 0);
+    if final_drop { drops = drops + 1; }
+    if drops == 0
+        && !(let_init && cur_owned == 1
+            && lt_temp_drop_contains(
+                d, owners, &cur_ty, 0)
+            && lt_temp_annotatable(&cur_ty).len()
+                > 0) {
+        return lt_chain_bad();
+    }
+    var text: String = "({ var __yev_rt_"
+        + &int_to_string(i);
+    let recv_ann: String =
+        lt_temp_annotatable(&recv.ty);
+    if recv_ann.len() > 0 {
+        text = text + ": ";
+        if recv.owned == 0 {
+            // A named receiver is borrowed, not moved:
+            // binding it by value would trip the moved
+            // analysis below and suppress its scope-exit
+            // drop.
+            text = text + "&";
+        }
+        text = text + recv_ann;
+    }
+    text = text + " = ";
+    if recv.owned == 0 {
+        text = text + "&";
+    }
+    text = text
+        + &lt_join_sp(toks, i, recv.end) + "; ";
+    var si: Int = 0;
+    while si < seg_texts.len() {
+        let src: String = if si == 0 {
+            "__yev_rt_" + &int_to_string(i)
+        } else {
+            "__yev_rr_" + &int_to_string(i) + "_"
+                + &int_to_string(si - 1)
+        };
+        text = text + "var __yev_rr_"
+            + &int_to_string(i) + "_"
+            + &int_to_string(si);
+        let ann: String =
+            lt_temp_annotatable(&seg_tys[si]);
+        if ann.len() > 0 {
+            text = text + ": " + ann;
+        }
+        text = text + " = " + src + " "
+            + &seg_texts[si] + "; "
+            + &seg_drops[si];
+        si = si + 1;
+    }
+    let last: String = "__yev_rr_"
+        + &int_to_string(i) + "_"
+        + &int_to_string(seg_texts.len() - 1);
+    if final_drop {
+        text = text + &lt_temp_drop_stmt(
+            d, owners, &last, &cur_ty, &"",
+            i * 13 + 907, 0);
+        text = text + "0 })";
+    } else {
+        text = text + last + " })";
+    }
+    return LtChain { end: pos, text: text };
+}
+
+fn lt_temp_gate(d: &LtDecls,
+                owners: &List<String>) -> LtTempGate {
+    var call_names: List<String> = [];
+    var assoc_owners: List<String> = [];
+    var type_names: List<String> = [];
+    var method_names: List<String> = [];
+    var fi: Int = 0;
+    while fi < d.fn_name.len() {
+        let ret: String =
+            lt_temp_norm_ty(&d.fn_ret[fi]);
+        if lt_temp_drop_contains(d, owners, &ret, 0) {
+            if d.fn_owner[fi].len() == 0 {
+                if !lt_in_list(
+                        &call_names, &d.fn_name[fi]) {
+                    call_names.push(
+                        dup(&d.fn_name[fi]));
+                }
+            } else if lt_temp_self_kind(d, fi) == 0 {
+                if !lt_in_list(
+                        &assoc_owners, &d.fn_owner[fi]) {
+                    assoc_owners.push(
+                        dup(&d.fn_owner[fi]));
+                }
+            } else {
+                if !lt_in_list(
+                        &method_names, &d.fn_name[fi]) {
+                    method_names.push(
+                        dup(&d.fn_name[fi]));
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    var ti: Int = 0;
+    while ti < d.ty_name.len() {
+        if lt_temp_drop_contains(
+                d, owners, &d.ty_name[ti], 0) {
+            type_names.push(dup(&d.ty_name[ti]));
+            if !lt_in_list(
+                    &assoc_owners, &d.ty_name[ti]) {
+                assoc_owners.push(dup(&d.ty_name[ti]));
+            }
+        }
+        ti = ti + 1;
+    }
+    // Producers of a type that has a destructor-
+    // returning method are gated too, so
+    // `plain().again().n` is attempted: the first
+    // receiver carries no destructor, the intermediate
+    // result does.
+    var chainable: List<String> = [];
+    fi = 0;
+    while fi < d.fn_name.len() {
+        if d.fn_owner[fi].len() > 0
+            && lt_temp_self_kind(d, fi) > 0
+            && lt_temp_drop_contains(
+                d, owners,
+                &lt_temp_norm_ty(&d.fn_ret[fi]), 0)
+            && !lt_in_list(&chainable, &d.fn_owner[fi]) {
+            chainable.push(dup(&d.fn_owner[fi]));
+        }
+        fi = fi + 1;
+    }
+    fi = 0;
+    while fi < d.fn_name.len() {
+        let head: String = lt_type_head(
+            &lt_temp_norm_ty(&d.fn_ret[fi]));
+        if lt_in_list(&chainable, &head) {
+            if d.fn_owner[fi].len() == 0
+                && !lt_in_list(
+                    &call_names, &d.fn_name[fi]) {
+                call_names.push(dup(&d.fn_name[fi]));
+            }
+            if d.fn_owner[fi].len() > 0
+                && lt_temp_self_kind(d, fi) == 0
+                && !lt_in_list(
+                    &assoc_owners, &d.fn_owner[fi]) {
+                assoc_owners.push(dup(&d.fn_owner[fi]));
+            }
+        }
+        fi = fi + 1;
+    }
+    ti = 0;
+    while ti < d.ty_name.len() {
+        if lt_in_list(&chainable, &d.ty_name[ti])
+            && !lt_in_list(&type_names, &d.ty_name[ti]) {
+            type_names.push(dup(&d.ty_name[ti]));
+        }
+        ti = ti + 1;
+    }
+    return LtTempGate {
+        call_names: call_names,
+        assoc_owners: assoc_owners,
+        type_names: type_names,
+        method_names: method_names
+    };
+}
+
+// One round of non-overlapping outermost chain
+// rewrites. Nested chains (in arguments, inside
+// parentheses) are rewritten by later rounds, when
+// the outer rewrite has copied them verbatim into its
+// block; each round removes at least one owned
+// receiver temporary, so the loop terminates.
+fn lt_temp_receiver_round(toks: &List<MTok>,
+                          d: &LtDecls,
+                          owners: &List<String>)
+        -> LtOut {
+    let gate: LtTempGate = lt_temp_gate(d, owners);
+    let vars: LtVars = lt_var_types(toks, d);
+    var e: LtEdits = lt_edits_new();
+    var i: Int = 0;
+    while i < toks.len() {
+        let chain: LtChain = lt_temp_chain_at(
+            toks, d, owners, &vars, &gate, i);
+        if chain.end > i {
+            lt_edit(&mut e, i, chain.end,
+                &chain.text, lt_line(toks, i));
+            i = chain.end;
+        } else {
+            i = i + 1;
+        }
+    }
+    return lt_apply_edits(toks, &e, &"", 1);
+}
+
+fn lt_drop_owners(d: &LtDecls) -> List<String> {
+    var owners: List<String> = [];
+    var i: Int = 0;
+    while i < d.fn_name.len() {
+        if str_eq(&d.fn_name[i], &"drop")
+            && d.fn_owner[i].len() > 0 {
+            let ti: Int =
+                lt_find_type(d, &d.fn_owner[i]);
+            let is_actor: Bool = ti >= 0
+                && str_eq(&d.ty_kind[ti], &"actor");
+            if !is_actor
+                && !lt_in_list(&owners, &d.fn_owner[i]) {
+                owners.push(dup(&d.fn_owner[i]));
+            }
+        }
+        i = i + 1;
+    }
+    return owners;
+}
+
+
+// Closure72-a entry: rewrite receiver-temporary
+// chains (above) to a fixed point, then run the
+// binding/bare-temporary pass on the rewritten
+// tokens. The chain bindings are named __yev_rt_* /
+// __yev_rr_* and are excluded from that pass's
+// binding scan: their drops are already explicit in
+// the block, and a scope-exit drop inserted after the
+// block tail would not parse.
 fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
+    var has_drop: Bool = false;
+    var gi: Int = 0;
+    while gi + 1 < toks.len() {
+        if lt_is(toks, gi, &"fn")
+            && lt_is(toks, gi + 1, &"drop") {
+            has_drop = true;
+        }
+        gi = gi + 1;
+    }
+    if !has_drop {
+        return lt_pass_drop_main(toks);
+    }
+    var work: List<MTok> = [];
+    lt_push_range(&mut work, toks, 0, toks.len());
+    var rounds: Int = 0;
+    while rounds < 64 {
+        let d: LtDecls = lt_scan_decls(&work);
+        let owners: List<String> = lt_drop_owners(&d);
+        if owners.len() == 0 { break; }
+        let out: LtOut = lt_temp_receiver_round(
+            &work, &d, &owners);
+        if out.changed == 0 { break; }
+        work = out.toks;
+        rounds = rounds + 1;
+    }
+    return lt_pass_drop_main(&work);
+}
+
+fn lt_pass_drop_main(toks: &List<MTok>) -> LtOut {
     var has_drop: Bool = false;
     var gi: Int = 0;
     while gi + 1 < toks.len() {
@@ -60225,7 +61571,32 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
                 init_a = i + 3;
                 // Infer: struct literal head, call return,
                 // list of struct literals, Option::Some(..).
-                if mt_kind(toks, init_a) == 0
+                if lt_is(toks, init_a, &"(")
+                    && lt_is(toks, init_a + 1, &"{") {
+                    // Closure72-a: a rewritten receiver
+                    // chain `({ var __yev_rr_N: T = ...;
+                    // __yev_rr_N })` annotates its result
+                    // type; the binding owns that result
+                    // and drops it at scope exit.
+                    var j72: Int = init_a + 2;
+                    let close72: Int =
+                        lt_match(toks, init_a);
+                    while j72 + 1 < close72 {
+                        if mt_kind(toks, j72) == 0
+                            && lt_starts(
+                                &lt_txt(toks, j72),
+                                &"__yev_rr_")
+                            && lt_is(
+                                toks, j72 + 1, &":") {
+                            let te72: Int =
+                                lt_type_end(
+                                    toks, j72 + 2);
+                            ty = lt_join(
+                                toks, j72 + 2, te72);
+                        }
+                        j72 = j72 + 1;
+                    }
+                } else if mt_kind(toks, init_a) == 0
                     && lt_is(toks, init_a + 1, &"{")
                     && (lt_is(
                             toks,
@@ -60270,15 +61641,43 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
                     ty = lt_txt(toks, init_a);
                 } else if lt_is(toks, init_a, &"Option")
                     && lt_is(toks, init_a + 1, &"::") {
-                    // Resolve payload from the argument.
+                    // Resolve payload from the argument:
+                    // a struct literal, or (closure71-a) a
+                    // call whose return type carries the
+                    // destructor, e.g.
+                    // Option::Some(make(7)) -- without this
+                    // the binding was never collected and
+                    // the payload never dropped here, where
+                    // Stage 0 drops it at scope exit.
                     if mt_kind(toks, init_a + 4) == 0
                         && lt_is(toks, init_a + 5, &"{") {
                         ty = "Option<"
                             + &lt_txt(toks, init_a + 4) + ">";
+                    } else if mt_kind(toks, init_a + 4) == 0
+                        && lt_is(toks, init_a + 5, &"(") {
+                        let cname2: String =
+                            lt_txt(toks, init_a + 4);
+                        var fi2: Int = 0;
+                        while fi2 < d.fn_name.len() {
+                            if str_eq(&d.fn_name[fi2],
+                                      &cname2)
+                                && d.fn_owner[fi2].len()
+                                    == 0
+                                && d.fn_ret[fi2].len()
+                                    > 0 {
+                                ty = "Option<"
+                                    + &d.fn_ret[fi2]
+                                    + ">";
+                            }
+                            fi2 = fi2 + 1;
+                        }
                     }
                 }
             }
             if ty.len() > 0
+                && !lt_starts(&name, &"__yev_rt_")
+                && !lt_starts(&name, &"__yev_rr_")
+                && !lt_starts(&name, &"__yev_bare_")
                 && lt_drop_contains(&d, &owners, &ty, 0) {
                 // Enclosing block: innermost { whose close
                 // is after i and which is not a struct
@@ -60325,7 +61724,203 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
         }
         i = i + 1;
     }
-    if b_name.len() == 0 {
+    // Closure71-a: a bare owned temporary statement
+    // (`make(3);`, `Res { .. };`, `[make(1)];`,
+    // `Option::Some(make(1));`) is destroyed at the end
+    // of its statement, exactly once, as Stage 0 now
+    // does. Rewrite it to a block binding the value and
+    // running the same drop statement a named binding
+    // would. Only statement-start forms whose type is
+    // known here and carries a destructor are rewritten;
+    // place expressions and method calls are left alone.
+    var bare_count: Int = 0;
+    // Precompute the (usually tiny) list of functions
+    // returning a drop-carrying type, so the statement
+    // scan below never walks every declaration per
+    // statement on a large file.
+    var bare_fn_name: List<String> = [];
+    var bare_fn_owner: List<String> = [];
+    var bare_fn_ret: List<String> = [];
+    {
+        var bf71: Int = 0;
+        while bf71 < d.fn_name.len() {
+            if d.fn_ret[bf71].len() > 0
+                && lt_drop_contains(
+                       &d, &owners, &d.fn_ret[bf71], 0) {
+                bare_fn_name.push(dup(&d.fn_name[bf71]));
+                bare_fn_owner.push(
+                    dup(&d.fn_owner[bf71]));
+                bare_fn_ret.push(dup(&d.fn_ret[bf71]));
+            }
+            bf71 = bf71 + 1;
+        }
+    };
+    {
+        var bi71: Int = 0;
+        while bi71 < toks.len() {
+            let prev71: String = lt_txt(toks, bi71 - 1);
+            let at_stmt: Bool = bi71 == 0
+                || str_eq(&prev71, &";")
+                || str_eq(&prev71, &"{")
+                || str_eq(&prev71, &"}");
+            if at_stmt && mt_kind(toks, bi71) == 0 {
+                var ty71: String = "";
+                var end71: Int = 0 - 1;
+                if lt_is(toks, bi71 + 1, &"(") {
+                    // Bare free-function call.
+                    let cname71: String =
+                        lt_txt(toks, bi71);
+                    var fi71: Int = 0;
+                    while fi71 < bare_fn_name.len() {
+                        if str_eq(&bare_fn_name[fi71],
+                                  &cname71)
+                            && bare_fn_owner[fi71].len()
+                                == 0 {
+                            ty71 = dup(&bare_fn_ret[fi71]);
+                        }
+                        fi71 = fi71 + 1;
+                    }
+                    end71 = lt_match(toks, bi71 + 1);
+                } else if lt_is(toks, bi71 + 1, &"::")
+                    && mt_kind(toks, bi71 + 2) == 0
+                    && lt_is(toks, bi71 + 3, &"(") {
+                    // Bare associated-function call, or
+                    // Option::Some(<call/struct lit>).
+                    if str_eq(&lt_txt(toks, bi71),
+                              &"Option")
+                        && str_eq(
+                               &lt_txt(toks, bi71 + 2),
+                               &"Some") {
+                        if mt_kind(toks, bi71 + 4) == 0
+                            && lt_is(toks, bi71 + 5,
+                                     &"{") {
+                            ty71 = "Option<"
+                                + &lt_txt(toks, bi71 + 4)
+                                + ">";
+                        } else if mt_kind(
+                                      toks, bi71 + 4)
+                                == 0
+                            && lt_is(toks, bi71 + 5,
+                                     &"(") {
+                            let cn71: String =
+                                lt_txt(toks, bi71 + 4);
+                            var fj71: Int = 0;
+                            while fj71 < bare_fn_name.len() {
+                                if str_eq(
+                                       &bare_fn_name[fj71],
+                                       &cn71)
+                                    && bare_fn_owner[fj71]
+                                           .len() == 0
+                                    && bare_fn_ret[fj71]
+                                           .len() > 0 {
+                                    ty71 = "Option<"
+                                        + &bare_fn_ret[fj71]
+                                        + ">";
+                                }
+                                fj71 = fj71 + 1;
+                            }
+                        }
+                    } else {
+                        let owner71: String =
+                            lt_txt(toks, bi71);
+                        let mname71: String =
+                            lt_txt(toks, bi71 + 2);
+                        var fk71: Int = 0;
+                        while fk71 < bare_fn_name.len() {
+                            if str_eq(&bare_fn_name[fk71],
+                                      &mname71)
+                                && str_eq(
+                                       &bare_fn_owner[fk71],
+                                       &owner71) {
+                                ty71 =
+                                    dup(&bare_fn_ret[fk71]);
+                            }
+                            fk71 = fk71 + 1;
+                        }
+                    }
+                    end71 = lt_match(toks, bi71 + 3);
+                } else if lt_is(toks, bi71 + 1, &"{")
+                    && lt_find_type(
+                           &d, &lt_txt(toks, bi71))
+                        >= 0 {
+                    // Bare struct literal.
+                    ty71 = lt_txt(toks, bi71);
+                    end71 = lt_match(toks, bi71 + 1);
+                }
+                if ty71.len() > 0 && end71 > bi71
+                    && lt_is(toks, end71, &";")
+                    && lt_drop_contains(
+                           &d, &owners, &ty71, 0) {
+                    let tmp71: String = "__yev_bare_"
+                        + &int_to_string(bi71);
+                    let expr71: String =
+                        lt_join(toks, bi71, end71);
+                    var repl71: String = "{ let "
+                        + tmp71 + ": " + ty71 + " = "
+                        + expr71 + "; ";
+                    repl71 = repl71
+                        + &lt_drop_stmt_full(
+                              &d, &owners, &tmp71,
+                              &ty71, bi71 * 7 + 21);
+                    repl71 = repl71 + "}; ";
+                    lt_edit(&mut e, bi71, end71 + 1,
+                        &repl71, lt_line(toks, bi71));
+                    bare_count = bare_count + 1;
+                    bi71 = end71;
+                }
+            } else if at_stmt
+                && lt_is(toks, bi71, &"[")
+                && mt_kind(toks, bi71 + 1) == 0 {
+                // Bare list literal of calls/struct
+                // literals: [make(1), make(2)];.
+                var ty72: String = "";
+                if lt_is(toks, bi71 + 2, &"(") {
+                    let cn72: String =
+                        lt_txt(toks, bi71 + 1);
+                    var fl72: Int = 0;
+                    while fl72 < bare_fn_name.len() {
+                        if str_eq(&bare_fn_name[fl72],
+                                  &cn72)
+                            && bare_fn_owner[fl72].len()
+                                == 0
+                            && bare_fn_ret[fl72].len()
+                                > 0 {
+                            ty72 = "List<"
+                                + &bare_fn_ret[fl72] + ">";
+                        }
+                        fl72 = fl72 + 1;
+                    }
+                } else if lt_is(toks, bi71 + 2, &"{") {
+                    ty72 = "List<"
+                        + &lt_txt(toks, bi71 + 1) + ">";
+                }
+                let end72: Int = lt_match(toks, bi71);
+                if ty72.len() > 0 && end72 > bi71
+                    && lt_is(toks, end72, &";")
+                    && lt_drop_contains(
+                           &d, &owners, &ty72, 0) {
+                    let tmp72: String = "__yev_bare_"
+                        + &int_to_string(bi71);
+                    let expr72: String =
+                        lt_join(toks, bi71, end72);
+                    var repl72: String = "{ let "
+                        + tmp72 + ": " + ty72 + " = "
+                        + expr72 + "; ";
+                    repl72 = repl72
+                        + &lt_drop_stmt_full(
+                              &d, &owners, &tmp72,
+                              &ty72, bi71 * 7 + 23);
+                    repl72 = repl72 + "}; ";
+                    lt_edit(&mut e, bi71, end72 + 1,
+                        &repl72, lt_line(toks, bi71));
+                    bare_count = bare_count + 1;
+                    bi71 = end72;
+                }
+            }
+            bi71 = bi71 + 1;
+        }
+    };
+    if b_name.len() == 0 && bare_count == 0 {
         return lt_apply_edits(toks, &e, &"", 1);
     }
     // Duplicate drop binding in the same scope.
@@ -60542,6 +62137,11 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
         ci = ci + 1;
     }
     // Return / break / continue / reassignment drops.
+    // closure70-a: a parameter binding's b_pos is the
+    // first body token, so a return or reassignment as
+    // the first statement has i == b_pos; the drop
+    // conditions below therefore use b_pos <= i (a let
+    // binding's b_pos is its `let` token, always < i).
     i = 0;
     while i < toks.len() {
         if lt_is(toks, i, &"return")
@@ -60552,7 +62152,7 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
             var bi: Int = b_name.len() - 1;
             while bi >= 0 {
                 if b_moved[bi] != 1 && b_fn[bi] == fi
-                    && b_pos[bi] < i
+                    && b_pos[bi] <= i
                     && b_close[bi] > i {
                     if lt_is(toks, i, &"return") {
                         var stmt_r: String =
@@ -60632,7 +62232,7 @@ fn lt_pass_drop(toks: &List<MTok>) -> LtOut {
             while bi < b_name.len() {
                 if str_eq(&b_name[bi], &lt_txt(toks, i))
                     && b_moved[bi] != 1
-                    && b_pos[bi] < i
+                    && b_pos[bi] <= i
                     && b_close[bi] > i {
                     var text: String =
                         lt_drop_stmt_full(
@@ -60990,9 +62590,15 @@ fn lt_pass_array_dyn(toks: &List<MTok>) -> LtOut {
                 };
                 var j: Int = i + 2;
                 while j < scan_end {
+                    // closure70-a: `name:` is a field
+                    // name (struct literal/pattern, e.g.
+                    // the wide-literal `d: 0` limb), a
+                    // parameter or a label declaration,
+                    // not a use of the dyn binding.
                     if mt_kind(toks, j) == 0
                         && str_eq(&lt_txt(toks, j), &name)
-                        && !lt_is(toks, j - 1, &".") {
+                        && !lt_is(toks, j - 1, &".")
+                        && !lt_is(toks, j + 1, &":") {
                         if moved_at >= 0 {
                             lt_die(toks, j, &"E201",
                                 &("use of moved value `"
