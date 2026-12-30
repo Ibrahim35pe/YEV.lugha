@@ -161,9 +161,11 @@ query_len=29
 
 ## Functions
 
-316 top-level functions. Methods on the types above are documented by their declarations in `std/dns.yev` and by `yevc doc std/dns.yev`.
+318 top-level functions. Methods on the types above are documented by their declarations in `std/dns.yev` and by `yevc doc std/dns.yev`.
 
 ```text
+fn dns_slice_boundary(data: &String, at: Int) -> Bool
+fn dns_byte_slice(data: &String, start: Int, end: Int) -> String
 fn dns_join_pieces(parts: &List<String>) -> String
 fn dns_u16be(value: Int) -> String
 fn dns_read_u16(msg: &String, offset: Int) -> Int

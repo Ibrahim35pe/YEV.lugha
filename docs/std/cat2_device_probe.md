@@ -23,7 +23,39 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_device_probe.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_device_probe.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_device_probe.yev (see docs/std/cat2_device_probe.md).
+// Build and run: yevc run examples/std/cat2_device_probe.yev
+// Expected stdout:
+// ifaces=2:eth0
+// wifi=1
+// route=eth0
+// trim=yev
+import "../../std/cat2_device_probe.yev";
+
+fn main() -> Int {
+    // The real probe reads /proc; this example feeds it
+    // sample text so the output is the same everywhere.
+    let dev = "h1\nh2\n eth0: 123\n wlan0: 45\n";
+    let ifaces = cat2_probe_interfaces(&dev);
+    println("ifaces=" + to_string(ifaces.len()) + ":" + ifaces[0]);
+    println("wifi=" + to_string(cat2_probe_wifi_count(&"h1\nh2\n wlan0: 1\n")));
+    println("route=" + cat2_probe_default_route_iface(&"Iface\tDestination\neth0\t00000000\t0101A8C0\n"));
+    println("trim=" + cat2_probe_trim(&"  yev  "));
+    return 0;
+}
+```
+
+Output:
+
+```output
+ifaces=2:eth0
+wifi=1
+route=eth0
+trim=yev
+```
 
 ## Functions
 

@@ -53,6 +53,52 @@ struct AudioBuffer {
     samples: List<Int>
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn audio_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn audio_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if audio_slice_boundary(data, lo)
+        && audio_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !audio_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !audio_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return audio_join_pieces(pieces);
+}
 fn audio_buffer_new(sample_rate: Int, channels: Int) -> AudioBuffer {
     var ch = channels;
     if ch < 1 {
@@ -3730,7 +3776,7 @@ fn audio_codec_decide(data: &String) -> AudioCodecDecision {
         && (data.byte_at(pos + 1) & 224) == 224 {
         // ADTS has layer bits 00; MPEG audio does not.
         if (data.byte_at(pos + 1) & 6) == 0 {
-            let adts = data.slice(pos, data.len());
+            let adts = audio_byte_slice(&data, pos, data.len());
             var decision = audio_aac_adts_inspect(&adts);
             let info = audio_aac_info(data);
             if info.ok {
@@ -3978,10 +4024,10 @@ fn audio_bytes_hex(bytes: &List<Int>) -> String {
     var pieces: List<String> = [];
     var i = 0;
     while i < bytes.len() {
-        pieces.push(digits.slice(
+        pieces.push(audio_byte_slice(&digits, 
             (bytes[i] >> 4) & 15,
             ((bytes[i] >> 4) & 15) + 1));
-        pieces.push(digits.slice(
+        pieces.push(audio_byte_slice(&digits, 
             bytes[i] & 15, (bytes[i] & 15) + 1));
         i = i + 1;
     }
@@ -5175,7 +5221,7 @@ fn audio_flac_encode_ogg_parts(buf: &AudioBuffer,
     // STREAMINFO block with last-block flag clear.
     let meta = parts[0].slice(0, parts[0].len());
     header_pieces.push(byte_string(meta.byte_at(0) & 127));
-    header_pieces.push(meta.slice(1, meta.len()));
+    header_pieces.push(audio_byte_slice(&meta, 1, meta.len()));
     let header_packet = audio_join_pieces(header_pieces);
     var pieces: List<String> = [];
     var sequence = 0;
@@ -5328,7 +5374,7 @@ fn audio_flac_decode_ogg(data: &String)
         while i < segment_count {
             let seg = data.byte_at(pos + 27 + i);
             if seg > 0 {
-                current.push(data.slice(at, at + seg));
+                current.push(audio_byte_slice(&data, at, at + seg));
             }
             at = at + seg;
             if seg < 255 {
@@ -5369,7 +5415,7 @@ fn audio_flac_decode_ogg(data: &String)
         if at + 4 + len > first.len() {
             return Option::None;
         }
-        blocks.push(first.slice(at, at + 4 + len));
+        blocks.push(audio_byte_slice(&first, at, at + 4 + len));
         at = at + 4 + len;
     }
     // Further metadata packets follow while the last
@@ -5414,7 +5460,7 @@ fn audio_flac_decode_ogg(data: &String)
             head = head | 128;
         }
         pieces.push(byte_string(head));
-        pieces.push(block.slice(1, block.len()));
+        pieces.push(audio_byte_slice(&block, 1, block.len()));
         i = i + 1;
     }
     while p < packets.len() {
@@ -5631,7 +5677,7 @@ fn audio_flac_pictures(data: &String)
                 if mime_len < 0 || pos + mime_len > end {
                     ok = false;
                 } else {
-                    picture.mime = data.slice(
+                    picture.mime = audio_byte_slice(&data, 
                         pos, pos + mime_len);
                     pos = pos + mime_len;
                 }
@@ -5642,7 +5688,7 @@ fn audio_flac_pictures(data: &String)
                 if desc_len < 0 || pos + desc_len > end {
                     ok = false;
                 } else {
-                    picture.description = data.slice(
+                    picture.description = audio_byte_slice(&data, 
                         pos, pos + desc_len);
                     pos = pos + desc_len;
                 }
@@ -5663,7 +5709,7 @@ fn audio_flac_pictures(data: &String)
                 if data_len < 0 || pos + data_len > end {
                     ok = false;
                 } else {
-                    picture.data = data.slice(
+                    picture.data = audio_byte_slice(&data, 
                         pos, pos + data_len);
                 }
             } else {
@@ -5700,7 +5746,7 @@ fn audio_flac_cuesheet(data: &String)
                 catalog_end = catalog_end + 1;
             }
             var sheet = AudioFlacCuesheet {
-                catalog: data.slice(start, catalog_end),
+                catalog: audio_byte_slice(&data, start, catalog_end),
                 lead_in: audio_flac_be64(data, start + 128),
                 is_cd: (data.byte_at(start + 136)
                     & 128) != 0,
@@ -5723,7 +5769,7 @@ fn audio_flac_cuesheet(data: &String)
                 var track = AudioFlacCueTrack {
                     offset: audio_flac_be64(data, pos),
                     number: data.byte_at(pos + 8),
-                    isrc: data.slice(pos + 9, isrc_end),
+                    isrc: audio_byte_slice(&data, pos + 9, isrc_end),
                     is_audio: (flags & 128) == 0,
                     pre_emphasis: (flags & 64) != 0,
                     indices: [] };
@@ -5956,7 +6002,7 @@ fn audio_flac_with_metadata(
         let kind = blocks.kinds[b];
         if kind != 3 && kind != 5 && kind != 6 {
             kept_kinds.push(kind);
-            kept_bodies.push(data.slice(
+            kept_bodies.push(audio_byte_slice(&data, 
                 blocks.starts[b],
                 blocks.starts[b] + blocks.lengths[b]));
         }
@@ -5967,7 +6013,7 @@ fn audio_flac_with_metadata(
     var out: List<String> = ["fLaC"];
     out.push(audio_flac_block_bytes(
         0,
-        &data.slice(blocks.starts[0],
+        &audio_byte_slice(&data, blocks.starts[0],
                     blocks.starts[0] + 34),
         total_blocks == 1));
     i = 0;
@@ -5985,7 +6031,7 @@ fn audio_flac_with_metadata(
                 == total_blocks - 1));
         i = i + 1;
     }
-    out.push(data.slice(blocks.frames_at, data.len()));
+    out.push(audio_byte_slice(&data, blocks.frames_at, data.len()));
     return audio_join_pieces(out);
 }
 
@@ -6443,7 +6489,7 @@ fn audio27_u16be(data: &String, at: Int) -> Int {
 }
 
 fn audio27_box_type(data: &String, at: Int) -> String {
-    return data.slice(at, at + 4);
+    return audio_byte_slice(&data, at, at + 4);
 }
 
 // Descriptor length (7-bit groups) at pos; returns
@@ -9206,7 +9252,7 @@ fn audio28_aac_decode_adts(data: &String,
             return info;
         }
         var br = AudioBitReader {
-            data: data.slice(
+            data: audio_byte_slice(&data, 
                 pos + header_len, pos + frame_len),
             pos: 0, bit: 0, ok: true };
         var rb = 0;
@@ -9270,7 +9316,7 @@ fn audio28_aac_decode_adif(data: &String,
         return info;
     }
     var br = AudioBitReader {
-        data: data.slice(4, data.len()),
+        data: audio_byte_slice(&data, 4, data.len()),
         pos: 0, bit: 0, ok: true };
     if audio_br_read(&mut br, 1) == 1 {
         var i = 0;
@@ -9375,7 +9421,7 @@ fn audio28_mp4_box_type(data: &String, at: Int)
     if at + 4 > data.len() {
         return "";
     }
-    return data.slice(at, at + 4);
+    return audio_byte_slice(&data, at, at + 4);
 }
 
 // Recursive MP4 box walk collecting the AAC track's
@@ -9610,7 +9656,7 @@ fn audio28_mp4_asc(data: &String, start: Int, end: Int,
         return;
     }
     var br = AudioBitReader {
-        data: data.slice(start, end),
+        data: audio_byte_slice(&data, start, end),
         pos: 0, bit: 0, ok: true };
     var object_type = audio_br_read(&mut br, 5);
     if object_type == 31 {
@@ -9742,7 +9788,7 @@ fn audio28_aac_decode_mp4(data: &String,
                 return info;
             }
             var br = AudioBitReader {
-                data: data.slice(offset, offset + size),
+                data: audio_byte_slice(&data, offset, offset + size),
                 pos: 0, bit: 0, ok: true };
             var frame: List<List<Int>> = [];
             let done = audio28_aac_raw_block(
@@ -9894,7 +9940,7 @@ fn audio_aac_info(data: &String) -> AudioAacInfo {
                     var dec = audio28_aac_decoder_new(
                         rate_idx, 0, profile);
                     var br = AudioBitReader {
-                        data: data.slice(
+                        data: audio_byte_slice(&data, 
                             pos + header_len,
                             pos + frame_len),
                         pos: 0, bit: 0, ok: true };
@@ -10141,7 +10187,7 @@ fn audio_mp3_side_info(data: &String)
             scalefactors: audio28_copy_int_rows(&scalefactors) };
         }
         var br = AudioBitReader {
-            data: data.slice(side_start,
+            data: audio_byte_slice(&data, side_start,
                 side_start + side_len),
             pos: 0, bit: 0, ok: true };
         var main_data_begin = 0;
@@ -10658,13 +10704,13 @@ fn audio28_gapless_walk(data: &String, start: Int,
         } else if kind == "name" {
             // FullBox payload after version/flags.
             if body + 4 <= box_end
-                    && data.slice(body + 4, box_end)
+                    && audio_byte_slice(&data, body + 4, box_end)
                         == "iTunSMPB" {
                 state.name_seen = true;
             }
         } else if kind == "data" && state.name_seen {
             if body + 8 <= box_end {
-                let text = data.slice(body + 8, box_end);
+                let text = audio_byte_slice(&data, body + 8, box_end);
                 state.itun_delay
                     = audio28_hex_field(&text, 1);
                 state.itun_padding
@@ -12342,7 +12388,7 @@ fn audio29_mp3_parse_frame(data: &String, pos: Int,
                 mode, mode_ext, main_data_begin);
     }
     var br = AudioBitReader {
-        data: data.slice(side_start,
+        data: audio_byte_slice(&data, side_start,
             side_start + side_len),
         pos: 0, bit: 0, ok: true };
     var scfsi: List<Int> = [0, 0];

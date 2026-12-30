@@ -85,9 +85,11 @@ greeting=hello
 
 ## Functions
 
-93 top-level functions. Methods on the types above are documented by their declarations in `std/resource.yev` and by `yevc doc std/resource.yev`.
+95 top-level functions. Methods on the types above are documented by their declarations in `std/resource.yev` and by `yevc doc std/resource.yev`.
 
 ```text
+fn resource_slice_boundary(data: &String, at: Int) -> Bool
+fn resource_byte_slice(data: &String, start: Int, end: Int) -> String
 fn resource_copy(s: &String) -> String
 fn resource_new() -> ResourceBundle
 fn resource_empty_result(error: &String) -> ResourceResult

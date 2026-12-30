@@ -108,9 +108,12 @@ permissions=true
 
 ## Functions
 
-100 top-level functions. Methods on the types above are documented by their declarations in `std/plugin.yev` and by `yevc doc std/plugin.yev`.
+103 top-level functions. Methods on the types above are documented by their declarations in `std/plugin.yev` and by `yevc doc std/plugin.yev`.
 
 ```text
+fn plugin_slice_boundary(data: &String, at: Int) -> Bool
+fn plugin_byte_slice(data: &String, start: Int, end: Int) -> String
+fn plugin_join_pieces(parts: List<String>) -> String
 fn plugin_copy(s: &String) -> String
 fn plugin_contains(list: &List<String>, value: &String) -> Bool
 fn plugin_known_permissions() -> List<String>

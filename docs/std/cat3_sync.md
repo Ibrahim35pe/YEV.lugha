@@ -31,7 +31,43 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat3_sync.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat3_sync.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat3_sync.yev (see docs/std/cat3_sync.md).
+// Build and run: yevc run examples/std/cat3_sync.yev
+// Expected stdout:
+// ok=true
+// uploads=2
+// first=upload
+// manifest=2
+import "../../std/cat3_sync.yev";
+
+fn main() -> Int {
+    var base: List<Cat3SyncEntry> = [cat3_sync_entry(&"a.txt", &"h1", 10, 1000)];
+    var local: List<Cat3SyncEntry> = [
+        cat3_sync_entry(&"a.txt", &"h2", 12, 2000),
+        cat3_sync_entry(&"b.txt", &"h1", 5, 2000)
+    ];
+    var remote: List<Cat3SyncEntry> = [cat3_sync_entry(&"a.txt", &"h1", 10, 1000)];
+    let plan = cat3_sync_plan(&local, &remote, &base);
+    println("ok=" + to_string(plan.ok));
+    println("uploads=" + to_string(cat3_sync_plan_count(&plan, CAT3_SYNC_UPLOAD)));
+    println("first=" + cat3_sync_action_name(plan.actions[0].action));
+    let entries = cat3_sync_manifest_parse(&cat3_sync_manifest_serialize(&local));
+    println("manifest=" + to_string(entries.len()));
+    return 0;
+}
+```
+
+Output:
+
+```output
+ok=true
+uploads=2
+first=upload
+manifest=2
+```
 
 ## Types
 

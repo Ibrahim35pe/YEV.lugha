@@ -105,9 +105,12 @@ sigmoid0=0.5
 
 ## Functions
 
-293 top-level functions. Methods on the types above are documented by their declarations in `std/ml.yev` and by `yevc doc std/ml.yev`.
+296 top-level functions. Methods on the types above are documented by their declarations in `std/ml.yev` and by `yevc doc std/ml.yev`.
 
 ```text
+fn ml_slice_boundary(data: &String, at: Int) -> Bool
+fn ml_byte_slice(data: &String, start: Int, end: Int) -> String
+fn ml_join_pieces(parts: List<String>) -> String
 fn ml_abs(x: Float) -> Float
 fn ml_sqrt(x: Float) -> Float
 fn ml_exp(x: Float) -> Float

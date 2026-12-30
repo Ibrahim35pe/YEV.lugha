@@ -78,6 +78,52 @@ struct Server {
     middlewares: List<fn(ServerRequest) -> Option<ServerResponse> >
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn server_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn server_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if server_slice_boundary(data, lo)
+        && server_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !server_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !server_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return server_join_pieces(pieces);
+}
 fn server_new() -> Server {
     return Server {
         route_methods: [], route_patterns: [],
@@ -421,7 +467,7 @@ fn server_header(req: &ServerRequest, name: &String) -> String {
                         || raw.byte_at(value_end - 1) == 9) {
                     value_end = value_end - 1;
                 }
-                return raw.slice(value_start, value_end);
+                return server_byte_slice(&raw, value_start, value_end);
             }
         }
         line_start = line_end + 1;
@@ -469,10 +515,10 @@ fn server_url_decode(s: &String) -> String {
                 }
             }
             if i == start {
-                pieces.push(s.slice(i, i + 1));
+                pieces.push(byte_string(s.byte_at(i)));
                 i = i + 1;
             } else {
-                pieces.push(s.slice(start, i));
+                pieces.push(server_byte_slice(&s, start, i));
             }
         }
     }
@@ -486,7 +532,7 @@ fn server_query_param(req: &ServerRequest, name: &String) -> String {
     var i = 0;
     while i <= query.len() {
         if i == query.len() || query.byte_at(i) == 38 {
-            let pair = query.slice(start, i);
+            let pair = server_byte_slice(&query, start, i);
             var eq = 0 - 1;
             var k = 0;
             while k < pair.len() && eq < 0 {
@@ -498,8 +544,8 @@ fn server_query_param(req: &ServerRequest, name: &String) -> String {
             var raw_key = server_copy_string(&pair);
             var raw_value = "";
             if eq >= 0 {
-                raw_key = pair.slice(0, eq);
-                raw_value = pair.slice(eq + 1, pair.len());
+                raw_key = server_byte_slice(&pair, 0, eq);
+                raw_value = server_byte_slice(&pair, eq + 1, pair.len());
             }
             if server_url_decode(&raw_key) == name {
                 return server_url_decode(&raw_value);
@@ -520,7 +566,7 @@ fn server_split_path(path: &String) -> List<String> {
     while i <= path.len() {
         if i == path.len() || path.byte_at(i) == 47 {
             if i > start {
-                out.push(path.slice(start, i));
+                out.push(server_byte_slice(&path, start, i));
             }
             start = i + 1;
         }
@@ -562,7 +608,7 @@ fn server_match_pattern(pattern: &String, path: &String,
             return false;
         }
         if pat[i].len() > 1 && pat[i].byte_at(0) == 58 {
-            names.push(pat[i].slice(1, pat[i].len()));
+            names.push(server_byte_slice(&pat[i], 1, pat[i].len()));
             values.push(seg[i].slice(0, seg[i].len()));
         } else if &pat[i] != &seg[i] {
             return false;
@@ -847,7 +893,7 @@ fn server_parse_request(raw: &String) -> Option<ServerRequest> {
     if i == 0 || i >= raw.len() || raw.byte_at(i) != 32 {
         return Option::None;
     }
-    let method = raw.slice(0, i);
+    let method = server_byte_slice(&raw, 0, i);
     i = i + 1;
     let target_start = i;
     while i < raw.len() && raw.byte_at(i) != 32
@@ -857,7 +903,7 @@ fn server_parse_request(raw: &String) -> Option<ServerRequest> {
     if target_start >= i {
         return Option::None;
     }
-    let target = raw.slice(target_start, i);
+    let target = server_byte_slice(&raw, target_start, i);
     // Target must not carry controls or DEL (a tab inside the
     // target would otherwise be routed as part of the path).
     var tb = 0;
@@ -883,7 +929,7 @@ fn server_parse_request(raw: &String) -> Option<ServerRequest> {
         && raw.byte_at(version_end - 1) == 13 {
         version_end = version_end - 1;
     }
-    let version = raw.slice(i + 1, version_end);
+    let version = server_byte_slice(&raw, i + 1, version_end);
     let is_http11 = &version == &"HTTP/1.1";
     if !is_http11 && &version != &"HTTP/1.0" {
         return Option::None;
@@ -914,7 +960,7 @@ fn server_parse_request(raw: &String) -> Option<ServerRequest> {
     }
     var path = "/";
     if start < path_end {
-        path = target.slice(start, path_end);
+        path = server_byte_slice(&target, start, path_end);
     }
     var query = "";
     if path_end < target.len() && target.byte_at(path_end) == 63 {
@@ -922,7 +968,7 @@ fn server_parse_request(raw: &String) -> Option<ServerRequest> {
         while query_end < target.len() && target.byte_at(query_end) != 35 {
             query_end = query_end + 1;
         }
-        query = target.slice(path_end + 1, query_end);
+        query = server_byte_slice(&target, path_end + 1, query_end);
     }
     // Headers raw: lines after the request line, up to the blank
     // line (server_header searches this block).
@@ -934,7 +980,7 @@ fn server_parse_request(raw: &String) -> Option<ServerRequest> {
     headers_start = headers_start + 1;
     var headers_raw = "";
     if headers_start < header_end {
-        headers_raw = raw.slice(headers_start, header_end);
+        headers_raw = server_byte_slice(&raw, headers_start, header_end);
     }
     // Header lines must be well-formed field lines
     // (closure31-d; obs-fold / space-before-colon / control
@@ -952,7 +998,7 @@ fn server_parse_request(raw: &String) -> Option<ServerRequest> {
     }
     var body = "";
     if header_end < body_end {
-        body = raw.slice(header_end, body_end);
+        body = server_byte_slice(&raw, header_end, body_end);
     }
     let request = ServerRequest {
         method: method, path: path, query: query, body: body,
@@ -1084,9 +1130,9 @@ fn server_read_conn_deadline_cap(client: Int,
                                     &"malformed chunked body");
                             }
                             if decoded.complete {
-                                let raw = buffer.text.slice(
+                                let raw = server_byte_slice(&buffer.text, 
                                     0, header_end) + decoded.body;
-                                let rest = buffer.text.slice(
+                                let rest = server_byte_slice(&buffer.text, 
                                     header_end + decoded.consumed,
                                     buffer.text.len());
                                 let keep = server_wants_keep_alive(
@@ -1115,9 +1161,9 @@ fn server_read_conn_deadline_cap(client: Int,
                             }
                             if buffer.text.len()
                                 >= header_end + content_length {
-                                let raw = buffer.text.slice(0,
+                                let raw = server_byte_slice(&buffer.text, 0,
                                     header_end + content_length);
-                                let rest = buffer.text.slice(
+                                let rest = server_byte_slice(&buffer.text, 
                                     header_end + content_length,
                                     buffer.text.len());
                                 let keep = server_wants_keep_alive(
@@ -1370,7 +1416,7 @@ fn server_etag(body: &String) -> String {
     var shift = 28;
     while shift >= 0 {
         let nib = (h >> shift) & 15;
-        tag += hex.slice(nib, nib + 1);
+        tag += byte_string(hex.byte_at(nib));
         shift = shift - 4;
     }
     tag += "-" + to_string(body.len()) + "\"";
@@ -1476,7 +1522,7 @@ fn server_range_parse(req: &ServerRequest,
         || value.byte_at(unit_end - 1) == 9) {
         unit_end = unit_end - 1;
     }
-    if !server_ascii_ieq(&value.slice(0, unit_end), &"bytes") {
+    if !server_ascii_ieq(&server_byte_slice(&value, 0, unit_end), &"bytes") {
         return result;
     }
     var spec_start = eq + 1;
@@ -1589,7 +1635,7 @@ fn server_range_response(req: &ServerRequest,
         }
         if honour_multi && multi.starts.len() == 1 {
             var resp = server_response_new(206, content_type,
-                &body.slice(multi.starts[0],
+                &server_byte_slice(&body, multi.starts[0],
                     multi.ends[0] + 1));
             server_response_header(&mut resp,
                 &"Content-Range",
@@ -1625,7 +1671,7 @@ fn server_range_response(req: &ServerRequest,
     }
     if honour && range.satisfiable {
         var resp = server_response_new(206, content_type,
-            &body.slice(range.start, range.end + 1));
+            &server_byte_slice(&body, range.start, range.end + 1));
         server_response_header(&mut resp, &"Content-Range",
             &("bytes " + to_string(range.start) + "-"
                 + to_string(range.end) + "/"
@@ -1770,7 +1816,7 @@ fn server_trim(s: &String) -> String {
         || s.byte_at(end - 1) == 10) {
         end = end - 1;
     }
-    return s.slice(start, end);
+    return server_byte_slice(&s, start, end);
 }
 
 // ---- chunked transfer coding (RFC 9112 section 7.1) ----
@@ -1882,7 +1928,7 @@ fn server_decode_chunked(raw: &String, start: Int) -> ServerChunked {
                     consumed: 0, error_status: 0
                 };
             }
-            pieces.push(raw.slice(pos, pos + size));
+            pieces.push(server_byte_slice(&raw, pos, pos + size));
             body_len = body_len + size;
             pos = pos + size;
             // Chunk data is followed by CRLF (LF tolerated).
@@ -1968,7 +2014,7 @@ fn server_format_response_chunked(resp: &ServerResponse) -> String {
         }
         var k = digits.len() - 1;
         while k >= 0 {
-            pieces.push(hex.slice(digits[k], digits[k] + 1));
+            pieces.push(byte_string(hex.byte_at(digits[k])));
             k = k - 1;
         }
         pieces.push("\r\n");
@@ -2040,7 +2086,7 @@ fn server_wants_keep_alive(raw: &String) -> Bool {
                 if i == connection.len()
                     || connection.byte_at(i) == 44 {
                     let token = server_trim(
-                        &connection.slice(start, i));
+                        &server_byte_slice(&connection, start, i));
                     if server_ascii_ieq(&token, &"close") {
                         saw_close = true;
                     }
@@ -2080,11 +2126,11 @@ fn server_url_encode(s: &String) -> String {
             || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
             || b == 45 || b == 95 || b == 46 || b == 126;
         if unreserved {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         } else {
             pieces.push("%");
-            pieces.push(hex.slice(b / 16, b / 16 + 1));
-            pieces.push(hex.slice(b % 16, b % 16 + 1));
+            pieces.push(byte_string(hex.byte_at(b / 16)));
+            pieces.push(byte_string(hex.byte_at(b % 16)));
         }
         i = i + 1;
     }
@@ -2104,7 +2150,7 @@ fn server_percent_decode(s: &String) -> String {
                     + server_hex_value(s.byte_at(i + 2))));
             i = i + 3;
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
             i = i + 1;
         }
     }
@@ -2118,7 +2164,7 @@ fn server_pairs_values(text: &String,
     while i <= text.len() {
         if i == text.len() || text.byte_at(i) == 38 {
             if i > start {
-                let pair = text.slice(start, i);
+                let pair = server_byte_slice(&text, start, i);
                 var eq = 0 - 1;
                 var k = 0;
                 while k < pair.len() && eq < 0 {
@@ -2130,8 +2176,8 @@ fn server_pairs_values(text: &String,
                 var raw_key = server_copy_string(&pair);
                 var raw_value = "";
                 if eq >= 0 {
-                    raw_key = pair.slice(0, eq);
-                    raw_value = pair.slice(eq + 1, pair.len());
+                    raw_key = server_byte_slice(&pair, 0, eq);
+                    raw_value = server_byte_slice(&pair, eq + 1, pair.len());
                 }
                 if server_url_decode(&raw_key) == name {
                     out.push(server_url_decode(&raw_value));
@@ -2158,7 +2204,7 @@ fn server_content_type_is(req: &ServerRequest,
     while end < value.len() && value.byte_at(end) != 59 {
         end = end + 1;
     }
-    let actual = server_trim(&value.slice(0, end));
+    let actual = server_trim(&server_byte_slice(&value, 0, end));
     return server_ascii_ieq(&actual, media_type);
 }
 // All values of a form field from an
@@ -2189,7 +2235,7 @@ fn server_cookie(req: &ServerRequest, name: &String) -> String {
     var i = 0;
     while i <= header.len() {
         if i == header.len() || header.byte_at(i) == 59 {
-            let pair = server_trim(&header.slice(start, i));
+            let pair = server_trim(&server_byte_slice(&header, start, i));
             var eq = 0 - 1;
             var k = 0;
             while k < pair.len() && eq < 0 {
@@ -2199,14 +2245,14 @@ fn server_cookie(req: &ServerRequest, name: &String) -> String {
                 k = k + 1;
             }
             if eq > 0 {
-                let key = server_trim(&pair.slice(0, eq));
+                let key = server_trim(&server_byte_slice(&pair, 0, eq));
                 if &key == name {
                     var value = server_trim(
-                        &pair.slice(eq + 1, pair.len()));
+                        &server_byte_slice(&pair, eq + 1, pair.len()));
                     if value.len() >= 2
                         && value.byte_at(0) == 34
                         && value.byte_at(value.len() - 1) == 34 {
-                        value = value.slice(1, value.len() - 1);
+                        value = server_byte_slice(&value, 1, value.len() - 1);
                     }
                     return value;
                 }
@@ -2252,11 +2298,11 @@ fn server_basic_auth(req: &ServerRequest) -> ServerBasicAuth {
     // checker treats an early return as a move.)
     let header = server_header(req, &"Authorization");
     if header.len() < 6
-        || !server_ascii_ieq(&header.slice(0, 5), &"Basic")
+        || !server_ascii_ieq(&server_byte_slice(&header, 0, 5), &"Basic")
         || header.byte_at(5) != 32 {
         return ServerBasicAuth { username: "", password: "", ok: false };
     }
-    let encoded = server_trim(&header.slice(6, header.len()));
+    let encoded = server_trim(&server_byte_slice(&header, 6, header.len()));
     var pieces: List<String> = [];
     var accumulator = 0;
     var bits = 0;
@@ -2307,8 +2353,8 @@ fn server_basic_auth(req: &ServerRequest) -> ServerBasicAuth {
         return ServerBasicAuth { username: "", password: "", ok: false };
     }
     return ServerBasicAuth {
-        username: decoded.slice(0, colon),
-        password: decoded.slice(colon + 1, decoded.len()),
+        username: server_byte_slice(&decoded, 0, colon),
+        password: server_byte_slice(&decoded, colon + 1, decoded.len()),
         ok: true
     };
 }
@@ -2316,11 +2362,11 @@ fn server_basic_auth(req: &ServerRequest) -> ServerBasicAuth {
 fn server_bearer_token(req: &ServerRequest) -> String {
     let header = server_header(req, &"Authorization");
     if header.len() < 7
-        || !server_ascii_ieq(&header.slice(0, 6), &"Bearer")
+        || !server_ascii_ieq(&server_byte_slice(&header, 0, 6), &"Bearer")
         || header.byte_at(6) != 32 {
         return "";
     }
-    return server_trim(&header.slice(7, header.len()));
+    return server_trim(&server_byte_slice(&header, 7, header.len()));
 }
 
 // ---- multipart/form-data uploads (RFC 7578) ----
@@ -2371,7 +2417,7 @@ fn server_disposition_param(disposition: &String,
                             && at + 1 < disposition.len() {
                             at = at + 1;
                         }
-                        pieces.push(disposition.slice(at, at + 1));
+                        pieces.push(byte_string(disposition.byte_at(at)));
                         at = at + 1;
                     }
                     return server_join_pieces(pieces);
@@ -2382,7 +2428,7 @@ fn server_disposition_param(disposition: &String,
                     at = at + 1;
                 }
                 return server_trim(
-                    &disposition.slice(start, at));
+                    &server_byte_slice(&disposition, start, at));
             }
         }
         i = i + 1;
@@ -2406,16 +2452,16 @@ fn server_parse_multipart(req: &ServerRequest) -> ServerMultipart {
     let marker = server_find_substring(
         &content_type, &"boundary=", 0);
     if marker >= 0 {
-        var rest = server_trim(&content_type.slice(
+        var rest = server_trim(&server_byte_slice(&content_type, 
             marker + 9, content_type.len()));
         var end = 0;
         while end < rest.len() && rest.byte_at(end) != 59 {
             end = end + 1;
         }
-        boundary = server_trim(&rest.slice(0, end));
+        boundary = server_trim(&server_byte_slice(&rest, 0, end));
         if boundary.len() >= 2 && boundary.byte_at(0) == 34
             && boundary.byte_at(boundary.len() - 1) == 34 {
-            boundary = boundary.slice(1, boundary.len() - 1);
+            boundary = server_byte_slice(&boundary, 1, boundary.len() - 1);
         }
     }
     if boundary.len() == 0 || boundary.len() > 70 {
@@ -2453,7 +2499,7 @@ fn server_parse_multipart(req: &ServerRequest) -> ServerMultipart {
                 if next < 0 {
                     failed = true;
                 } else {
-                    let part_text = body.slice(pos, next);
+                    let part_text = server_byte_slice(&body, pos, next);
                     let header_end = server_header_end(&part_text);
                     if header_end < 0 {
                         failed = true;
@@ -2461,7 +2507,7 @@ fn server_parse_multipart(req: &ServerRequest) -> ServerMultipart {
                         let probe = ServerRequest {
                             method: "POST", path: "/", query: "",
                             body: "",
-                            headers_raw: part_text.slice(
+                            headers_raw: server_byte_slice(&part_text, 
                                 0, header_end),
                             param_names: [], param_values: []
                         };
@@ -2484,7 +2530,7 @@ fn server_parse_multipart(req: &ServerRequest) -> ServerMultipart {
                                         &disposition,
                                         &"filename"),
                                 content_type: part_type,
-                                body: part_text.slice(
+                                body: server_byte_slice(&part_text, 
                                     header_end, part_text.len())
                             });
                         }
@@ -2649,7 +2695,7 @@ fn server_static_file(root: &String,
     var base = server_copy_string(root);
     while base.len() > 1
         && base.byte_at(base.len() - 1) == 47 {
-        base = base.slice(0, base.len() - 1);
+        base = server_byte_slice(&base, 0, base.len() - 1);
     }
     if base.len() == 0 {
         return server_text(500, &"no static root");
@@ -2724,10 +2770,10 @@ fn server_json_escape(s: &String) -> String {
             pieces.push("\\f");
         } else if b < 32 {
             pieces.push("\\u00");
-            pieces.push(hex.slice(b / 16, b / 16 + 1));
-            pieces.push(hex.slice(b % 16, b % 16 + 1));
+            pieces.push(byte_string(hex.byte_at(b / 16)));
+            pieces.push(byte_string(hex.byte_at(b % 16)));
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         }
         i = i + 1;
     }
@@ -2761,7 +2807,7 @@ fn server_sse_event(event: &String, data: &String) -> String {
                 line_end = line_end - 1;
             }
             pieces.push("data: ");
-            pieces.push(data.slice(start, line_end));
+            pieces.push(server_byte_slice(&data, start, line_end));
             pieces.push("\n");
             start = k + 1;
         }
@@ -3172,8 +3218,8 @@ fn server_sha1_hex(data: &String) -> String {
     var i = 0;
     while i < digest.len() {
         let b = digest.byte_at(i);
-        out += hex.slice(b / 16, b / 16 + 1);
-        out += hex.slice(b % 16, b % 16 + 1);
+        out += byte_string(hex.byte_at(b / 16));
+        out += byte_string(hex.byte_at(b % 16));
         i = i + 1;
     }
     return out;
@@ -3289,17 +3335,17 @@ fn server_base64(data: &String) -> String {
             b2 = data.byte_at(i + 2);
             have2 = true;
         }
-        out += alphabet.slice(b0 >> 2, (b0 >> 2) + 1);
+        out += server_byte_slice(&alphabet, b0 >> 2, (b0 >> 2) + 1);
         let second = ((b0 & 3) << 4) | (b1 >> 4);
-        out += alphabet.slice(second, second + 1);
+        out += byte_string(alphabet.byte_at(second));
         if have1 {
             let third = ((b1 & 15) << 2) | (b2 >> 6);
-            out += alphabet.slice(third, third + 1);
+            out += byte_string(alphabet.byte_at(third));
         } else {
             out += "=";
         }
         if have2 {
-            out += alphabet.slice(b2 & 63, (b2 & 63) + 1);
+            out += server_byte_slice(&alphabet, b2 & 63, (b2 & 63) + 1);
         } else {
             out += "=";
         }
@@ -3320,7 +3366,7 @@ fn server_is_websocket_upgrade(request: &ServerRequest) -> Bool {
     var i = 0;
     while i + 7 <= connection.len() {
         if server_ascii_ieq(
-                &connection.slice(i, i + 7), &"upgrade") {
+                &server_byte_slice(&connection, i, i + 7), &"upgrade") {
             connection_ok = true;
         }
         i = i + 1;
@@ -3510,8 +3556,8 @@ fn server_serve_websocket_n(
             return 0 - 1;
         }
     }
-    let head = buffer.slice(0, header_end);
-    var rest = buffer.slice(header_end, buffer.len());
+    let head = server_byte_slice(&buffer, 0, header_end);
+    var rest = server_byte_slice(&buffer, header_end, buffer.len());
     var request_ok = false;
     var handshake = "";
     match server_parse_request(&head) {
@@ -3549,7 +3595,7 @@ fn server_serve_websocket_n(
             server_ws_protocol_close(client);
             open = false;
         } else {
-            rest = rest.slice(frame.consumed, rest.len());
+            rest = server_byte_slice(&rest, frame.consumed, rest.len());
             if frame.opcode == SERVER_WS_PING {
                 tcp_send(client, &server_websocket_frame(
                     SERVER_WS_PONG, &frame.payload));
@@ -3793,10 +3839,10 @@ fn server_read_tls_conn_deadline_cap(conn: &mut TlsClient,
                                     &"malformed chunked body");
                             }
                             if decoded.complete {
-                                let raw = buffer.text.slice(
+                                let raw = server_byte_slice(&buffer.text, 
                                     0, header_end)
                                     + decoded.body;
-                                let rest = buffer.text.slice(
+                                let rest = server_byte_slice(&buffer.text, 
                                     header_end
                                         + decoded.consumed,
                                     buffer.text.len());
@@ -3829,10 +3875,10 @@ fn server_read_tls_conn_deadline_cap(conn: &mut TlsClient,
                             if buffer.text.len()
                                     >= header_end
                                         + content_length {
-                                let raw = buffer.text.slice(
+                                let raw = server_byte_slice(&buffer.text, 
                                     0, header_end
                                         + content_length);
-                                let rest = buffer.text.slice(
+                                let rest = server_byte_slice(&buffer.text, 
                                     header_end
                                         + content_length,
                                     buffer.text.len());
@@ -3979,8 +4025,8 @@ fn server_dispatch_h2(srv: &Server,
     var i = 0;
     while i < path.len() {
         if path.byte_at(i) == 63 {
-            query = path.slice(i + 1, path.len());
-            path = path.slice(0, i);
+            query = server_byte_slice(&path, i + 1, path.len());
+            path = server_byte_slice(&path, 0, i);
             i = path.len();
         } else {
             i = i + 1;
@@ -4032,9 +4078,9 @@ fn server_dispatch_h2(srv: &Server,
         }
         if colon > 0 {
             let name = server_lower_string(
-                &server_trim(&raw.slice(0, colon)));
+                &server_trim(&server_byte_slice(&raw, 0, colon)));
             let value = server_trim(
-                &raw.slice(colon + 1, raw.len()));
+                &server_byte_slice(&raw, colon + 1, raw.len()));
             if name != "connection"
                     && name != "content-length"
                     && name != "transfer-encoding"
@@ -4336,13 +4382,13 @@ fn server_link_entries(value: &String) -> List<String> {
             in_angle = false;
         } else if b == 44 && !in_angle {
             entries.push(server_trim(
-                &value.slice(start, i)));
+                &server_byte_slice(&value, start, i)));
             start = i + 1;
         }
         i = i + 1;
     }
     entries.push(server_trim(
-        &value.slice(start, value.len())));
+        &server_byte_slice(&value, start, value.len())));
     return entries;
 }
 // Same-origin absolute preload paths named by Link
@@ -4365,10 +4411,10 @@ fn server_link_preload_paths(
             k = k + 1;
         }
         if colon > 0 && server_ascii_ieq(
-                &server_trim(&raw.slice(0, colon)),
+                &server_trim(&server_byte_slice(&raw, 0, colon)),
                 &"link") {
             let entries = server_link_entries(
-                &raw.slice(colon + 1, raw.len()));
+                &server_byte_slice(&raw, colon + 1, raw.len()));
             var e = 0;
             while e < entries.len() && paths.len() < 8 {
                 let entry = &entries[e];
@@ -4384,14 +4430,14 @@ fn server_link_preload_paths(
                     }
                     if close > 1 {
                         let path = server_trim(
-                            &entry.slice(1, close));
+                            &server_byte_slice(&entry, 1, close));
                         let params = server_lower_string(
-                            &entry.slice(close + 1,
+                            &server_byte_slice(&entry, close + 1,
                                 entry.len()));
                         var preload = false;
                         var at = 0;
                         while at + 7 <= params.len() {
-                            if &params.slice(at, at + 7)
+                            if &server_byte_slice(&params, at, at + 7)
                                     == &"preload" {
                                 preload = true;
                             }
@@ -4448,8 +4494,8 @@ fn server_router_pushes(srv: &Server,
         var k = 0;
         while k < path.len() {
             if path.byte_at(k) == 63 {
-                query = path.slice(k + 1, path.len());
-                path = path.slice(0, k);
+                query = server_byte_slice(&path, k + 1, path.len());
+                path = server_byte_slice(&path, 0, k);
                 k = path.len();
             } else {
                 k = k + 1;
@@ -4498,7 +4544,7 @@ fn server_router_pushes_h2(srv: &Server,
     i = 0;
     while i < parent_path.len() {
         if parent_path.byte_at(i) == 63 {
-            parent_path = parent_path.slice(0, i);
+            parent_path = server_byte_slice(&parent_path, 0, i);
             i = parent_path.len();
         } else {
             i = i + 1;
@@ -4569,13 +4615,13 @@ fn server_websocket_handshake_subprotocol(
         if i == offered.len()
                 || offered.byte_at(i) == 44 {
             let candidate = server_trim(
-                &offered.slice(start, i));
+                &server_byte_slice(&offered, start, i));
             var k = 0;
             while k < supported.len() {
                 if &supported[k] == &candidate
                         && candidate.len() > 0 {
                     // Insert before the final blank line.
-                    let prefix = base.slice(
+                    let prefix = server_byte_slice(&base, 
                         0, base.len() - 2);
                     return prefix
                         + "Sec-WebSocket-Protocol: "
@@ -4622,7 +4668,7 @@ fn server_ws_tls_loop(conn: &mut TlsClient,
             server_ws_tls_protocol_close(conn);
             open = false;
         } else {
-            rest = rest.slice(frame.consumed, rest.len());
+            rest = server_byte_slice(&rest, frame.consumed, rest.len());
             if frame.opcode == SERVER_WS_PING {
                 tls_send(conn, &server_websocket_frame(
                     SERVER_WS_PONG, &frame.payload));
@@ -4744,8 +4790,8 @@ fn server_serve_websocket_tls_subprotocol_n(
             return 0 - 1;
         }
     }
-    let head = buffer.slice(0, header_end);
-    let rest = buffer.slice(header_end, buffer.len());
+    let head = server_byte_slice(&buffer, 0, header_end);
+    let rest = server_byte_slice(&buffer, header_end, buffer.len());
     var handshake = "";
     match server_parse_request(&head) {
         Some(request) => {
@@ -5003,7 +5049,7 @@ fn server_headers_well_formed(headers_raw: &String)
                 }
                 v = v + 1;
             }
-            let name = headers_raw.slice(line_start, colon);
+            let name = server_byte_slice(&headers_raw, line_start, colon);
             if server_ascii_ieq(&name, &"host") {
                 host_count = host_count + 1;
                 if !value_nonempty {
@@ -5032,7 +5078,7 @@ fn server_request_host_ok(raw: &String) -> Bool {
                 end = end - 1;
             }
             if end >= 8
-                && &raw.slice(end - 8, end)
+                && &server_byte_slice(&raw, end - 8, end)
                     == &"HTTP/1.0" {
                 return true;
             }
@@ -5082,7 +5128,7 @@ fn server_header_all(req: &ServerRequest,
             }
             if same {
                 out.push(server_trim(
-                    &raw.slice(colon + 1, content_end)));
+                    &server_byte_slice(&raw, colon + 1, content_end)));
             }
         }
         line_start = line_end + 1;
@@ -5110,7 +5156,7 @@ fn server_te_chunked_only(req: &ServerRequest) -> Bool {
             if k == values[i].len()
                 || values[i].byte_at(k) == 44 {
                 let token = server_trim(
-                    &values[i].slice(start, k));
+                    &server_byte_slice(&values[i], start, k));
                 if token.len() > 0 {
                     tokens = tokens + 1;
                     if server_ascii_ieq(&token,
@@ -5151,7 +5197,7 @@ fn server_extra_header_name_is(header: &String,
     if colon >= header.len() || colon == 0 {
         return false;
     }
-    let actual = server_trim(&header.slice(0, colon));
+    let actual = server_trim(&server_byte_slice(&header, 0, colon));
     return server_ascii_ieq(&actual, name);
 }
 
@@ -5209,24 +5255,24 @@ fn server_accepts_gzip(req: &ServerRequest) -> Bool {
     while i <= accept.len() {
         if i == accept.len() || accept.byte_at(i) == 44 {
             let entry = server_trim(
-                &accept.slice(start, i));
+                &server_byte_slice(&accept, start, i));
             var semi = 0;
             while semi < entry.len()
                 && entry.byte_at(semi) != 59 {
                 semi = semi + 1;
             }
             let coding = server_trim(
-                &entry.slice(0, semi));
+                &server_byte_slice(&entry, 0, semi));
             var q_milli = 1000;
             if semi < entry.len() {
-                let params = server_trim(&entry.slice(
+                let params = server_trim(&server_byte_slice(&entry, 
                     semi + 1, entry.len()));
                 if params.len() >= 2
                     && (params.byte_at(0) == 113
                         || params.byte_at(0) == 81)
                     && params.byte_at(1) == 61 {
                     q_milli = server_parse_q_milli(
-                        &params.slice(2, params.len()));
+                        &server_byte_slice(&params, 2, params.len()));
                 }
             }
             if server_ascii_ieq(&coding, &"gzip") {
@@ -5298,14 +5344,14 @@ fn server_etag_matches(req: &ServerRequest,
     var i = 0;
     while i <= inm.len() {
         if i == inm.len() || inm.byte_at(i) == 44 {
-            var entry = server_trim(&inm.slice(start, i));
+            var entry = server_trim(&server_byte_slice(&inm, start, i));
             if &entry == &"*" {
                 return true;
             }
             if entry.len() > 2 && entry.byte_at(0) == 87
                 && entry.byte_at(1) == 47 {
                 entry = server_trim(
-                    &entry.slice(2, entry.len()));
+                    &server_byte_slice(&entry, 2, entry.len()));
             }
             if &entry == tag {
                 return true;
@@ -5341,16 +5387,16 @@ fn server_ranges_parse(req: &ServerRequest,
     }
     var valid = present && eq < value.len()
         && server_ascii_ieq(
-            &server_trim(&value.slice(0, eq)), &"bytes");
+            &server_trim(&server_byte_slice(&value, 0, eq)), &"bytes");
     if valid {
-        let specs = value.slice(eq + 1, value.len());
+        let specs = server_byte_slice(&value, eq + 1, value.len());
         var start = 0;
         var i = 0;
         var any_spec = false;
         while valid && i <= specs.len() {
             if i == specs.len() || specs.byte_at(i) == 44 {
                 let spec = server_trim(
-                    &specs.slice(start, i));
+                    &server_byte_slice(&specs, start, i));
                 if spec.len() == 0 {
                     valid = false;
                 } else {
@@ -5464,7 +5510,7 @@ fn server_multipart_range_response(ranges: &ServerRanges,
             + to_string(ranges.starts[i]) + "-"
             + to_string(ranges.ends[i]) + "/"
             + to_string(body.len()) + "\r\n\r\n");
-        pieces.push(body.slice(ranges.starts[i],
+        pieces.push(server_byte_slice(&body, ranges.starts[i],
             ranges.ends[i] + 1));
         pieces.push("\r\n");
         i = i + 1;
@@ -5806,7 +5852,7 @@ fn server_access_log_line(req: &ServerRequest,
     while i < req.method.len() {
         let b = req.method.byte_at(i);
         if b > 32 && b < 127 {
-            method = method + req.method.slice(i, i + 1);
+            method = method + byte_string(req.method.byte_at(i));
         } else {
             method = method + "?";
         }
@@ -5817,7 +5863,7 @@ fn server_access_log_line(req: &ServerRequest,
     while i < req.path.len() {
         let b = req.path.byte_at(i);
         if b > 32 && b < 127 {
-            path = path + req.path.slice(i, i + 1);
+            path = path + byte_string(req.path.byte_at(i));
         } else {
             path = path + "?";
         }
@@ -6047,7 +6093,7 @@ fn server_stream_write(stream: &mut ServerStream,
     var frame = "";
     var k = digits.len() - 1;
     while k >= 0 {
-        frame = frame + hex.slice(digits[k], digits[k] + 1);
+        frame = frame + byte_string(hex.byte_at(digits[k]));
         k = k - 1;
     }
     frame = frame + "\r\n" + chunk.slice(0, chunk.len())
@@ -6269,7 +6315,7 @@ fn server_response_has_date(resp: &ServerResponse) -> Bool {
             k = k + 1;
         }
         if colon > 0 && server_ascii_ieq(
-                &server_trim(&header.slice(0, colon)),
+                &server_trim(&server_byte_slice(&header, 0, colon)),
                 &"Date") {
             return true;
         }
@@ -6822,9 +6868,9 @@ fn server_handle_tls_conn_full(
                                         sp = sp + 1;
                                     }
                                     let status = server_parse_uint(
-                                        &line.slice(0, sp));
+                                        &server_byte_slice(&line, 0, sp));
                                     let bytes = server_parse_uint(
-                                        &line.slice(sp + 1,
+                                        &server_byte_slice(&line, sp + 1,
                                             line.len()));
                                     stats.requests
                                         = stats.requests
@@ -7191,7 +7237,7 @@ fn server_chunk_frame(chunk: &String) -> String {
     var frame = "";
     var k = digits.len() - 1;
     while k >= 0 {
-        frame = frame + hex.slice(digits[k], digits[k] + 1);
+        frame = frame + byte_string(hex.byte_at(digits[k]));
         k = k - 1;
     }
     return frame + "\r\n"
@@ -7437,8 +7483,8 @@ fn server_request_from_h2(request: &Http2Request)
     var i = 0;
     while i < path.len() {
         if path.byte_at(i) == 63 {
-            query = path.slice(i + 1, path.len());
-            path = path.slice(0, i);
+            query = server_byte_slice(&path, i + 1, path.len());
+            path = server_byte_slice(&path, 0, i);
             i = path.len();
         } else {
             i = i + 1;
@@ -7497,9 +7543,9 @@ fn server_h2_stream_send(conn: &mut Http2Conn,
         }
         if colon > 0 {
             let name = server_lower_string(
-                &server_trim(&raw.slice(0, colon)));
+                &server_trim(&server_byte_slice(&raw, 0, colon)));
             let value = server_trim(
-                &raw.slice(colon + 1, raw.len()));
+                &server_byte_slice(&raw, colon + 1, raw.len()));
             if name != "connection"
                     && name != "content-length"
                     && name != "transfer-encoding"
@@ -7634,8 +7680,7 @@ fn server_serve_streaming_h2_n(
                                         > 0 {
                                         assemblies[at]
                                             .body_parts
-                                            .push(event.data
-                                                .slice(0,
+                                            .push(server_byte_slice(&event.data, 0,
                                                     event.data
                                                         .len()));
                                         assemblies[at]
@@ -7790,8 +7835,8 @@ fn server_stream_static_file(
         }
         if colon > 0 {
             server_stream_header(stream,
-                &server_trim(&header.slice(0, colon)),
-                &server_trim(&header.slice(colon + 1,
+                &server_trim(&server_byte_slice(&header, 0, colon)),
+                &server_trim(&server_byte_slice(&header, colon + 1,
                     header.len())));
         }
         i = i + 1;
@@ -7815,7 +7860,7 @@ fn server_stream_static_file(
             end = resp.body.len();
         }
         if !server_stream_write(stream,
-                &resp.body.slice(at, end)) {
+                &server_byte_slice(&resp.body, at, end)) {
             return false;
         }
         at = end;
@@ -7840,8 +7885,8 @@ fn server_tls_stream_static_file(
         }
         if colon > 0 {
             server_tls_stream_header(stream,
-                &server_trim(&header.slice(0, colon)),
-                &server_trim(&header.slice(colon + 1,
+                &server_trim(&server_byte_slice(&header, 0, colon)),
+                &server_trim(&server_byte_slice(&header, colon + 1,
                     header.len())));
         }
         i = i + 1;
@@ -7865,7 +7910,7 @@ fn server_tls_stream_static_file(
             end = resp.body.len();
         }
         if !server_tls_stream_write(stream,
-                &resp.body.slice(at, end)) {
+                &server_byte_slice(&resp.body, at, end)) {
             return false;
         }
         at = end;
@@ -7890,8 +7935,8 @@ fn server_h2_stream_static_file(
         }
         if colon > 0 {
             server_h2_stream_header(stream,
-                &server_trim(&header.slice(0, colon)),
-                &server_trim(&header.slice(colon + 1,
+                &server_trim(&server_byte_slice(&header, 0, colon)),
+                &server_trim(&server_byte_slice(&header, colon + 1,
                     header.len())));
         }
         i = i + 1;
@@ -7915,7 +7960,7 @@ fn server_h2_stream_static_file(
             end = resp.body.len();
         }
         if !server_h2_stream_write(stream,
-                &resp.body.slice(at, end)) {
+                &server_byte_slice(&resp.body, at, end)) {
             return false;
         }
         at = end;
@@ -8314,7 +8359,7 @@ fn server_ws_pmd_compress(payload: &String) -> String {
     }
     let transformed = byte_string(
         compressed.byte_at(0) & 254)
-        + compressed.slice(1, compressed.len());
+        + server_byte_slice(&compressed, 1, compressed.len());
     match server_ws_pmd_decompress(&transformed) {
         Some(round_trip) => {
             if &round_trip == payload {
@@ -8347,13 +8392,13 @@ fn server_ws_offers_deflate(req: &ServerRequest) -> Bool {
     while i <= value.len() {
         if i == value.len() || value.byte_at(i) == 44 {
             var part = server_trim(
-                &value.slice(start, i));
+                &server_byte_slice(&value, start, i));
             var semi = 0;
             while semi < part.len()
                 && part.byte_at(semi) != 59 {
                 semi = semi + 1;
             }
-            part = server_trim(&part.slice(0, semi));
+            part = server_trim(&server_byte_slice(&part, 0, semi));
             if server_ascii_ieq(&part,
                     &"permessage-deflate") {
                 return true;
@@ -8370,7 +8415,7 @@ fn server_websocket_frame_rsv1(opcode: Int,
         -> String {
     let frame = server_websocket_frame(opcode, payload);
     return byte_string(frame.byte_at(0) | 64)
-        + frame.slice(1, frame.len());
+        + server_byte_slice(&frame, 1, frame.len());
 }
 
 // Like server_serve_websocket_n, plus permessage-
@@ -8415,8 +8460,8 @@ fn server_serve_websocket_deflate_n(
             return 0 - 1;
         }
     }
-    let head = buffer.slice(0, header_end);
-    var rest = buffer.slice(header_end, buffer.len());
+    let head = server_byte_slice(&buffer, 0, header_end);
+    var rest = server_byte_slice(&buffer, header_end, buffer.len());
     var request_ok = false;
     var handshake = "";
     var use_deflate = false;
@@ -8471,7 +8516,7 @@ fn server_serve_websocket_deflate_n(
                     &"reserved WebSocket bits set");
             } else {
                 let stripped = byte_string(b0 & 191)
-                    + rest.slice(1, rest.len());
+                    + server_byte_slice(&rest, 1, rest.len());
                 frame = server_websocket_decode(&stripped);
             }
         }
@@ -8486,7 +8531,7 @@ fn server_serve_websocket_deflate_n(
             server_ws_protocol_close(client);
             open = false;
         } else {
-            rest = rest.slice(frame.consumed, rest.len());
+            rest = server_byte_slice(&rest, frame.consumed, rest.len());
             if rsv1 && !use_deflate {
                 server_ws_protocol_close(client);
                 open = false;

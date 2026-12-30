@@ -56,6 +56,72 @@ struct G3Projected {
 
 // ---- scalar helpers ----
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn g3_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn g3_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if g3_slice_boundary(data, lo)
+        && g3_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !g3_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !g3_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return g3_join_pieces(pieces);
+}
+fn g3_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn g3_sin(x: Float) -> Float {
     // NaN/infinity/absurd magnitudes have no meaningful sine in a
     // renderer; return 0 rather than looping forever reducing
@@ -2690,7 +2756,7 @@ fn g3_words(line: &String) -> List<String> {
         }
         if sep {
             if start >= 0 {
-                words.push(line.slice(start, i));
+                words.push(g3_byte_slice(&line, start, i));
                 start = 0 - 1;
             }
         } else if start < 0 {
@@ -2721,7 +2787,7 @@ fn g3_obj_parse(text: &String, color: Int) -> G3ObjResult {
     var i = 0;
     while i <= text.len() {
         if i == text.len() || text.byte_at(i) == 10 {
-            lines.push(text.slice(start, i));
+            lines.push(g3_byte_slice(&text, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -2751,7 +2817,7 @@ fn g3_obj_parse(text: &String, color: Int) -> G3ObjResult {
                         }
                         j = j + 1;
                     }
-                    var index = g3_parse_int(&token.slice(0, slash));
+                    var index = g3_parse_int(&g3_byte_slice(&token, 0, slash));
                     if index < 0 {
                         index = mesh.vertices.len() + index + 1;
                     }
@@ -4562,7 +4628,7 @@ fn g3_obj_parse_full(text: &String, color: Int) -> G3ObjFull {
     var i = 0;
     while i <= text.len() {
         if i == text.len() || text.byte_at(i) == 10 {
-            lines.push(text.slice(start, i));
+            lines.push(g3_byte_slice(&text, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -4597,7 +4663,7 @@ fn g3_obj_parse_full(text: &String, color: Int) -> G3ObjFull {
                     while j <= token.len() {
                         if j == token.len()
                             || token.byte_at(j) == 47 {
-                            parts.push(token.slice(seg, j));
+                            parts.push(g3_byte_slice(&token, seg, j));
                             seg = j + 1;
                         }
                         j = j + 1;

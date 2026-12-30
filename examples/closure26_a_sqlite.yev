@@ -17,6 +17,10 @@ fn parse_ms(s: &String) -> Int {
 }
 
 fn main() -> Int {
+    if arg_count() < 3 {
+        println("usage: closure26_a_sqlite <db> insert <value> <busy_ms> | reader_hold <ms>");
+        return 2;
+    }
     let path = arg(1);
     let mode = arg(2);
     if &mode == &"reader_hold" {

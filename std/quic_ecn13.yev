@@ -55,6 +55,72 @@ const QUIC13_IPPROTO_IPV6: Int = 41;
 const QUIC13_IPV6_TCLASS: Int = 67;
 const QUIC13_IPV6_RECVTCLASS: Int = 66;
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn quic26_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn quic26_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if quic26_slice_boundary(data, lo)
+        && quic26_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !quic26_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !quic26_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return quic26_join_pieces(pieces);
+}
+fn quic26_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn quic13_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
@@ -129,16 +195,16 @@ fn quic13_ecn_mark_ipv4_header(header: &String,
     if ihl < 20 || ihl > header.len() {
         return "";
     }
-    var out = header.slice(0, 1)
+    var out = quic26_byte_slice(&header, 0, 1)
         + byte_string(quic13_ecn_remark_tos(
             header.byte_at(1), mark))
-        + header.slice(2, header.len());
+        + quic26_byte_slice(&header, 2, header.len());
     let checksum = quic13_ipv4_checksum(
-        &out.slice(0, ihl));
-    out = out.slice(0, 10)
+        &quic26_byte_slice(&out, 0, ihl));
+    out = quic26_byte_slice(&out, 0, 10)
         + byte_string((checksum >> 8) & 255)
         + byte_string(checksum & 255)
-        + out.slice(12, out.len());
+        + quic26_byte_slice(&out, 12, out.len());
     return out;
 }
 // Mark an IPv6 header: Traffic Class is bits 4..11 of
@@ -161,7 +227,7 @@ fn quic13_ecn_mark_ipv6_header(header: &String,
     let b1 = ((marked & 15) << 4)
         | (header.byte_at(1) & 15);
     return byte_string(b0) + byte_string(b1)
-        + header.slice(2, header.len());
+        + quic26_byte_slice(&header, 2, header.len());
 }
 fn quic13_ecn_of_ipv4_header(header: &String) -> Int {
     if header.len() < 20

@@ -93,9 +93,11 @@ contains_rtl=true
 
 ## Functions
 
-185 top-level functions. Methods on the types above are documented by their declarations in `std/localization.yev` and by `yevc doc std/localization.yev`.
+187 top-level functions. Methods on the types above are documented by their declarations in `std/localization.yev` and by `yevc doc std/localization.yev`.
 
 ```text
+fn loc_slice_boundary(data: &String, at: Int) -> Bool
+fn loc_byte_slice(data: &String, start: Int, end: Int) -> String
 fn loc_utf8_decode(s: &String) -> List<Int>
 fn loc_is_continuation(b: Int) -> Bool
 fn loc_utf8_encode_one(cp: Int) -> String

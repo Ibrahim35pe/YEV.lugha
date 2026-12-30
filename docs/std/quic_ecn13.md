@@ -91,9 +91,12 @@ ce_sendable=false
 
 ## Functions
 
-47 top-level functions. Methods on the types above are documented by their declarations in `std/quic_ecn13.yev` and by `yevc doc std/quic_ecn13.yev`.
+50 top-level functions. Methods on the types above are documented by their declarations in `std/quic_ecn13.yev` and by `yevc doc std/quic_ecn13.yev`.
 
 ```text
+fn quic26_slice_boundary(data: &String, at: Int) -> Bool
+fn quic26_byte_slice(data: &String, start: Int, end: Int) -> String
+fn quic26_join_pieces(parts: List<String>) -> String
 fn quic13_copy(s: &String) -> String
 fn quic13_ecn_mark_sendable(mark: Int) -> Bool
 fn quic13_ecn_tos_byte(dscp: Int, mark: Int) -> Int

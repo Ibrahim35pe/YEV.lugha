@@ -83,9 +83,12 @@ blank=true
 
 ## Functions
 
-105 top-level functions. Methods on the types above are documented by their declarations in `std/contracts.yev` and by `yevc doc std/contracts.yev`.
+108 top-level functions. Methods on the types above are documented by their declarations in `std/contracts.yev` and by `yevc doc std/contracts.yev`.
 
 ```text
+fn contracts_slice_boundary(data: &String, at: Int) -> Bool
+fn contracts_byte_slice(data: &String, start: Int, end: Int) -> String
+fn contracts_join_pieces(parts: List<String>) -> String
 fn contract_kind_name(kind: Int) -> String
 fn contract_copy(s: &String) -> String
 fn contract_codepoint_len(s: &String) -> Int

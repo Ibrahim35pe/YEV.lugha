@@ -93,7 +93,16 @@ fn main() -> Int {
     // SQLite: a trigger whose subqueries read a view,
     // an rtree virtual table and a recursive CTE, with
     // USING/NATURAL coalesced joins.
-    var db = sqlitew_create(&arg(1), 4096);
+    // Generated data goes under target/example-data/
+    // (relative to the working directory) when no
+    // database path argument is given.
+    make_dir(&"target");
+    make_dir(&"target/example-data");
+    var db_path = "target/example-data/closure17_b.db";
+    if arg_count() > 1 {
+        db_path = arg(1);
+    }
+    var db = sqlitew_create(&db_path, 4096);
     if !db.ok {
         println("open failed: " + db.error);
         return 1;

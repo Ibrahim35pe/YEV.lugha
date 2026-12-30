@@ -106,9 +106,11 @@ mean=125
 
 ## Functions
 
-148 top-level functions. Methods on the types above are documented by their declarations in `std/vision.yev` and by `yevc doc std/vision.yev`.
+150 top-level functions. Methods on the types above are documented by their declarations in `std/vision.yev` and by `yevc doc std/vision.yev`.
 
 ```text
+fn vision_slice_boundary(data: &String, at: Int) -> Bool
+fn vision_byte_slice(data: &String, start: Int, end: Int) -> String
 fn vision_clamp_pixel(v: Int) -> Int
 fn vision_new(width: Int, height: Int, fill: Int) -> VisionImage
 fn vision_from_rows(rows: &List<List<Int> >) -> VisionImage

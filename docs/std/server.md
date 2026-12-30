@@ -132,9 +132,11 @@ routes=1
 
 ## Functions
 
-245 top-level functions. Methods on the types above are documented by their declarations in `std/server.yev` and by `yevc doc std/server.yev`.
+247 top-level functions. Methods on the types above are documented by their declarations in `std/server.yev` and by `yevc doc std/server.yev`.
 
 ```text
+fn server_slice_boundary(data: &String, at: Int) -> Bool
+fn server_byte_slice(data: &String, start: Int, end: Int) -> String
 fn server_new() -> Server
 fn server_copy_string(s: &String) -> String
 fn server_join_pieces(parts: List<String>) -> String

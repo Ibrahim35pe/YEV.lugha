@@ -128,7 +128,15 @@ def main():
         check((ROOT / f"examples/std/{unit}.yev").exists(),
               f"examples/std/{unit}.yev missing")
         check(f"({unit}.md)" in index, f"std index lacks {unit}")
-    check(len(units) == 118, f"expected 118 std units, found {len(units)}")
+    # Unit count is derived, not hardcoded: every std unit must
+    # have exactly one generated reference page (README/STATUS
+    # are the two non-unit pages), so adding a unit without its
+    # page (or leaving a stale page) fails here.
+    unit_pages = [p for p in (ROOT / "docs/std").glob("*.md")
+                  if p.name not in ("README.md", "STATUS.md")]
+    check(len(unit_pages) == len(units),
+          f"std units {len(units)} != reference pages "
+          f"{len(unit_pages)}")
 
     # Guide chapters exist and index links resolve.
     guide = ROOT / "docs/guide"
@@ -159,18 +167,31 @@ def main():
             tmp_files.append(tmp)
             jobs.append((label, tmp, None, 30))
             expected[label] = out
-    check(len(jobs) >= 118 + 13,
-          f"expected >=131 documented examples, found {len(jobs)}")
+    check(len(jobs) >= len(units) + 13,
+          f"expected >={len(units) + 13} documented examples, "
+          f"found {len(jobs)}")
 
     # Pre-existing examples: compile all, run with documented
     # behaviour. Argument examples exit 2 with usage; gfx_demo
     # renders and saves a PPM (slow in a debug build); the log/test
     # catalog reads its snapshot relative to the repo root.
-    usage_examples = {"http2.yev", "jpeg_decode.yev", "tls_echo.yev"}
+    usage_examples = {"http2.yev", "jpeg_decode.yev", "tls_echo.yev",
+                      # driver examples for their own check scripts
+                      # (check_closure25_a.py / check_closure26_a.py):
+                      # with no arguments they print usage, exit 2.
+                      "closure25_a.yev", "closure26_a_sqlite.yev"}
     example_jobs = []
     for ex in sorted((ROOT / "examples").glob("*.yev")):
         cwd = ROOT if ex.name == "log_test_catalog.yev" else None
-        timeout = 180 if ex.name == "gfx_demo.yev" else 60
+        # gfx_demo renders a PPM; closure29_c writes and lazily
+        # re-reads a 20,000-row database (~22s alone) and
+        # closure28_d runs a 2,000-row recursive CTE through
+        # triggers (~31s alone); both exceed 60s under the 4
+        # parallel workers. They get the long timeout; their
+        # assertions are unchanged.
+        timeout = 180 if ex.name in ("gfx_demo.yev",
+                                     "closure28_d.yev",
+                                     "closure29_c.yev") else 60
         example_jobs.append((f"examples/{ex.name}", ex, cwd, timeout))
 
     try:

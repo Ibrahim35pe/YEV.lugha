@@ -106,9 +106,11 @@ id=42
 
 ## Functions
 
-169 top-level functions. Methods on the types above are documented by their declarations in `std/navigation.yev` and by `yevc doc std/navigation.yev`.
+171 top-level functions. Methods on the types above are documented by their declarations in `std/navigation.yev` and by `yevc doc std/navigation.yev`.
 
 ```text
+fn nav_slice_boundary(data: &String, at: Int) -> Bool
+fn nav_byte_slice(data: &String, start: Int, end: Int) -> String
 fn nav_starts_with(s: &String, prefix: &String) -> Bool
 fn nav_index_of(s: &String, needle: &String) -> Int
 fn nav_join_pieces(parts: List<String>) -> String

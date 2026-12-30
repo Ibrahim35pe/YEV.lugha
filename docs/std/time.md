@@ -147,9 +147,12 @@ epoch=1000
 
 ## Functions
 
-169 top-level functions. Methods on the types above are documented by their declarations in `std/time.yev` and by `yevc doc std/time.yev`.
+174 top-level functions. Methods on the types above are documented by their declarations in `std/time.yev` and by `yevc doc std/time.yev`.
 
 ```text
+fn time_slice_boundary(data: &String, at: Int) -> Bool
+fn time_byte_slice(data: &String, start: Int, end: Int) -> String
+fn time_join_pieces(parts: List<String>) -> String
 fn time_int_max() -> Int
 fn time_int_min() -> Int
 fn time_checked_add(a: Int, b: Int) -> Option<Int>
@@ -307,6 +310,8 @@ fn time_timeout<T>(duration: &Duration, operation: fn() -> T) -> Option<T>
 fn time_month_name(month: Int, locale: &String) -> String
 fn time_weekday_name(weekday: Int, locale: &String) -> String
 fn time_nth_field(s: &String, index: Int) -> String
+fn time_first_codepoints(s: &String, count: Int) -> String
+fn time_bytes_eq_at(s: &String, at: Int, wanted: &String) -> Bool
 fn time_locale_language(locale: &String) -> String
 fn time_locale_is(locale: &String, wanted: &String) -> Bool
 fn time_arabic_digits(s: &String) -> String

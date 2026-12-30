@@ -22,7 +22,38 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_weather.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_weather.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_weather.yev (see docs/std/cat2_weather.md).
+// Build and run: yevc run examples/std/cat2_weather.yev
+// Expected stdout:
+// name=مطر خفيف
+// severity=2
+// alert=تنبيه: موجة حر شديدة
+// avg=25
+// precip=2
+import "../../std/cat2_weather.yev";
+
+fn main() -> Int {
+    println("name=" + cat2_weather_code_name_ar(61));
+    println("severity=" + to_string(cat2_weather_code_severity(95)));
+    println("alert=" + cat2_weather_alert_ar(43.0, 10.0, 0));
+    println("avg=" + to_string(cat2_weather_avg(&[20.0, 30.0])));
+    println("precip=" + to_string(cat2_weather_precip_days(&[0, 61, 3, 95])));
+    return 0;
+}
+```
+
+Output:
+
+```output
+name=مطر خفيف
+severity=2
+alert=تنبيه: موجة حر شديدة
+avg=25
+precip=2
+```
 
 ## Functions
 

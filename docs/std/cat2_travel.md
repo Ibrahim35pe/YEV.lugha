@@ -21,7 +21,39 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_travel.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_travel.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_travel.yev (see docs/std/cat2_travel.md).
+// Build and run: yevc run examples/std/cat2_travel.yev
+// Expected stdout:
+// connection=true
+// total=65000
+// cheapest=0
+// minutes=960
+import "../../std/cat2_travel.yev";
+
+fn main() -> Int {
+    let a = cat2_travel_leg_new(&"Cairo", &"Dubai", 0, 14400000, 20000, &"USD");
+    let b = cat2_travel_leg_new(&"Dubai", &"Tokyo", 21600000, 57600000, 45000, &"USD");
+    let connection = cat2_travel_connection_ok(&a, &b, 60);
+    var legs: List<Cat2Leg> = [a, b];
+    println("connection=" + to_string(connection));
+    println("total=" + to_string(cat2_travel_total_cents(&legs, &"USD")));
+    println("cheapest=" + to_string(cat2_travel_cheapest_index(&legs)));
+    println("minutes=" + to_string(cat2_travel_total_minutes(&legs)));
+    return 0;
+}
+```
+
+Output:
+
+```output
+connection=true
+total=65000
+cheapest=0
+minutes=960
+```
 
 ## Types
 

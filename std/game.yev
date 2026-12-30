@@ -71,6 +71,52 @@ struct GameWorld {
     rng_state: Int
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn game_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn game_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if game_slice_boundary(data, lo)
+        && game_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !game_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !game_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return game_join_pieces(pieces);
+}
 fn game_world_new(width: Float, height: Float) -> GameWorld {
     return GameWorld {
         width: width, height: height, entities: [], next_id: 1,
@@ -658,7 +704,7 @@ fn game_render_ascii(world: &GameWorld, cols: Int, rows: Int) -> String {
         }
         var x = 0;
         while x < cols {
-            pieces.push(grid[y * cols + x].slice(0, 1));
+            pieces.push(game_byte_slice(&grid[y * cols + x], 0, 1));
             x = x + 1;
         }
         y = y + 1;
@@ -2586,7 +2632,7 @@ fn game_split_words(line: &String) -> List<String> {
                 && line.byte_at(i) != 13 {
                 i = i + 1;
             }
-            words.push(line.slice(start, i));
+            words.push(game_byte_slice(&line, start, i));
         }
     }
     return words;
@@ -2609,7 +2655,7 @@ fn game_world_deserialize(text: &String) -> GameLoad {
     while i <= text.len() {
         if i == text.len() || text.byte_at(i) == 10 {
             if i > start {
-                lines.push(text.slice(start, i));
+                lines.push(game_byte_slice(&text, start, i));
             }
             start = i + 1;
         }
@@ -3344,7 +3390,7 @@ fn game_replay_decode(text: &String) -> GameReplay {
     };
     let header = "YEVREPLAY1\n";
     if text.len() < header.len()
-        || text.slice(0, header.len()) != header {
+        || game_byte_slice(&text, 0, header.len()) != header {
         return GameReplay {
             ok: false,
             error: "not a YEVREPLAY1 log",
@@ -3743,7 +3789,7 @@ fn game_replay_decode_binary(data: &String)
         return game_replay_binary_error(
             &"truncated YEVREPLAY2 log");
     }
-    if data.slice(0, 4) != "YEVR" {
+    if game_byte_slice(&data, 0, 4) != "YEVR" {
         return game_replay_binary_error(
             &"not a YEVREPLAY2 log");
     }
@@ -3764,7 +3810,7 @@ fn game_replay_decode_binary(data: &String)
     };
     let body_end = data.len() - 4;
     let stored_crc = game_read_u32le(data, body_end);
-    if game_crc32(&data.slice(0, body_end)) != stored_crc {
+    if game_crc32(&game_byte_slice(&data, 0, body_end)) != stored_crc {
         return game_replay_binary_error(
             &"YEVREPLAY2 checksum mismatch");
     }
@@ -3944,7 +3990,7 @@ fn game_net_packet_decode(data: &String) -> GameNetDecoded {
         out.error = "truncated game net packet";
         return game_copy_net_decoded(&out);
     }
-    if data.slice(0, 4) != "YEVN" {
+    if game_byte_slice(&data, 0, 4) != "YEVN" {
         out.error = "not a game net packet";
         return game_copy_net_decoded(&out);
     }
@@ -3953,7 +3999,7 @@ fn game_net_packet_decode(data: &String) -> GameNetDecoded {
         return game_copy_net_decoded(&out);
     }
     let body_end = data.len() - 4;
-    if game_crc32(&data.slice(0, body_end))
+    if game_crc32(&game_byte_slice(&data, 0, body_end))
             != game_read_u32le(data, body_end) {
         out.error = "game net packet checksum mismatch";
         return game_copy_net_decoded(&out);
@@ -5170,7 +5216,7 @@ fn game_replay_decode_multi(data: &String)
         return game_replay_multi_error(
             &"truncated YEVREPLAY3 log");
     }
-    if data.slice(0, 4) != "YEVR" {
+    if game_byte_slice(&data, 0, 4) != "YEVR" {
         return game_replay_multi_error(
             &"not a YEVREPLAY3 log");
     }
@@ -5196,7 +5242,7 @@ fn game_replay_decode_multi(data: &String)
     }
     let body_end = data.len() - 4;
     let stored_crc = game_read_u32le(data, body_end);
-    if game_crc32(&data.slice(0, body_end)) != stored_crc {
+    if game_crc32(&game_byte_slice(&data, 0, body_end)) != stored_crc {
         return game_replay_multi_error(
             &"YEVREPLAY3 checksum mismatch");
     }
@@ -5293,7 +5339,7 @@ fn game_replay_info_make(ok: Bool, error: &String,
 }
 fn game_replay_binary_info(data: &String)
         -> GameReplayInfo {
-    if data.len() < 18 || data.slice(0, 4) != "YEVR" {
+    if data.len() < 18 || game_byte_slice(&data, 0, 4) != "YEVR" {
         return game_replay_info_make(false,
             &"not a binary replay log", 0, 0, 0, 0);
     }
@@ -5327,7 +5373,7 @@ fn game_replay_binary_info(data: &String)
         }
     }
     let body_end = data.len() - 4;
-    if game_crc32(&data.slice(0, body_end))
+    if game_crc32(&game_byte_slice(&data, 0, body_end))
             != game_read_u32le(data, body_end) {
         return game_replay_info_make(false,
             &"binary replay checksum mismatch",
@@ -5691,7 +5737,7 @@ fn game_stun_binding_request(transaction_id: &String)
     out += byte_string(18);
     out += byte_string(164);
     out += byte_string(66);
-    out += transaction_id.slice(0, 12);
+    out += game_byte_slice(&transaction_id, 0, 12);
     return out;
 }
 fn game_stun_ipv4_text(a: Int, b: Int, c: Int, d: Int)
@@ -5707,7 +5753,7 @@ fn game_stun_hex_group(value: Int) -> String {
     var out = "";
     var v = value;
     while v > 0 {
-        out = digits.slice(v % 16, v % 16 + 1) + out;
+        out = byte_string(digits.byte_at(v % 16)) + out;
         v = v / 16;
     }
     return out;
@@ -5836,13 +5882,13 @@ fn game_stun_parse_response(data: &String,
                     &"STUN FINGERPRINT must be 4 bytes");
             }
             let want = game_stun_read_u32be(data, value_at);
-            let head = data.slice(0, pos);
+            let head = game_byte_slice(&data, 0, pos);
             // The length field in the CRC input covers
             // the fingerprint attribute itself (RFC 5389
             // section 15.5): patch bytes 2..3 of the copy.
-            var patched = head.slice(0, 2);
+            var patched = game_byte_slice(&head, 0, 2);
             patched += game_stun_u16be(length);
-            patched += head.slice(4, head.len());
+            patched += game_byte_slice(&head, 4, head.len());
             let crc = game_crc32(&patched) ^ 1398035790;
             if crc != want {
                 return game_stun_error(
@@ -5939,11 +5985,11 @@ fn game_stun_parse_response(data: &String,
             let err_class = data.byte_at(value_at + 2) & 7;
             let number = data.byte_at(value_at + 3);
             out.error_code = err_class * 100 + number;
-            out.reason = data.slice(
+            out.reason = game_byte_slice(&data, 
                 value_at + 4, value_at + attr_len);
         } else if attr_type == 32802 {
             // SOFTWARE (0x8022).
-            out.software = data.slice(
+            out.software = game_byte_slice(&data, 
                 value_at, value_at + attr_len);
         } else if attr_type < 32768 {
             return game_stun_error(
@@ -6231,15 +6277,15 @@ fn game_turn_build(method: Int, msg_class: Int,
     }
     out += game_stun_u16be(length);
     out += game_turn_u32be(554869826);
-    out += transaction_id.slice(0, 12);
+    out += game_byte_slice(&transaction_id, 0, 12);
     out += body.slice(0, body.len());
     if key.len() > 0 {
         // Integrity is computed with the length field
         // covering everything up to and including the
         // MESSAGE-INTEGRITY attribute (not FINGERPRINT).
-        var mi_input = out.slice(0, 2);
+        var mi_input = game_byte_slice(&out, 0, 2);
         mi_input += game_stun_u16be(body.len() + 24);
-        mi_input += out.slice(4, out.len());
+        mi_input += game_byte_slice(&out, 4, out.len());
         let mac = game_hmac_sha1(key, &mi_input);
         out += game_turn_attr(8, &mac);
         let crc = game_crc32(&out) ^ 1398035790;
@@ -6415,13 +6461,13 @@ fn game_turn_parse_response(data: &String,
             out.lifetime = game_stun_read_u32be(
                 data, value_at);
         } else if attr_type == 20 {
-            out.realm = data.slice(
+            out.realm = game_byte_slice(&data, 
                 value_at, value_at + attr_len);
         } else if attr_type == 21 {
-            out.nonce = data.slice(
+            out.nonce = game_byte_slice(&data, 
                 value_at, value_at + attr_len);
         } else if attr_type == 19 {
-            out.data = data.slice(
+            out.data = game_byte_slice(&data, 
                 value_at, value_at + attr_len);
         } else if attr_type == 12 {
             if attr_len >= 2 {
@@ -6436,7 +6482,7 @@ fn game_turn_parse_response(data: &String,
             out.error_code =
                 (data.byte_at(value_at + 2) & 7) * 100
                 + data.byte_at(value_at + 3);
-            out.reason = data.slice(
+            out.reason = game_byte_slice(&data, 
                 value_at + 4, value_at + attr_len);
         } else if attr_type == 8 {
             if key.len() > 0 {
@@ -6444,12 +6490,12 @@ fn game_turn_parse_response(data: &String,
                     return game_turn_response_error(
                         &"TURN MESSAGE-INTEGRITY must be 20 bytes");
                 }
-                var mi_input = data.slice(0, 2);
+                var mi_input = game_byte_slice(&data, 0, 2);
                 mi_input += game_stun_u16be(
                     pos - 20 + 24);
-                mi_input += data.slice(4, pos);
+                mi_input += game_byte_slice(&data, 4, pos);
                 let mac = game_hmac_sha1(key, &mi_input);
-                if mac != data.slice(
+                if mac != game_byte_slice(&data, 
                         value_at, value_at + 20) {
                     return game_turn_response_error(
                         &"TURN MESSAGE-INTEGRITY mismatch");
@@ -6463,7 +6509,7 @@ fn game_turn_parse_response(data: &String,
             let want = game_stun_read_u32be(
                 data, value_at);
             let crc = game_crc32(
-                &data.slice(0, pos)) ^ 1398035790;
+                &game_byte_slice(&data, 0, pos)) ^ 1398035790;
             if crc != want {
                 return game_turn_response_error(
                     &"STUN FINGERPRINT mismatch");
@@ -6763,7 +6809,7 @@ fn game_turn_recv(transport: &GameNetUdp,
             out.ok = true;
             out.error = "";
             out.channel = channel;
-            out.data = data.slice(4, 4 + length);
+            out.data = game_byte_slice(&data, 4, 4 + length);
             return game_copy_turn_response(&out);
         }
     }
@@ -6774,7 +6820,7 @@ fn game_turn_recv(transport: &GameNetUdp,
         return game_turn_response_error(
             &"TURN datagram is neither ChannelData nor a Data indication");
     }
-    let tid = data.slice(8, 20);
+    let tid = game_byte_slice(&data, 8, 20);
     let parsed = game_turn_parse_response(
         &data, &tid, &"");
     if parsed.ok
@@ -6850,12 +6896,12 @@ fn game_punch_classify(data: &String,
                        token: &String) -> Int {
     let probe = "YEVPUNCH1 " + token + " ";
     if data.len() > probe.len()
-            && data.slice(0, probe.len()) == probe {
+            && game_byte_slice(&data, 0, probe.len()) == probe {
         return 1;
     }
     let ack = "YEVPUNCH1-ACK " + token + " ";
     if data.len() > ack.len()
-            && data.slice(0, ack.len()) == ack {
+            && game_byte_slice(&data, 0, ack.len()) == ack {
         return 2;
     }
     return 0;
@@ -7063,7 +7109,7 @@ fn game_parse_ipv6_side(side: &String,
             if i == start {
                 return [];
             }
-            let token = side.slice(start, i);
+            let token = game_byte_slice(&side, start, i);
             var has_dot = false;
             var j = 0;
             while j < token.len() {
@@ -7146,8 +7192,8 @@ fn game_parse_ipv6_groups(host: &String) -> List<Int> {
         }
         return groups;
     }
-    let left_text = host.slice(0, double_at);
-    let right_text = host.slice(double_at + 2,
+    let left_text = game_byte_slice(&host, 0, double_at);
+    let right_text = game_byte_slice(&host, double_at + 2,
         host.len());
     let left = game_parse_ipv6_side(&left_text, false);
     if left_text.len() > 0 && left.len() == 0 {

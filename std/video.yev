@@ -103,6 +103,72 @@ struct VidExportPlan {
     estimated_bytes: Int
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn vid_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn vid_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if vid_slice_boundary(data, lo)
+        && vid_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !vid_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !vid_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return vid_join_pieces(pieces);
+}
+fn vid_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn vid_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
@@ -837,9 +903,9 @@ fn vid_lower(s: &String) -> String {
         let b = s.byte_at(i);
         if b >= 65 && b <= 90 {
             let letters = "abcdefghijklmnopqrstuvwxyz";
-            out += letters.slice(b - 65, b - 64);
+            out += vid_byte_slice(&letters, b - 65, b - 64);
         } else {
-            out += s.slice(i, i + 1);
+            out += byte_string(s.byte_at(i));
         }
         i = i + 1;
     }
@@ -866,7 +932,7 @@ fn vid_trim(s: &String) -> String {
             scanning = false;
         }
     }
-    return s.slice(start, end);
+    return vid_byte_slice(&s, start, end);
 }
 // Index of needle in haystack at or after `from`, or -1.
 fn vid_index_of(haystack: &String, needle: &String,
@@ -879,7 +945,7 @@ fn vid_index_of(haystack: &String, needle: &String,
         i = 0;
     }
     while i + needle.len() <= haystack.len() {
-        if haystack.slice(i, i + needle.len()) == needle {
+        if vid_byte_slice(&haystack, i, i + needle.len()) == needle {
             return i;
         }
         i = i + 1;
@@ -898,7 +964,7 @@ fn vid_lines(text: &String) -> List<String> {
             if end > start && text.byte_at(end - 1) == 13 {
                 end = end - 1;
             }
-            out.push(text.slice(start, end));
+            out.push(vid_byte_slice(&text, start, end));
             start = i + 1;
         }
         i = i + 1;
@@ -908,7 +974,7 @@ fn vid_lines(text: &String) -> List<String> {
         if end > start && text.byte_at(end - 1) == 13 {
             end = end - 1;
         }
-        out.push(text.slice(start, end));
+        out.push(vid_byte_slice(&text, start, end));
     }
     return out;
 }
@@ -1631,13 +1697,13 @@ fn vid_hls_attr(line: &String, key: &String) -> String {
                 if close < 0 {
                     return "";
                 }
-                return line.slice(start + 1, close);
+                return vid_byte_slice(&line, start + 1, close);
             }
             var end = start;
             while end < line.len() && line.byte_at(end) != 44 {
                 end = end + 1;
             }
-            return vid_trim(&line.slice(start, end));
+            return vid_trim(&vid_byte_slice(&line, start, end));
         }
         search_from = at + 1;
     }
@@ -1653,7 +1719,7 @@ fn vid_hls_header_ok(line: &String) -> Bool {
     if first.len() >= 3 && first.byte_at(0) == 239
         && first.byte_at(1) == 187
         && first.byte_at(2) == 191 {
-        first = first.slice(3, first.len());
+        first = vid_byte_slice(&first, 3, first.len());
     }
     return first == "#EXTM3U";
 }
@@ -1669,7 +1735,7 @@ fn vid_hls_master_parse(text: &String) -> VidHlsMaster {
     while problem.len() == 0 && i < lines.len() {
         let line = vid_trim(&lines[i]);
         if line.starts_with(&"#EXT-X-VERSION:") {
-            version = vid_parse_uint(&line.slice(15, line.len()));
+            version = vid_parse_uint(&vid_byte_slice(&line, 15, line.len()));
             if version <= 0 {
                 problem = "malformed VERSION";
             }
@@ -1688,8 +1754,8 @@ fn vid_hls_master_parse(text: &String) -> VidHlsMaster {
                         problem = "malformed RESOLUTION";
                     } else {
                         width = vid_parse_uint(
-                            &resolution.slice(0, x));
-                        height = vid_parse_uint(&resolution.slice(
+                            &vid_byte_slice(&resolution, 0, x));
+                        height = vid_parse_uint(&vid_byte_slice(&resolution, 
                             x + 1, resolution.len()));
                         if width <= 0 || height <= 0 {
                             problem = "malformed RESOLUTION";
@@ -1783,14 +1849,14 @@ fn vid_hls_media_parse(text: &String) -> VidHlsMedia {
         let line = vid_trim(&lines[i]);
         if line.starts_with(&"#EXT-X-TARGETDURATION:") {
             let seconds = vid_parse_decimal_milli(
-                &line.slice(22, line.len()));
+                &vid_byte_slice(&line, 22, line.len()));
             if !seconds.ok || seconds.milli <= 0 {
                 problem = "malformed TARGETDURATION";
             } else {
                 target_duration_ms = seconds.milli;
             }
         } else if line.starts_with(&"#EXT-X-MEDIA-SEQUENCE:") {
-            let seq = vid_parse_uint(&line.slice(22, line.len()));
+            let seq = vid_parse_uint(&vid_byte_slice(&line, 22, line.len()));
             if seq < 0 {
                 problem = "malformed MEDIA-SEQUENCE";
             } else {
@@ -1798,11 +1864,11 @@ fn vid_hls_media_parse(text: &String) -> VidHlsMedia {
                 sequence = seq;
             }
         } else if line.starts_with(&"#EXTINF:") {
-            let rest = line.slice(8, line.len());
+            let rest = vid_byte_slice(&line, 8, line.len());
             let comma = vid_index_of(&rest, &",", 0);
             var dur_text = vid_copy(&rest);
             if comma >= 0 {
-                dur_text = rest.slice(0, comma);
+                dur_text = vid_byte_slice(&rest, 0, comma);
             }
             let dur = vid_parse_decimal_milli(&dur_text);
             if !dur.ok || dur.milli <= 0 {
@@ -1953,7 +2019,7 @@ fn vid_xml_attr(tag: &String, name: &String) -> String {
             if close < 0 {
                 return "";
             }
-            return tag.slice(start, close);
+            return vid_byte_slice(&tag, start, close);
         }
         from = at + 1;
     }
@@ -2008,7 +2074,7 @@ fn vid_parse_iso8601_duration_ms(s: &String) -> Int {
             if t.byte_at(q) == 44 {
                 num_text += ".";
             } else {
-                num_text += t.slice(q, q + 1);
+                num_text += byte_string(t.byte_at(q));
             }
             q = q + 1;
         }
@@ -2077,7 +2143,7 @@ fn vid_dash_parse(text: &String) -> VidDashManifest {
         if mpd_end < 0 {
             problem = "unterminated MPD tag";
         } else {
-            let mpd_tag = text.slice(mpd_at, mpd_end);
+            let mpd_tag = vid_byte_slice(&text, mpd_at, mpd_end);
             if vid_xml_attr(&mpd_tag, &"type") == "dynamic" {
                 is_live = true;
             }
@@ -2100,7 +2166,7 @@ fn vid_dash_parse(text: &String) -> VidDashManifest {
         if template_at >= 0 {
             let template_end = vid_index_of(text, &">", template_at);
             if template_end > template_at {
-                let tag = text.slice(template_at, template_end);
+                let tag = vid_byte_slice(&text, template_at, template_end);
                 let dur = vid_parse_uint(
                     &vid_xml_attr(&tag, &"duration"));
                 var timescale = vid_parse_uint(
@@ -2124,7 +2190,7 @@ fn vid_dash_parse(text: &String) -> VidDashManifest {
                 if end < 0 {
                     problem = "unterminated Representation";
                 } else {
-                    let tag = text.slice(at, end);
+                    let tag = vid_byte_slice(&text, at, end);
                     let bandwidth = vid_parse_uint(
                         &vid_xml_attr(&tag, &"bandwidth"));
                     if bandwidth <= 0 {
@@ -2182,7 +2248,7 @@ fn vid_parse_cue_time(s: &String) -> Int {
         if t.byte_at(i) == 44 {
             normalized += ".";
         } else {
-            normalized += t.slice(i, i + 1);
+            normalized += byte_string(t.byte_at(i));
         }
         i = i + 1;
     }
@@ -2196,15 +2262,15 @@ fn vid_cue_timing(line: &String) -> VidCue {
         return VidCue { start_ms: 0 - 1, end_ms: 0 - 1,
                         text: "", id: "" };
     }
-    let start = vid_parse_cue_time(&line.slice(0, arrow));
-    let rest = vid_trim(&line.slice(arrow + 3, line.len()));
+    let start = vid_parse_cue_time(&vid_byte_slice(&line, 0, arrow));
+    let rest = vid_trim(&vid_byte_slice(&line, arrow + 3, line.len()));
     // End time is the first token; cue settings follow it.
     var end_token = vid_copy(&rest);
     var i = 0;
     while i < rest.len() {
         let b = rest.byte_at(i);
         if b == 32 || b == 9 {
-            end_token = rest.slice(0, i);
+            end_token = vid_byte_slice(&rest, 0, i);
             i = rest.len();
         }
         i = i + 1;
@@ -2225,7 +2291,7 @@ fn vid_vtt_parse(text: &String) -> VidSubtitles {
     } else {
         var first = vid_trim(&lines[0]);
         if first.len() >= 3 && first.byte_at(0) == 239 {
-            first = first.slice(3, first.len());
+            first = vid_byte_slice(&first, 3, first.len());
         }
         if !first.starts_with(&"WEBVTT") {
             problem = "missing WEBVTT header";
@@ -2470,8 +2536,8 @@ fn vid_srt_time(ms: Int) -> String {
         return "";
     }
     // "HH:MM:SS.mmm" -> comma before milliseconds.
-    return tc.slice(0, tc.len() - 4) + ","
-        + tc.slice(tc.len() - 3, tc.len());
+    return vid_byte_slice(&tc, 0, tc.len() - 4) + ","
+        + vid_byte_slice(&tc, tc.len() - 3, tc.len());
 }
 // Reading-speed sanity: characters per second of a cue
 // (accessibility guidance is roughly <= 20 cps).
@@ -2536,10 +2602,10 @@ fn vid_language_matches(track_language: &String,
     var track_primary = vid_copy(&track);
     var pref_primary = vid_copy(&pref);
     if track_dash > 0 {
-        track_primary = track.slice(0, track_dash);
+        track_primary = vid_byte_slice(&track, 0, track_dash);
     }
     if pref_dash > 0 {
-        pref_primary = pref.slice(0, pref_dash);
+        pref_primary = vid_byte_slice(&pref, 0, pref_dash);
     }
     return track_primary == pref_primary;
 }
@@ -3517,7 +3583,7 @@ fn vid_hls_byterange_parse(line: &String) -> VidByteRange {
     if !trimmed.starts_with(&"#EXT-X-BYTERANGE:") {
         return vid_byterange_bad();
     }
-    let rest = trimmed.slice(17, trimmed.len());
+    let rest = vid_byte_slice(&trimmed, 17, trimmed.len());
     var at = 0 - 1;
     var i = 0;
     while i < rest.len() {
@@ -3529,9 +3595,9 @@ fn vid_hls_byterange_parse(line: &String) -> VidByteRange {
     }
     var length_text = rest.slice(0, rest.len());
     if at >= 0 {
-        length_text = rest.slice(0, at);
+        length_text = vid_byte_slice(&rest, 0, at);
         result.offset = vid_parse_uint(
-            &rest.slice(at + 1, rest.len()));
+            &vid_byte_slice(&rest, at + 1, rest.len()));
         if result.offset < 0 {
             return vid_byterange_bad();
         }
@@ -3605,7 +3671,7 @@ fn vid_hls_program_date_time_ms(line: &String) -> Int {
     if !trimmed.starts_with(&"#EXT-X-PROGRAM-DATE-TIME:") {
         return 0 - 1;
     }
-    let text = trimmed.slice(25, trimmed.len());
+    let text = vid_byte_slice(&trimmed, 25, trimmed.len());
     // YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)
     if text.len() < 20 {
         return 0 - 1;
@@ -3734,7 +3800,7 @@ fn vid16_dash_template_expand(template: &String,
     var i = 0;
     while i < template.len() {
         if template.byte_at(i) != 36 {
-            out = out + template.slice(i, i + 1);
+            out = out + byte_string(template.byte_at(i));
             i = i + 1;
         } else if i + 1 < template.len()
             && template.byte_at(i + 1) == 36 {
@@ -3747,16 +3813,16 @@ fn vid16_dash_template_expand(template: &String,
                 j = j + 1;
             }
             if j >= template.len() {
-                out = out + template.slice(i, template.len());
+                out = out + vid_byte_slice(&template, i, template.len());
                 i = template.len();
             } else {
-                let tag = template.slice(i + 1, j);
+                let tag = vid_byte_slice(&template, i + 1, j);
                 var width = 0;
                 var name = tag.slice(0, tag.len());
                 var k = 0;
                 while k < tag.len() {
                     if tag.byte_at(k) == 37 {
-                        name = tag.slice(0, k);
+                        name = vid_byte_slice(&tag, 0, k);
                         var m = k + 1;
                         while m < tag.len() {
                             let d = tag.byte_at(m);
@@ -3987,7 +4053,7 @@ fn vid18_box_header(data: &String, offset: Int)
         return vid18_box_bad();
     }
     let size32 = vid18_u32be(data, offset);
-    let box_type = data.slice(offset + 4, offset + 8);
+    let box_type = vid_byte_slice(&data, offset + 4, offset + 8);
     var header_len = 8;
     var size = size32;
     if size32 == 1 {
@@ -4084,12 +4150,12 @@ fn vid19_ftyp_brand_supported(data: &String,
         || box.size < 16 || (box.size - 16) % 4 != 0 {
         return false;
     }
-    if data.slice(8, 12) == brand {
+    if vid_byte_slice(&data, 8, 12) == brand {
         return true;
     }
     var at = 16;
     while at + 4 <= box.size {
-        if data.slice(at, at + 4) == brand {
+        if vid_byte_slice(&data, at, at + 4) == brand {
             return true;
         }
         at = at + 4;

@@ -127,9 +127,11 @@ clamp=32767
 
 ## Functions
 
-358 top-level functions. Methods on the types above are documented by their declarations in `std/audio.yev` and by `yevc doc std/audio.yev`.
+360 top-level functions. Methods on the types above are documented by their declarations in `std/audio.yev` and by `yevc doc std/audio.yev`.
 
 ```text
+fn audio_slice_boundary(data: &String, at: Int) -> Bool
+fn audio_byte_slice(data: &String, start: Int, end: Int) -> String
 fn audio_buffer_new(sample_rate: Int, channels: Int) -> AudioBuffer
 fn audio_is_valid(buf: &AudioBuffer) -> Bool
 fn audio_frames(buf: &AudioBuffer) -> Int

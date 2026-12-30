@@ -26,7 +26,38 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat3_avi_audio.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat3_avi_audio.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat3_avi_audio.yev (see docs/std/cat3_avi_audio.md).
+// Build and run: yevc run examples/std/cat3_avi_audio.yev
+// Expected stdout:
+// video=2
+// audio=2
+// nonempty=true
+import "../../std/cat3_avi_audio.yev";
+
+fn main() -> Int {
+    var clip = vf_clip_new(16, 16, 10);
+    let canvas = gfx_canvas_new(16, 16, GFX_RED);
+    vf_clip_add_canvas(&mut clip, &canvas, 80);
+    vf_clip_add_canvas(&mut clip, &canvas, 80);
+    let audio = audio_tone(440.0, 200, 8000, 500, 0);
+    let avi = cat3_avi_encode_with_audio(&clip, &audio);
+    println("video=" + to_string(cat3_avi_video_chunks(&avi)));
+    println("audio=" + to_string(cat3_avi_audio_chunks(&avi)));
+    println("nonempty=" + to_string(avi.len() > 0));
+    return 0;
+}
+```
+
+Output:
+
+```output
+video=2
+audio=2
+nonempty=true
+```
 
 ## Functions
 

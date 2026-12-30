@@ -92,9 +92,12 @@ contains=true
 
 ## Functions
 
-123 top-level functions. Methods on the types above are documented by their declarations in `std/contacts_calendar.yev` and by `yevc doc std/contacts_calendar.yev`.
+126 top-level functions. Methods on the types above are documented by their declarations in `std/contacts_calendar.yev` and by `yevc doc std/contacts_calendar.yev`.
 
 ```text
+fn cc_slice_boundary(data: &String, at: Int) -> Bool
+fn cc_byte_slice(data: &String, start: Int, end: Int) -> String
+fn cc_join_pieces(parts: List<String>) -> String
 fn cc_copy(s: &String) -> String
 fn cc_is_space(b: Int) -> Bool
 fn cc_trim(s: &String) -> String

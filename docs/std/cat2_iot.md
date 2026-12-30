@@ -20,7 +20,39 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_iot.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_iot.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_iot.yev (see docs/std/cat2_iot.md).
+// Build and run: yevc run examples/std/cat2_iot.yev
+// Expected stdout:
+// stale=true
+// avg=25
+// alert=2
+// topic=devices/d1/telemetry/temperature
+import "../../std/cat2_iot.yev";
+
+fn main() -> Int {
+    let dev = cat2_iot_device_new(&"d1", &"sensor", &"temp", 1000, 90);
+    println("stale=" + to_string(cat2_iot_device_stale(&dev, 100000, 60000)));
+    var readings: List<Cat2Reading> = [];
+    readings.push(Cat2Reading { device_id: "d1", metric: "temperature", value: 20.0, at_ms: 1000 });
+    readings.push(Cat2Reading { device_id: "d1", metric: "temperature", value: 30.0, at_ms: 2000 });
+    println("avg=" + to_string(cat2_iot_average(&readings, &"temperature")));
+    println("alert=" + to_string(cat2_iot_alert_level(&"temperature", 41.0)));
+    println("topic=" + cat2_iot_telemetry_topic(&"d1", &"temperature"));
+    return 0;
+}
+```
+
+Output:
+
+```output
+stale=true
+avg=25
+alert=2
+topic=devices/d1/telemetry/temperature
+```
 
 ## Types
 

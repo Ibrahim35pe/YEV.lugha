@@ -189,6 +189,52 @@ const SQLITEW_OP_IS_NOT_NULL: Int = 11;
 
 // ---- values (SqliteValue from the reader: kind/i/f/s) ----
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn sqlitew_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn sqlitew_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if sqlitew_slice_boundary(data, lo)
+        && sqlitew_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !sqlitew_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !sqlitew_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return sqlitew_join_pieces(pieces);
+}
 fn sqlitew_null() -> SqliteValue {
     return SqliteValue { kind: "null", i: 0, f: 0.0, s: "" };
 }
@@ -251,8 +297,8 @@ fn sqlitew_u32be_bytes(v: Int) -> String {
 // Replace s[offset .. offset+replacement.len()) with replacement.
 fn sqlitew_splice(s: &String, offset: Int,
                    replacement: &String) -> String {
-    return s.slice(0, offset) + replacement.slice(0, replacement.len())
-        + s.slice(offset + replacement.len(), s.len());
+    return sqlitew_byte_slice(&s, 0, offset) + replacement.slice(0, replacement.len())
+        + sqlitew_byte_slice(&s, offset + replacement.len(), s.len());
 }
 fn sqlitew_join_pieces(parts: List<String>) -> String {
     var cur: List<String> = parts;
@@ -713,9 +759,9 @@ fn sqlitew_float_to_text(x: Float) -> String {
         i = i + 1;
     }
     if exp10 < 0 - 4 || exp10 >= 15 {
-        var out = sign + digit_text.slice(0, 1) + ".";
+        var out = sign + sqlitew_byte_slice(&digit_text, 0, 1) + ".";
         if ndigits > 1 {
-            out += digit_text.slice(1, ndigits);
+            out += sqlitew_byte_slice(&digit_text, 1, ndigits);
         } else {
             out += "0";
         }
@@ -742,8 +788,8 @@ fn sqlitew_float_to_text(x: Float) -> String {
             }
             return out + ".0";
         }
-        return sign + digit_text.slice(0, int_digits) + "."
-            + digit_text.slice(int_digits, ndigits);
+        return sign + sqlitew_byte_slice(&digit_text, 0, int_digits) + "."
+            + sqlitew_byte_slice(&digit_text, int_digits, ndigits);
     }
     var out = sign + "0.";
     var zeros = 0 - exp10 - 1;
@@ -1845,7 +1891,7 @@ fn sqlitew_quote_ident(name: &String) -> String {
             while i < name.len() && name.byte_at(i) != 34 {
                 i = i + 1;
             }
-            pieces.push(name.slice(start, i));
+            pieces.push(sqlitew_byte_slice(&name, start, i));
         }
     }
     pieces.push("\"");
@@ -1869,8 +1915,8 @@ fn sqlitew_sql_literal(v: &SqliteValue) -> String {
         var i = 0;
         while i < v.s.len() {
             let b = v.s.byte_at(i);
-            pieces.push(hex.slice(b / 16, b / 16 + 1));
-            pieces.push(hex.slice(b % 16, b % 16 + 1));
+            pieces.push(byte_string(hex.byte_at(b / 16)));
+            pieces.push(byte_string(hex.byte_at(b % 16)));
             i = i + 1;
         }
         pieces.push("'");
@@ -1888,7 +1934,7 @@ fn sqlitew_sql_literal(v: &SqliteValue) -> String {
             while i < v.s.len() && v.s.byte_at(i) != 39 {
                 i = i + 1;
             }
-            pieces.push(v.s.slice(start, i));
+            pieces.push(sqlitew_byte_slice(&v.s, start, i));
         }
     }
     pieces.push("'");
@@ -2191,7 +2237,7 @@ fn sqlitew_sql_read_ident(s: &String, from: Int) -> SqliteWSqlTok {
                 while j < s.len() && s.byte_at(j) != b {
                     j = j + 1;
                 }
-                pieces.push(s.slice(start, j));
+                pieces.push(sqlitew_byte_slice(&s, start, j));
             }
         }
         if !closed {
@@ -2212,7 +2258,7 @@ fn sqlitew_sql_read_ident(s: &String, from: Int) -> SqliteWSqlTok {
         if j >= s.len() {
             return sqlitew_copy_tok(&bad);
         }
-        let text = s.slice(i + 1, j);
+        let text = sqlitew_byte_slice(&s, i + 1, j);
         return SqliteWSqlTok {
             ok: true, text: text.slice(0, text.len()),
             upper: sqlitew_sql_upper(&text), next: j + 1,
@@ -2224,7 +2270,7 @@ fn sqlitew_sql_read_ident(s: &String, from: Int) -> SqliteWSqlTok {
         while j < s.len() && sqlitew_is_ident_part(s.byte_at(j)) {
             j = j + 1;
         }
-        let text = s.slice(i, j);
+        let text = sqlitew_byte_slice(&s, i, j);
         return SqliteWSqlTok {
             ok: true, text: text.slice(0, text.len()),
             upper: sqlitew_sql_upper(&text), next: j,
@@ -2319,14 +2365,14 @@ fn sqlitew_sql_split_top(s: &String, start: Int,
             depth = depth - 1;
             i = i + 1;
         } else if b == 44 && depth == 0 {
-            out.push(s.slice(seg_start, i));
+            out.push(sqlitew_byte_slice(&s, seg_start, i));
             seg_start = i + 1;
             i = i + 1;
         } else {
             i = i + 1;
         }
     }
-    out.push(s.slice(seg_start, end));
+    out.push(sqlitew_byte_slice(&s, seg_start, end));
     return out;
 }
 fn sqlitew_sql_trim(s: &String) -> String {
@@ -2338,7 +2384,7 @@ fn sqlitew_sql_trim(s: &String) -> String {
     while end > start && sqlitew_is_space(s.byte_at(end - 1)) {
         end = end - 1;
     }
-    return s.slice(start, end);
+    return sqlitew_byte_slice(&s, start, end);
 }
 
 struct SqliteWParsedIndexCols {
@@ -2365,7 +2411,7 @@ fn sqlitew_strip_index_modifiers(seg: &String,
         && sqlitew_sql_matching_paren(&text, 0)
             == text.len() - 1 {
         text = sqlitew_sql_trim(
-            &text.slice(1, text.len() - 1));
+            &sqlitew_byte_slice(&text, 1, text.len() - 1));
         if text.len() == 0 {
             unwrapping = false;
         }
@@ -2411,7 +2457,7 @@ fn sqlitew_strip_index_modifiers(seg: &String,
             }
         }
         if last_start <= 0
-            || sqlitew_sql_trim(&text.slice(
+            || sqlitew_sql_trim(&sqlitew_byte_slice(&text, 
                 last_end, text.len())).len() > 0 {
             break;
         }
@@ -2434,16 +2480,16 @@ fn sqlitew_strip_index_modifiers(seg: &String,
             break;
         }
         let last_word = sqlitew_sql_upper(
-            &text.slice(last_start, last_end));
+            &sqlitew_byte_slice(&text, last_start, last_end));
         var prev_word = "";
         if prev_start >= 0 {
             prev_word = sqlitew_sql_upper(
-                &text.slice(prev_start, prev_end));
+                &sqlitew_byte_slice(&text, prev_start, prev_end));
         }
         if last_word == "ASC" || last_word == "DESC" {
             col.desc = last_word == "DESC";
             text = sqlitew_sql_trim(
-                &text.slice(0, last_start));
+                &sqlitew_byte_slice(&text, 0, last_start));
             stripping = true;
         } else if (last_word == "FIRST"
                 || last_word == "LAST")
@@ -2452,13 +2498,13 @@ fn sqlitew_strip_index_modifiers(seg: &String,
                 1
             } else { 0 };
             text = sqlitew_sql_trim(
-                &text.slice(0, prev_start));
+                &sqlitew_byte_slice(&text, 0, prev_start));
             stripping = true;
         } else if prev_word == "COLLATE" {
             col.collate = last_word.slice(
                 0, last_word.len());
             text = sqlitew_sql_trim(
-                &text.slice(0, prev_start));
+                &sqlitew_byte_slice(&text, 0, prev_start));
             stripping = true;
         }
     }
@@ -2587,7 +2633,7 @@ fn sqlitew_parse_default(s: &String, from: Int) -> SqliteWParsedDefault {
         }
         out.ok = true;
         out.next = close + 1;
-        out.expr = s.slice(pos, close + 1);
+        out.expr = sqlitew_byte_slice(&s, pos, close + 1);
         return sqlitew_copy_parsed_default(&out);
     }
     if b == 39 {
@@ -2671,7 +2717,7 @@ fn sqlitew_parse_default(s: &String, from: Int) -> SqliteWParsedDefault {
             return sqlitew_copy_parsed_default(&out);
         }
         let parsed = sqlitew_parse_number_text(
-            &s.slice(pos, j));
+            &sqlitew_byte_slice(&s, pos, j));
         if !parsed.ok {
             return sqlitew_copy_parsed_default(&out);
         }
@@ -2776,7 +2822,7 @@ fn sqlitew_parse_references(s: &String, from: Int)
             out.error = "unbalanced REFERENCES column list";
             return sqlitew_copy_parsed_references(&out);
         }
-        let inner = s.slice(pos + 1, close);
+        let inner = sqlitew_byte_slice(&s, pos + 1, close);
         let parts = sqlitew_sql_split_top(
             &inner, 0, inner.len());
         var i = 0;
@@ -2947,7 +2993,7 @@ fn sqlitew_parse_column_def(seg: &String) -> SqliteWParsedColumn {
     }
     if type_end > type_start {
         col.decl_type = sqlitew_sql_trim(
-            &seg.slice(type_start, type_end));
+            &sqlitew_byte_slice(&seg, type_start, type_end));
     }
     // Constraints.
     var done = false;
@@ -3026,7 +3072,7 @@ fn sqlitew_parse_column_def(seg: &String) -> SqliteWParsedColumn {
                     name: constraint_name.slice(
                         0, constraint_name.len()),
                     expr: sqlitew_sql_trim(
-                        &seg.slice(p + 1, close))
+                        &sqlitew_byte_slice(&seg, p + 1, close))
                 });
                 pos = sqlitew_skip_on_conflict(seg, close + 1);
             } else if word == "DEFAULT" {
@@ -3088,7 +3134,7 @@ fn sqlitew_parse_column_def(seg: &String) -> SqliteWParsedColumn {
                     return sqlitew_copy_parsed_column(&out);
                 }
                 col.generated_expr = sqlitew_sql_trim(
-                    &seg.slice(p + 1, close));
+                    &sqlitew_byte_slice(&seg, p + 1, close));
                 p = close + 1;
                 let kind = sqlitew_sql_peek_word(seg, p);
                 if kind == "STORED" {
@@ -3168,7 +3214,7 @@ fn sqlitew_parse_table_constraint(
             return sqlitew_copy_parsed_table_constraint(&out);
         }
         let parsed = sqlitew_parse_index_cols(
-            &seg.slice(p + 1, close));
+            &sqlitew_byte_slice(&seg, p + 1, close));
         if !parsed.ok {
             out.error = "bad constraint column list";
             return sqlitew_copy_parsed_table_constraint(&out);
@@ -3194,7 +3240,7 @@ fn sqlitew_parse_table_constraint(
         out.check = SqliteWCheck {
             name: constraint_name.slice(
                 0, constraint_name.len()),
-            expr: sqlitew_sql_trim(&seg.slice(q + 1, close))
+            expr: sqlitew_sql_trim(&sqlitew_byte_slice(&seg, q + 1, close))
         };
         out.ok = true;
         return sqlitew_copy_parsed_table_constraint(&out);
@@ -3216,7 +3262,7 @@ fn sqlitew_parse_table_constraint(
             out.error = "unbalanced FOREIGN KEY";
             return sqlitew_copy_parsed_table_constraint(&out);
         }
-        let inner = seg.slice(q + 1, close);
+        let inner = sqlitew_byte_slice(&seg, q + 1, close);
         let parts = sqlitew_sql_split_top(
             &inner, 0, inner.len());
         var child_cols: List<String> = [];
@@ -3777,14 +3823,14 @@ fn sqlitew_parse_create_index(sql: &String, root_page: Int)
         return sqlitew_copy_index(&index);
     }
     let parsed = sqlitew_parse_index_cols(
-        &sql.slice(pos + 1, close));
+        &sqlitew_byte_slice(&sql, pos + 1, close));
     index.columns = sqlitew_copy_index_cols_list(&parsed.columns);
     index.expression = parsed.expression || !parsed.ok;
     let tail = sqlitew_sql_skip_ws(sql, close + 1);
     if tail < sql.len() {
         if sqlitew_sql_peek_word(sql, tail) == "WHERE" {
             index.partial = true;
-            index.partial_expr = sqlitew_sql_trim(&sql.slice(
+            index.partial_expr = sqlitew_sql_trim(&sqlitew_byte_slice(&sql, 
                 sqlitew_sql_read_ident(sql, tail).next,
                 sql.len()));
             if index.partial_expr.len() == 0 {
@@ -4059,7 +4105,7 @@ fn sqlitew_set_page(db: &mut SqliteWDb, pgno: Int,
         }
         if !recorded {
             db.undo_page_numbers.push(pgno);
-            db.undo_images.push(db.pages[pgno - 1].slice(
+            db.undo_images.push(sqlitew_byte_slice(&db.pages[pgno - 1], 
                 0, db.pages[pgno - 1].len()));
         }
     }
@@ -4161,7 +4207,7 @@ fn sqlitew_render_header(db: &mut SqliteWDb) -> Unit {
     // not SQLite, so it does not claim a SQLite version.
     header += sqlitew_u32be_bytes(1000000);
     let page1 = db.pages[0].slice(0, db.pages[0].len());
-    let rendered = header + page1.slice(100, page1.len());
+    let rendered = header + sqlitew_byte_slice(&page1, 100, page1.len());
     sqlitew_set_page(db, 1, &rendered);
 }
 fn sqlitew_serialize(db: &mut SqliteWDb) -> String {
@@ -4195,7 +4241,7 @@ fn sqlitew_dir_of(path: &String) -> String {
     if last == 0 {
         return "/";
     }
-    return path.slice(0, last);
+    return sqlitew_byte_slice(&path, 0, last);
 }
 fn sqlitew_sync_dir_of(path: &String) -> Bool {
     let dir = sqlitew_dir_of(path);
@@ -4283,7 +4329,7 @@ fn sqlitew_write_rollback_journal(db: &mut SqliteWDb) -> Bool {
     var i = 0;
     while i < changed.len() {
         let page = changed[i];
-        let data = db.committed_pages[page - 1].slice(
+        let data = sqlitew_byte_slice(&db.committed_pages[page - 1], 
             0, db.committed_pages[page - 1].len());
         pieces.push(sqlitew_u32be_bytes(page));
         pieces.push(data.slice(0, data.len()));
@@ -4374,7 +4420,7 @@ fn sqlitew_recover_journal_unlocked(path: &String) -> Bool {
     var valid = true;
     while i < page_count && valid {
         let at = sector_size + i * record_size;
-        let data = journal.slice(at + 4, at + 4 + page_size);
+        let data = sqlitew_byte_slice(&journal, at + 4, at + 4 + page_size);
         let stored = sqlite_u32be(&journal, at + 4 + page_size);
         if sqlitew_journal_checksum(&data, nonce) != stored {
             valid = false;
@@ -4399,7 +4445,7 @@ fn sqlitew_recover_journal_unlocked(path: &String) -> Bool {
     while p < initial_size {
         let start = p * page_size;
         if start + page_size <= current.len() {
-            pages.push(current.slice(start, start + page_size));
+            pages.push(sqlitew_byte_slice(&current, start, start + page_size));
         } else {
             pages.push(sqlitew_zeros(page_size));
         }
@@ -4410,7 +4456,7 @@ fn sqlitew_recover_journal_unlocked(path: &String) -> Bool {
         let at = sector_size + i * record_size;
         let pgno = sqlite_u32be(&journal, at);
         if pgno >= 1 && pgno <= initial_size {
-            pages[pgno - 1] = journal.slice(
+            pages[pgno - 1] = sqlitew_byte_slice(&journal, 
                 at + 4, at + 4 + page_size);
         }
         i = i + 1;
@@ -4500,10 +4546,10 @@ fn sqlitew_pwrite_changed_pages(db: &mut SqliteWDb,
         if end > image.len() {
             end = image.len();
         }
-        let page = image.slice(at, end);
+        let page = sqlitew_byte_slice(&image, at, end);
         var same = false;
         if end <= base.len()
-                && base.slice(at, end) == page {
+                && sqlitew_byte_slice(&base, at, end) == page {
             same = true;
         }
         if !same {
@@ -5453,7 +5499,7 @@ fn sqlitew_live_checkpoint_copy(db: &mut SqliteWDb,
                 }
                 image = sqlitew_splice(&image,
                     (pgno - 1) * db.page_size,
-                    &wal.slice(at + 24, at + frame_size));
+                    &sqlitew_byte_slice(&wal, at + 24, at + frame_size));
             }
             if commit_pages > 0 {
                 db_pages = commit_pages;
@@ -5465,7 +5511,7 @@ fn sqlitew_live_checkpoint_copy(db: &mut SqliteWDb,
             if image.len() < want {
                 image += sqlitew_zeros(want - image.len());
             } else if image.len() > want {
-                image = image.slice(0, want);
+                image = sqlitew_byte_slice(&image, 0, want);
             }
         }
         let main_fd = io_open_rw(&db.path, true);
@@ -5626,7 +5672,7 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
         };
         if wal.len() != db.wal_valid_bytes {
             if !write_file(&wal_path,
-                    &wal.slice(0, db.wal_valid_bytes)) {
+                    &sqlitew_byte_slice(&wal, 0, db.wal_valid_bytes)) {
                 db.change_counter = (db.change_counter - 1)
                     & 4294967295;
                 sqlitew_render_header(db);
@@ -5648,7 +5694,7 @@ fn sqlitew_persist_wal(db: &mut SqliteWDb) -> Bool {
         frame_head += sqlitew_u32be_bytes(commit_pages);
         frame_head += sqlitew_u32be_bytes(db.wal_salt1);
         frame_head += sqlitew_u32be_bytes(db.wal_salt2);
-        let page_data = db.pages[page - 1].slice(
+        let page_data = sqlitew_byte_slice(&db.pages[page - 1], 
             0, db.pages[page - 1].len());
         var ck = sqlite_wal_checksum(&frame_head, 0, 8,
             db.wal_big_endian, s1, s2);
@@ -6683,7 +6729,7 @@ fn sqlitew_open_busy(path: &String,
     db.pages = [];
     var p = 0;
     while p < page_total {
-        db.pages.push(content.slice(
+        db.pages.push(sqlitew_byte_slice(&content, 
             p * header.page_size, (p + 1) * header.page_size));
         p = p + 1;
     }
@@ -7348,7 +7394,7 @@ fn sqlitew_freelist_pages(db: &mut SqliteWDb) -> List<Int> {
             return [];
         }
         out.push(trunk);
-        let trunk_page = db.pages[trunk - 1].slice(
+        let trunk_page = sqlitew_byte_slice(&db.pages[trunk - 1], 
             0, db.pages[trunk - 1].len());
         let leaf_count = sqlite_u32be(&trunk_page, 4);
         if 8 + leaf_count * 4 > sqlitew_usable(db) {
@@ -7677,7 +7723,7 @@ fn sqlitew_incremental_vacuum(db: &mut SqliteWDb,
             }
             i = i + 1;
         }
-        let content = db.pages[last - 1].slice(
+        let content = sqlitew_byte_slice(&db.pages[last - 1], 
             0, db.pages[last - 1].len());
         let page_type = map.types[last];
         let parent = map.parents[last];
@@ -7726,7 +7772,7 @@ fn sqlitew_alloc_page(db: &mut SqliteWDb) -> Int {
             sqlitew_fail(db, &"freelist trunk page out of range");
             return 0;
         }
-        let trunk_page = db.pages[trunk - 1].slice(
+        let trunk_page = sqlitew_byte_slice(&db.pages[trunk - 1], 
             0, db.pages[trunk - 1].len());
         let leaf_count = sqlite_u32be(&trunk_page, 4);
         if leaf_count > 0 {
@@ -7787,7 +7833,7 @@ fn sqlitew_free_page(db: &mut SqliteWDb, pgno: Int) -> Bool {
         db.freelist_trunk = pgno;
     } else {
         let trunk = db.freelist_trunk;
-        let trunk_page = db.pages[trunk - 1].slice(
+        let trunk_page = sqlitew_byte_slice(&db.pages[trunk - 1], 
             0, db.pages[trunk - 1].len());
         let leaf_count = sqlite_u32be(&trunk_page, 4);
         var updated = sqlitew_splice(&trunk_page,
@@ -7930,7 +7976,7 @@ fn sqlitew_read_overflow(db: &SqliteWDb, first: Int,
         if take > remaining {
             take = remaining;
         }
-        payload += content.slice(4, 4 + take);
+        payload += sqlitew_byte_slice(&content, 4, 4 + take);
         remaining = remaining - take;
         page = next_page;
         if remaining > 0 && page == 0 {
@@ -8044,7 +8090,7 @@ fn sqlitew_parse_page_ex(db: &SqliteWDb, pgno: Int,
                 cell_end = cell_end + 4;
             }
             if decode || keep_payload {
-                var payload = page.slice(pos, pos + local);
+                var payload = sqlitew_byte_slice(&page, pos, pos + local);
                 if spills {
                     payload = sqlitew_read_overflow(
                         db, cell.overflow_page, &payload, total);
@@ -8071,11 +8117,11 @@ fn sqlitew_parse_page_ex(db: &SqliteWDb, pgno: Int,
             }
             if keep_encoded {
                 if page_type == 13 || page_type == 10 {
-                    cell.encoded = page.slice(at, cell_end);
+                    cell.encoded = sqlitew_byte_slice(&page, at, cell_end);
                 } else {
                     // Index interior: encoded keeps the leaf
                     // form (child pointer stored separately).
-                    cell.encoded = page.slice(at + 4, cell_end);
+                    cell.encoded = sqlitew_byte_slice(&page, at + 4, cell_end);
                 }
             }
             if page_type != 13 && cell.values.len() > 0 {
@@ -8134,7 +8180,7 @@ fn sqlitew_build_page(db: &SqliteWDb, pgno: Int, page_type: Int,
     let content_start = usable - total;
     var pieces: List<String> = [];
     if pgno == 1 && db.pages.len() >= 1 {
-        pieces.push(db.pages[0].slice(0, 100));
+        pieces.push(sqlitew_byte_slice(&db.pages[0], 0, 100));
     }
     var header = byte_string(page_type)
         + sqlitew_u16be_bytes(0)
@@ -8175,7 +8221,7 @@ fn sqlitew_build_page(db: &SqliteWDb, pgno: Int, page_type: Int,
     }
     if db.reserved > 0 {
         if pgno >= 1 && pgno <= db.pages.len() {
-            pieces.push(db.pages[pgno - 1].slice(
+            pieces.push(sqlitew_byte_slice(&db.pages[pgno - 1], 
                 usable, db.page_size));
         } else {
             pieces.push(sqlitew_zeros(db.reserved));
@@ -8227,7 +8273,7 @@ fn sqlitew_alloc_overflow(db: &mut SqliteWDb,
             take = payload.len() - at;
         }
         var content = sqlitew_u32be_bytes(next_page)
-            + payload.slice(at, at + take);
+            + sqlitew_byte_slice(&payload, at, at + take);
         if content.len() < db.page_size {
             content += sqlitew_zeros(
                 db.page_size - content.len());
@@ -8260,7 +8306,7 @@ fn sqlitew_build_table_cell(db: &mut SqliteWDb, rowid: Int,
     let local = sqlitew_local_payload(db, payload.len(), true);
     var encoded = sqlitew_varint_bytes(payload.len())
         + sqlitew_varint_bytes(rowid)
-        + payload.slice(0, local);
+        + sqlitew_byte_slice(&payload, 0, local);
     if sqlitew_spills(db, payload.len(), true) {
         let first = sqlitew_alloc_overflow(db, payload, local);
         if first == 0 {
@@ -8300,7 +8346,7 @@ fn sqlitew_build_index_cell_payload(db: &mut SqliteWDb,
     }
     let local = sqlitew_local_payload(db, payload.len(), false);
     var encoded = sqlitew_varint_bytes(payload.len())
-        + payload.slice(0, local);
+        + sqlitew_byte_slice(&payload, 0, local);
     if sqlitew_spills(db, payload.len(), false) {
         let first = sqlitew_alloc_overflow(db, &payload, local);
         if first == 0 {
@@ -10686,7 +10732,7 @@ fn sqlitew_create_table_inner_opts(db: &mut SqliteWDb,
         return sqlitew_fail(db, &"table name is empty");
     }
     if name.len() >= 7
-        && sqlitew_name_eq(&name.slice(0, 7), &"sqlite_") {
+        && sqlitew_name_eq(&sqlitew_byte_slice(&name, 0, 7), &"sqlite_") {
         return sqlitew_fail(db,
             &"table name is reserved for internal use");
     }
@@ -11032,7 +11078,7 @@ fn sqlitew_create_index_inner(db: &mut SqliteWDb, name: &String,
         return sqlitew_fail(db, &"index name is empty");
     }
     if name.len() >= 7
-        && sqlitew_name_eq(&name.slice(0, 7), &"sqlite_") {
+        && sqlitew_name_eq(&sqlitew_byte_slice(&name, 0, 7), &"sqlite_") {
         return sqlitew_fail(db,
             &"index name is reserved for internal use");
     }
@@ -11757,7 +11803,7 @@ fn sqlitew_parse_number_prefix(s: &String)
             j = k;
         }
     }
-    let text = s.slice(i, j);
+    let text = sqlitew_byte_slice(&s, i, j);
     let parsed = sqlitew_parse_number_text(&text);
     if parsed.ok {
         return sqlitew_copy_parsed_number(&parsed);
@@ -11924,7 +11970,7 @@ fn sqlitew_expr_eat(p: &mut SqliteWExprParser,
                     text: &String) -> Bool {
     sqlitew_expr_skip_ws(p);
     if p.pos + text.len() <= p.s.len()
-        && &p.s.slice(p.pos, p.pos + text.len()) == text {
+        && &sqlitew_byte_slice(&p.s, p.pos, p.pos + text.len()) == text {
         p.pos = p.pos + text.len();
         return true;
     }
@@ -11956,7 +12002,7 @@ fn sqlitew_eval_expr(expr: &String, ctx: &SqliteWExprCtx)
     if p.pos < p.s.len() {
         return sqlitew_expr_error(
             &("syntax error in expression near: "
-                + p.s.slice(p.pos, p.s.len())));
+                + sqlitew_byte_slice(&p.s, p.pos, p.s.len())));
     }
     return sqlitew_copy_expr_result(&result);
 }
@@ -12134,7 +12180,7 @@ fn sqlitew_parse_view_select(sql: &String)
             out.error = "unbalanced view column list";
             return sqlitew_copy_view_select(&out);
         }
-        let inner = sql.slice(pos + 1, close);
+        let inner = sqlitew_byte_slice(&sql, pos + 1, close);
         let parts = sqlitew_sql_split_top(
             &inner, 0, inner.len());
         var i = 0;
@@ -12157,12 +12203,12 @@ fn sqlitew_parse_view_select(sql: &String)
     }
     pos = sqlitew_sql_read_ident(sql, pos).next;
     out.select_text = sqlitew_sql_trim(
-        &sql.slice(pos, sql.len()));
+        &sqlitew_byte_slice(&sql, pos, sql.len()));
     if out.select_text.len() > 0
             && out.select_text.byte_at(
                 out.select_text.len() - 1) == 59 {
         out.select_text = sqlitew_sql_trim(
-            &out.select_text.slice(
+            &sqlitew_byte_slice(&out.select_text, 
                 0, out.select_text.len() - 1));
     }
     out.ok = true;
@@ -12230,7 +12276,7 @@ fn sqlitew_sql_identifiers(text: &String)
                 j = j + 1;
             }
             if j > i + 1 {
-                out.push(text.slice(i + 1, j));
+                out.push(sqlitew_byte_slice(&text, i + 1, j));
             }
             i = j + 1;
             continue;
@@ -12264,7 +12310,7 @@ fn sqlitew_sql_identifiers(text: &String)
                     break;
                 }
             }
-            out.push(text.slice(i, j));
+            out.push(sqlitew_byte_slice(&text, i, j));
             i = j;
             continue;
         }
@@ -12548,9 +12594,8 @@ fn sqlitew_snapshot_build_filtered(
                 let prefix = "no such table: ";
                 if evaluated.error.len()
                         > prefix.len()
-                        && evaluated.error.slice(
-                            0, prefix.len()) == prefix {
-                    let target = evaluated.error.slice(
+                        && sqlitew_byte_slice(&evaluated.error, 0, prefix.len()) == prefix {
+                    let target = sqlitew_byte_slice(&evaluated.error, 
                         prefix.len(),
                         evaluated.error.len());
                     if sqlitew_name_in(
@@ -12661,7 +12706,7 @@ fn sqlitew_eval_expr_owned(expr: &String,
             return SqliteWEvalOwned {
                 result: sqlitew_expr_error(
                     &("syntax error in expression near: "
-                        + p.s.slice(p.pos, p.s.len()))),
+                        + sqlitew_byte_slice(&p.s, p.pos, p.s.len()))),
                 ctx: sqlitew_copy_expr_ctx(&p.ctx)
             };
         }
@@ -12733,7 +12778,7 @@ fn sqlitew_split_item_alias(item: &String)
         if alias_tok.ok {
             return SqliteWItemParts {
                 expr: sqlitew_sql_trim(
-                    &text.slice(0, as_at)),
+                    &sqlitew_byte_slice(&text, 0, as_at)),
                 alias: alias_tok.text.slice(
                     0, alias_tok.text.len())
             };
@@ -12785,7 +12830,7 @@ fn sqlitew_split_item_alias(item: &String)
         }
     }
     if last_ident_at > 0
-            && sqlitew_sql_trim(&text.slice(
+            && sqlitew_sql_trim(&sqlitew_byte_slice(&text, 
                 last_ident_end, text.len())).len() == 0 {
         let alias_tok = sqlitew_sql_read_ident(
             &text, last_ident_at);
@@ -12818,7 +12863,7 @@ fn sqlitew_split_item_alias(item: &String)
         // The token before the alias must not be an
         // operator or COLLATE (collation name).
         let before = sqlitew_sql_trim(
-            &text.slice(0, last_ident_at));
+            &sqlitew_byte_slice(&text, 0, last_ident_at));
         var before_word = "";
         var scan = 0;
         while scan < before.len() {
@@ -12935,14 +12980,14 @@ fn sqlitew_expr_has_aggregate(expr: &String) -> Bool {
                     let span_end = sqlitew_window_span_end(
                         expr, close);
                     if span_end > close {
-                        let inner = expr.slice(
+                        let inner = sqlitew_byte_slice(&expr, 
                             i, span_end);
                         // Scan arguments and spec only:
                         // drop the function name so a
                         // window aggregate's own name is
                         // not counted.
                         let args_at = after - i;
-                        let rest = inner.slice(
+                        let rest = sqlitew_byte_slice(&inner, 
                             args_at, inner.len());
                         if sqlitew_expr_has_aggregate(
                                 &rest) {
@@ -12955,7 +13000,7 @@ fn sqlitew_expr_has_aggregate(expr: &String) -> Bool {
                             &tok.upper) {
                         if tok.upper == "MIN"
                                 || tok.upper == "MAX" {
-                            let inner = expr.slice(
+                            let inner = sqlitew_byte_slice(&expr, 
                                 after + 1, close);
                             let parts =
                                 sqlitew_sql_split_top(
@@ -13484,7 +13529,7 @@ fn sqlitew_substitute_aggregates(expr: &String,
             i = after + 1;
             continue;
         }
-        let inner = expr.slice(after + 1, close);
+        let inner = sqlitew_byte_slice(&expr, after + 1, close);
         let trimmed = sqlitew_sql_trim(&inner);
         var star = false;
         var distinct = false;
@@ -13495,7 +13540,7 @@ fn sqlitew_substitute_aggregates(expr: &String,
         } else if sqlitew_sql_peek_word(&trimmed, 0)
                 == "DISTINCT" {
             distinct = true;
-            arg_text = sqlitew_sql_trim(&trimmed.slice(
+            arg_text = sqlitew_sql_trim(&sqlitew_byte_slice(&trimmed, 
                 sqlitew_sql_read_ident(&trimmed, 0).next,
                 trimmed.len()));
         }
@@ -13531,10 +13576,10 @@ fn sqlitew_substitute_aggregates(expr: &String,
                 sqlitew_sql_read_ident(
                     &arg_text, order_at).next).next;
             order_text = sqlitew_sql_trim(
-                &arg_text.slice(
+                &sqlitew_byte_slice(&arg_text, 
                     by_end, arg_text.len()));
             arg_text = sqlitew_sql_trim(
-                &arg_text.slice(0, order_at));
+                &sqlitew_byte_slice(&arg_text, 0, order_at));
             if star || arg_text == "*"
                     || order_text.len() == 0 {
                 return SqliteWSubstituted {
@@ -13607,7 +13652,7 @@ fn sqlitew_substitute_aggregates(expr: &String,
                         ctx: sqlitew_copy_expr_ctx(&ctx)
                     };
                 }
-                let filter_inner = expr.slice(
+                let filter_inner = sqlitew_byte_slice(&expr, 
                     filter_at + 1, filter_close);
                 if sqlitew_sql_peek_word(
                         &filter_inner, 0) != "WHERE" {
@@ -13619,7 +13664,7 @@ fn sqlitew_substitute_aggregates(expr: &String,
                     };
                 }
                 filter_expr = sqlitew_sql_trim(
-                    &filter_inner.slice(
+                    &sqlitew_byte_slice(&filter_inner, 
                         sqlitew_sql_read_ident(
                             &filter_inner, 0).next,
                         filter_inner.len()));
@@ -13652,7 +13697,7 @@ fn sqlitew_substitute_aggregates(expr: &String,
                 ctx: sqlitew_copy_expr_ctx(&ctx)
             };
         }
-        pieces.push(expr.slice(seg_start, i));
+        pieces.push(sqlitew_byte_slice(&expr, seg_start, i));
         pieces.push("__yev_agg_"
             + to_string(agg_values.len()));
         agg_values.push(sqlitew_copy_value(
@@ -13660,7 +13705,7 @@ fn sqlitew_substitute_aggregates(expr: &String,
         i = span_end;
         seg_start = span_end;
     }
-    pieces.push(expr.slice(seg_start, expr.len()));
+    pieces.push(sqlitew_byte_slice(&expr, seg_start, expr.len()));
     return SqliteWSubstituted {
         ok: true, error: "",
         text: sqlitew_join_pieces(pieces),
@@ -14018,7 +14063,7 @@ fn sqlitew_parse_frame_bound(text: &String, pos: Int,
         return sqlitew_copy_frame_bound(&out);
     }
     let expr = sqlitew_sql_trim(
-        &text.slice(start, found));
+        &sqlitew_byte_slice(&text, start, found));
     if expr.len() == 0 {
         out.error = "unsupported frame specification";
         return sqlitew_copy_frame_bound(&out);
@@ -14118,7 +14163,7 @@ fn sqlitew_parse_window_spec(spec_text: &String,
         if part_end < 0 {
             part_end = text.len();
         }
-        let part_text = text.slice(by_at, part_end);
+        let part_text = sqlitew_byte_slice(&text, by_at, part_end);
         let parts = sqlitew_sql_split_top(
             &part_text, 0, part_text.len());
         var pi = 0;
@@ -14153,7 +14198,7 @@ fn sqlitew_parse_window_spec(spec_text: &String,
             order_end = text.len();
         }
         out.order_text = sqlitew_sql_trim(
-            &text.slice(by_at, order_end));
+            &sqlitew_byte_slice(&text, by_at, order_end));
         if out.order_text.len() == 0 {
             return sqlitew_window_spec_error(
                 &"empty ORDER BY in window specification");
@@ -14268,7 +14313,7 @@ fn sqlitew_parse_window_spec(spec_text: &String,
             }
         }
     }
-    if sqlitew_sql_trim(&text.slice(pos, text.len()))
+    if sqlitew_sql_trim(&sqlitew_byte_slice(&text, pos, text.len()))
             .len() > 0 {
         let junk = sqlitew_sql_peek_word(&text, pos);
         if junk.len() > 0 {
@@ -14386,7 +14431,7 @@ fn sqlitew_extract_windows(expr: &String,
                         + "()"));
             }
             if sqlitew_is_aggregate_name(&tok.upper) {
-                let inner = expr.slice(
+                let inner = sqlitew_byte_slice(&expr, 
                     after + 1, close);
                 let nested = sqlitew_expr_window_name(
                     &inner);
@@ -14409,7 +14454,7 @@ fn sqlitew_extract_windows(expr: &String,
             return sqlitew_window_extract_error(
                 &("no such function: " + tok.text));
         }
-        let inner = expr.slice(after + 1, close);
+        let inner = sqlitew_byte_slice(&expr, after + 1, close);
         let trimmed = sqlitew_sql_trim(&inner);
         var call = sqlitew_window_call_empty();
         call.name = tok.upper.slice(0, tok.upper.len());
@@ -14517,7 +14562,7 @@ fn sqlitew_extract_windows(expr: &String,
                 return sqlitew_window_extract_error(
                     &"unbalanced FILTER clause");
             }
-            let filter_inner = expr.slice(
+            let filter_inner = sqlitew_byte_slice(&expr, 
                 filter_at + 1, filter_close);
             if sqlitew_sql_peek_word(&filter_inner, 0)
                     != "WHERE" {
@@ -14525,7 +14570,7 @@ fn sqlitew_extract_windows(expr: &String,
                     &"expected WHERE in FILTER clause");
             }
             call.filter_expr = sqlitew_sql_trim(
-                &filter_inner.slice(
+                &sqlitew_byte_slice(&filter_inner, 
                     sqlitew_sql_read_ident(
                         &filter_inner, 0).next,
                     filter_inner.len()));
@@ -14540,7 +14585,7 @@ fn sqlitew_extract_windows(expr: &String,
         if pos < expr.len() && expr.byte_at(pos) == 40 {
             let spec_close = sqlitew_sql_matching_paren(
                 expr, pos);
-            let spec_text = expr.slice(
+            let spec_text = sqlitew_byte_slice(&expr, 
                 pos + 1, spec_close);
             spec = sqlitew_parse_window_spec(
                 &spec_text, defs, 0);
@@ -14618,14 +14663,14 @@ fn sqlitew_extract_windows(expr: &String,
                 &("misuse of window function "
                     + nested + "()"));
         }
-        pieces.push(expr.slice(seg_start, i));
+        pieces.push(sqlitew_byte_slice(&expr, seg_start, i));
         pieces.push("__yev_win_"
             + to_string(start_index + calls.len()));
         calls.push(sqlitew_copy_window_call(&call));
         i = span_end;
         seg_start = span_end;
     }
-    pieces.push(expr.slice(seg_start, expr.len()));
+    pieces.push(sqlitew_byte_slice(&expr, seg_start, expr.len()));
     return SqliteWWindowExtract {
         ok: true, error: "",
         text: sqlitew_join_pieces(pieces),
@@ -15617,7 +15662,7 @@ fn sqlitew_parse_window_defs(text: &String,
         defs.push(SqliteWWindowDef {
             name: name_tok.text.slice(
                 0, name_tok.text.len()),
-            spec: text.slice(pos + 1, close)
+            spec: sqlitew_byte_slice(&text, pos + 1, close)
         });
         pos = sqlitew_sql_skip_ws(text, close + 1);
         if pos < text.len() && text.byte_at(pos) == 44 {
@@ -15626,7 +15671,7 @@ fn sqlitew_parse_window_defs(text: &String,
             more = false;
         }
     }
-    if sqlitew_sql_trim(&text.slice(pos, text.len()))
+    if sqlitew_sql_trim(&sqlitew_byte_slice(&text, pos, text.len()))
             .len() > 0 {
         let junk = sqlitew_sql_peek_word(text, pos);
         if junk.len() > 0 {
@@ -15733,7 +15778,7 @@ fn sqlitew_parse_from_factor(text: &String, from: Int,
             out.col_offset = pos;
             return sqlitew_copy_from_factor(&out);
         }
-        let inner = text.slice(pos + 1, close);
+        let inner = sqlitew_byte_slice(&text, pos + 1, close);
         var inner_ctx = sqlitew_copy_expr_ctx(ctx);
         inner_ctx.subquery_depth = ctx.subquery_depth + 1;
         let evaluated = sqlitew_eval_select_text(
@@ -16432,7 +16477,7 @@ fn sqlitew_parse_from_rest(source: SqliteWFromSource,
         } else {
             return sqlitew_from_error(
                 &("syntax error in FROM near: "
-                    + text.slice(pos, text.len())));
+                    + sqlitew_byte_slice(&text, pos, text.len())));
         }
         if sqlitew_sql_peek_word(text, pos)
                 != "JOIN" {
@@ -16514,7 +16559,7 @@ fn sqlitew_parse_from_rest(source: SqliteWFromSource,
             on_end = text.len();
         }
         on_expr = sqlitew_sql_trim(
-            &text.slice(on_start, on_end));
+            &sqlitew_byte_slice(&text, on_start, on_end));
         pos = on_end;
     } else if sqlitew_sql_peek_word(text, pos)
             == "USING" {
@@ -16531,7 +16576,7 @@ fn sqlitew_parse_from_rest(source: SqliteWFromSource,
             return sqlitew_from_error(
                 &"unbalanced USING");
         }
-        let inner = text.slice(pos + 1, close);
+        let inner = sqlitew_byte_slice(&text, pos + 1, close);
         let parts = sqlitew_sql_split_top(
             &inner, 0, inner.len());
         var pi = 0;
@@ -16612,7 +16657,7 @@ fn sqlitew_item_col_name(expr: &String,
             }
         }
         if plain
-                && sqlitew_sql_trim(&text.slice(
+                && sqlitew_sql_trim(&sqlitew_byte_slice(&text, 
                     pos, text.len())).len() == 0 {
             return name;
         }
@@ -16699,7 +16744,7 @@ fn sqlitew_eval_select_core(text: &String,
     if window_at >= 0 && window_at < items_end {
         items_end = window_at;
     }
-    let items_text = text.slice(pos, items_end);
+    let items_text = sqlitew_byte_slice(&text, pos, items_end);
     // FROM source.
     var source = SqliteWFromSource {
         ok: true, error: "",
@@ -16724,7 +16769,7 @@ fn sqlitew_eval_select_core(text: &String,
         if window_at > from_at && window_at < from_end {
             from_end = window_at;
         }
-        let from_text = text.slice(
+        let from_text = sqlitew_byte_slice(&text, 
             sqlitew_sql_read_ident(text, from_at).next,
             from_end);
         source = sqlitew_parse_from(&from_text, ctx);
@@ -16769,10 +16814,10 @@ fn sqlitew_eval_select_core(text: &String,
                 ci = ci + 1;
             }
         } else if item.len() > 2
-                && &item.slice(item.len() - 2,
+                && &sqlitew_byte_slice(&item, item.len() - 2,
                     item.len()) == &".*" {
             let qualifier = sqlitew_sql_trim(
-                &item.slice(0, item.len() - 2));
+                &sqlitew_byte_slice(&item, 0, item.len() - 2));
             var found_factor = false;
             var fi = 0;
             while fi < source.factors.len() {
@@ -16788,9 +16833,9 @@ fn sqlitew_eval_select_core(text: &String,
                                 .factors[fi].col_offset
                                 + ci));
                         item_aliases.push("");
-                        col_names.push(source
+                        col_names.push(sqlitew_byte_slice(&source
                             .factors[fi].table
-                            .columns[ci].name.slice(
+                            .columns[ci].name, 
                                 0, source.factors[fi]
                                     .table.columns[ci]
                                     .name.len()));
@@ -16879,7 +16924,7 @@ fn sqlitew_eval_select_core(text: &String,
         if window_at > where_at && window_at < where_end {
             where_end = window_at;
         }
-        where_expr = sqlitew_sql_trim(&text.slice(
+        where_expr = sqlitew_sql_trim(&sqlitew_byte_slice(&text, 
             sqlitew_sql_read_ident(text, where_at).next,
             where_end));
     }
@@ -16946,7 +16991,7 @@ fn sqlitew_eval_select_core(text: &String,
         let by_at = sqlitew_sql_read_ident(
             text, sqlitew_sql_read_ident(
                 text, group_at).next).next;
-        let group_text = text.slice(by_at, group_end);
+        let group_text = sqlitew_byte_slice(&text, by_at, group_end);
         let parts = sqlitew_sql_split_top(
             &group_text, 0, group_text.len());
         var pi = 0;
@@ -16956,7 +17001,7 @@ fn sqlitew_eval_select_core(text: &String,
             let ordinal = sqlitew_parse_ordinal(&expr);
             if ordinal >= 1
                     && ordinal <= item_exprs.len() {
-                expr = item_exprs[ordinal - 1].slice(
+                expr = sqlitew_byte_slice(&item_exprs[ordinal - 1], 
                     0, item_exprs[ordinal - 1].len());
             } else {
                 var ai = 0;
@@ -16982,7 +17027,7 @@ fn sqlitew_eval_select_core(text: &String,
                 && window_at < having_end {
             having_end = window_at;
         }
-        having_expr = sqlitew_sql_trim(&text.slice(
+        having_expr = sqlitew_sql_trim(&sqlitew_byte_slice(&text, 
             sqlitew_sql_read_ident(text, having_at).next,
             having_end));
     }
@@ -17589,7 +17634,7 @@ fn sqlitew_extremal_row(item_exprs: &List<String>,
                         sqlitew_sql_matching_paren(
                             expr, after);
                     if close > after {
-                        let inner = expr.slice(
+                        let inner = sqlitew_byte_slice(&expr, 
                             after + 1, close);
                         let parts =
                             sqlitew_sql_split_top(
@@ -17771,24 +17816,24 @@ fn sqlitew_parse_order_items(text: &String)
             if sqlitew_ends_with(&upper, &"NULLS FIRST") {
                 nulls_first = true;
                 has_nulls = true;
-                expr = sqlitew_sql_trim(&expr.slice(
+                expr = sqlitew_sql_trim(&sqlitew_byte_slice(&expr, 
                     0, expr.len() - 11));
                 stripping = true;
             } else if sqlitew_ends_with(
                     &upper, &"NULLS LAST") {
                 nulls_first = false;
                 has_nulls = true;
-                expr = sqlitew_sql_trim(&expr.slice(
+                expr = sqlitew_sql_trim(&sqlitew_byte_slice(&expr, 
                     0, expr.len() - 10));
                 stripping = true;
             } else if sqlitew_ends_with(&upper, &" DESC") {
                 desc = true;
-                expr = sqlitew_sql_trim(&expr.slice(
+                expr = sqlitew_sql_trim(&sqlitew_byte_slice(&expr, 
                     0, expr.len() - 5));
                 stripping = true;
             } else if sqlitew_ends_with(&upper, &" ASC") {
                 desc = false;
-                expr = sqlitew_sql_trim(&expr.slice(
+                expr = sqlitew_sql_trim(&sqlitew_byte_slice(&expr, 
                     0, expr.len() - 4));
                 stripping = true;
             }
@@ -17809,7 +17854,7 @@ fn sqlitew_ends_with(text: &String,
     if text.len() < suffix.len() {
         return false;
     }
-    return &text.slice(text.len() - suffix.len(),
+    return &sqlitew_byte_slice(&text, text.len() - suffix.len(),
         text.len()) == suffix;
 }
 // Apply ORDER BY / LIMIT text to a core result.
@@ -18016,12 +18061,12 @@ fn sqlitew_apply_order_limit(core: SqliteWCoreResult,
                 &limit_expr, 0, &offset_words);
             if offset_at >= 0 {
                 offset_expr = sqlitew_sql_trim(
-                    &limit_expr.slice(
+                    &sqlitew_byte_slice(&limit_expr, 
                         sqlitew_sql_read_ident(
                             &limit_expr, offset_at).next,
                         limit_expr.len()));
                 limit_expr = sqlitew_sql_trim(
-                    &limit_expr.slice(0, offset_at));
+                    &sqlitew_byte_slice(&limit_expr, 0, offset_at));
             }
         }
         var limit_ctx = sqlitew_copy_expr_ctx(ctx);
@@ -18109,16 +18154,16 @@ fn sqlitew_split_order_limit(text: &String)
             text, sqlitew_sql_read_ident(
                 text, order_at).next).next;
         order_text = sqlitew_sql_trim(
-            &text.slice(by_at, order_end));
+            &sqlitew_byte_slice(&text, by_at, order_end));
     }
     var limit_text = "";
     if limit_at >= 0 {
-        limit_text = sqlitew_sql_trim(&text.slice(
+        limit_text = sqlitew_sql_trim(&sqlitew_byte_slice(&text, 
             sqlitew_sql_read_ident(text, limit_at).next,
             text.len()));
     }
     var out: List<String> = [];
-    out.push(sqlitew_sql_trim(&text.slice(0, core_end)));
+    out.push(sqlitew_sql_trim(&sqlitew_byte_slice(&text, 0, core_end)));
     out.push(order_text);
     out.push(limit_text);
     return out;
@@ -18233,7 +18278,7 @@ fn sqlitew_eval_values(text: &String,
             return sqlitew_select_error(
                 &"unbalanced VALUES row");
         }
-        let inner = text.slice(pos + 1, close);
+        let inner = sqlitew_byte_slice(&text, pos + 1, close);
         let parts = sqlitew_sql_split_top(
             &inner, 0, inner.len());
         if width < 0 {
@@ -18269,10 +18314,10 @@ fn sqlitew_eval_values(text: &String,
         break;
     }
     if sqlitew_sql_trim(
-            &text.slice(pos, text.len())).len() > 0 {
+            &sqlitew_byte_slice(&text, pos, text.len())).len() > 0 {
         return sqlitew_select_error(
             &("syntax error in VALUES near: "
-                + text.slice(pos, text.len())));
+                + sqlitew_byte_slice(&text, pos, text.len())));
     }
     var col_names: List<String> = [];
     var ci = 0;
@@ -18359,7 +18404,7 @@ fn sqlitew_compound_split(text: &String)
             if word == "UNION" || word == "INTERSECT"
                     || word == "EXCEPT" {
                 texts.push(sqlitew_sql_trim(
-                    &text.slice(seg_start, scan)));
+                    &sqlitew_byte_slice(&text, seg_start, scan)));
                 var op = word.slice(0, word.len());
                 scan = sqlitew_sql_read_ident(
                     text, scan).next;
@@ -18381,7 +18426,7 @@ fn sqlitew_compound_split(text: &String)
         }
     }
     texts.push(sqlitew_sql_trim(
-        &text.slice(seg_start, text.len())));
+        &sqlitew_byte_slice(&text, seg_start, text.len())));
     return SqliteWCompoundParts {
         texts: texts, ops: ops
     };
@@ -18639,7 +18684,7 @@ fn sqlitew_eval_select_text(text: &String,
         if items_end < 0 {
             items_end = trimmed.len();
         }
-        let items_text = trimmed.slice(pos, items_end);
+        let items_text = sqlitew_byte_slice(&trimmed, pos, items_end);
         let raw_items = sqlitew_sql_split_top(
             &items_text, 0, items_text.len());
         var col_names: List<String> = [];
@@ -18704,7 +18749,7 @@ fn sqlitew_eval_select_text(text: &String,
                     return sqlitew_select_error(
                         &"unbalanced CTE column list");
                 }
-                let inner_cols = trimmed.slice(
+                let inner_cols = sqlitew_byte_slice(&trimmed, 
                     pos + 1, close);
                 let parts = sqlitew_sql_split_top(
                     &inner_cols, 0, inner_cols.len());
@@ -18753,7 +18798,7 @@ fn sqlitew_eval_select_text(text: &String,
                 return sqlitew_select_error(
                     &"unbalanced CTE definition");
             }
-            let cte_text = trimmed.slice(pos + 1, close);
+            let cte_text = sqlitew_byte_slice(&trimmed, pos + 1, close);
             let evaluated = sqlitew_eval_cte_body(
                 &name_tok.text, &cte_cols, &cte_text,
                 &cte_ctx);
@@ -18803,7 +18848,7 @@ fn sqlitew_eval_select_text(text: &String,
                 more = false;
             }
         }
-        let rest = trimmed.slice(pos, trimmed.len());
+        let rest = sqlitew_byte_slice(&trimmed, pos, trimmed.len());
         return sqlitew_eval_select_text(&rest, &cte_ctx);
     }
     // Compound split at top level.
@@ -18834,7 +18879,7 @@ fn sqlitew_eval_select_text(text: &String,
             if word == "UNION" || word == "INTERSECT"
                     || word == "EXCEPT" {
                 core_texts.push(sqlitew_sql_trim(
-                    &trimmed.slice(seg_start, scan)));
+                    &sqlitew_byte_slice(&trimmed, seg_start, scan)));
                 var op = word.slice(0, word.len());
                 scan = sqlitew_sql_read_ident(
                     &trimmed, scan).next;
@@ -18856,7 +18901,7 @@ fn sqlitew_eval_select_text(text: &String,
         }
     }
     core_texts.push(sqlitew_sql_trim(
-        &trimmed.slice(seg_start, trimmed.len())));
+        &sqlitew_byte_slice(&trimmed, seg_start, trimmed.len())));
     // ORDER BY / LIMIT belong to the whole select and
     // sit at the tail of the last core.
     let tail = sqlitew_split_order_limit(
@@ -19051,7 +19096,7 @@ fn sqlitew_parse_subquery(p: &mut SqliteWExprParser)
             end = end + 1;
         }
     }
-    let text = p.s.slice(start, end);
+    let text = sqlitew_byte_slice(&p.s, start, end);
     p.pos = end;
     // Enclosing row becomes an outer row for
     // correlation.
@@ -19829,7 +19874,7 @@ fn sqlitew_resolve_column(ctx: &SqliteWExprCtx,
     // Star-expansion column placeholder.
     if qualifier.len() == 0
             && name.len() > 10
-            && &name.slice(0, 10) == &"__yev_col_" {
+            && &sqlitew_byte_slice(&name, 0, 10) == &"__yev_col_" {
         var col_at = 0;
         var col_ok = true;
         var ci = 10;
@@ -19860,7 +19905,7 @@ fn sqlitew_resolve_column(ctx: &SqliteWExprCtx,
     // substitution (closure batch 15).
     if qualifier.len() == 0
             && name.len() > 10
-            && &name.slice(0, 10) == &"__yev_agg_" {
+            && &sqlitew_byte_slice(&name, 0, 10) == &"__yev_agg_" {
         var agg_at = 0;
         var agg_ok = true;
         var ai = 10;
@@ -19882,7 +19927,7 @@ fn sqlitew_resolve_column(ctx: &SqliteWExprCtx,
     // (closure batch 18).
     if qualifier.len() == 0
             && name.len() > 10
-            && &name.slice(0, 10) == &"__yev_win_" {
+            && &sqlitew_byte_slice(&name, 0, 10) == &"__yev_win_" {
         var win_at = 0;
         var win_ok = true;
         var wi = 10;
@@ -20281,7 +20326,7 @@ fn sqlitew_parse_number_literal(p: &mut SqliteWExprParser)
             }
         }
     }
-    let text = p.s.slice(start, j);
+    let text = sqlitew_byte_slice(&p.s, start, j);
     p.pos = j;
     let parsed = sqlitew_parse_number_text(&text);
     if !parsed.ok {
@@ -20316,7 +20361,7 @@ fn sqlitew_parse_string_literal(p: &mut SqliteWExprParser)
             while j < p.s.len() && p.s.byte_at(j) != 39 {
                 j = j + 1;
             }
-            pieces.push(p.s.slice(start, j));
+            pieces.push(sqlitew_byte_slice(&p.s, start, j));
         }
     }
     if !closed {
@@ -20513,7 +20558,7 @@ fn sqlitew_parse_primary(p: &mut SqliteWExprParser)
     if !tok.ok {
         return sqlitew_expr_error(
             &("syntax error in expression near: "
-                + p.s.slice(p.pos, p.s.len())));
+                + sqlitew_byte_slice(&p.s, p.pos, p.s.len())));
     }
     p.pos = tok.next;
     let word = tok.upper.slice(0, tok.upper.len());
@@ -20684,7 +20729,7 @@ fn sqlitew_utf8_slice_chars(s: &String, start_char: Int,
     if i > s.len() {
         i = s.len();
     }
-    return s.slice(start, i);
+    return sqlitew_byte_slice(&s, start, i);
 }
 fn sqlitew_ascii_case(s: &String, upper: Bool) -> String {
     var pieces: List<String> = [];
@@ -20742,7 +20787,7 @@ fn sqlitew_trim_text(s: &String, chars: &String,
             }
         }
     }
-    return s.slice(start, end);
+    return sqlitew_byte_slice(&s, start, end);
 }
 fn sqlitew_parse_function(p: &mut SqliteWExprParser,
                           name: &String)
@@ -20955,7 +21000,7 @@ fn sqlitew_call_function(name: &String,
         }
         var out = "";
         if is_blob {
-            out = text.slice(start - 1, start - 1 + count);
+            out = sqlitew_byte_slice(&text, start - 1, start - 1 + count);
             return sqlitew_expr_ok(&sqlitew_blob(&out));
         }
         out = sqlitew_utf8_slice_chars(
@@ -21037,8 +21082,8 @@ fn sqlitew_call_function(name: &String,
         var i = 0;
         while i < text.len() {
             let b = text.byte_at(i);
-            pieces.push(digits.slice(b / 16, b / 16 + 1));
-            pieces.push(digits.slice(b % 16, b % 16 + 1));
+            pieces.push(byte_string(digits.byte_at(b / 16)));
+            pieces.push(byte_string(digits.byte_at(b % 16)));
             i = i + 1;
         }
         return sqlitew_expr_ok(
@@ -21088,7 +21133,7 @@ fn sqlitew_call_function(name: &String,
         var at = 0;
         while at < text.len() {
             if at + from.len() <= text.len()
-                && &text.slice(at, at + from.len())
+                && &sqlitew_byte_slice(&text, at, at + from.len())
                     == &from {
                 pieces.push(to.slice(0, to.len()));
                 at = at + from.len();
@@ -21116,12 +21161,12 @@ fn sqlitew_call_function(name: &String,
         }
         var at = 0;
         while at + needle.len() <= text.len() {
-            if &text.slice(at, at + needle.len())
+            if &sqlitew_byte_slice(&text, at, at + needle.len())
                 == &needle {
                 // Character position, not byte position.
                 return sqlitew_expr_ok(&sqlitew_int(
                     sqlitew_utf8_count(
-                        &text.slice(0, at)) + 1));
+                        &sqlitew_byte_slice(&text, 0, at)) + 1));
             }
             at = at + 1;
         }
@@ -23968,9 +24013,9 @@ fn sqlitew_parse_trigger(sql: &String) -> SqliteWTrigger {
         let when_start = sqlitew_sql_read_ident(
             sql, pos).next;
         out.when_expr = sqlitew_sql_trim(
-            &sql.slice(when_start, begin_at));
+            &sqlitew_byte_slice(&sql, when_start, begin_at));
     } else if sqlitew_sql_trim(
-            &sql.slice(pos, begin_at)).len() > 0 {
+            &sqlitew_byte_slice(&sql, pos, begin_at)).len() > 0 {
         out.error = "unexpected text before BEGIN in CREATE TRIGGER";
         return sqlitew_copy_trigger(&out);
     }
@@ -23978,21 +24023,21 @@ fn sqlitew_parse_trigger(sql: &String) -> SqliteWTrigger {
         sql, begin_at).next;
     // Body runs to the final END (optional trailing ;).
     var end_at = sql.len();
-    var tail = sqlitew_sql_trim(&sql.slice(body_start,
+    var tail = sqlitew_sql_trim(&sqlitew_byte_slice(&sql, body_start,
         sql.len()));
     if tail.len() > 0
         && tail.byte_at(tail.len() - 1) == 59 {
         tail = sqlitew_sql_trim(
-            &tail.slice(0, tail.len() - 1));
+            &sqlitew_byte_slice(&tail, 0, tail.len() - 1));
     }
     if tail.len() < 3
-        || sqlitew_sql_upper(&tail.slice(
+        || sqlitew_sql_upper(&sqlitew_byte_slice(&tail, 
             tail.len() - 3, tail.len())) != "END" {
         out.error = "expected END in CREATE TRIGGER";
         return sqlitew_copy_trigger(&out);
     }
     out.body = sqlitew_sql_trim(
-        &tail.slice(0, tail.len() - 3));
+        &sqlitew_byte_slice(&tail, 0, tail.len() - 3));
     out.ok = true;
     out.error = "";
     return sqlitew_copy_trigger(&out);
@@ -24103,7 +24148,7 @@ fn sqlitew_split_statements(body: &String) -> List<String> {
             i = i + 1;
         } else if b == 59 && depth == 0 {
             let stmt = sqlitew_sql_trim(
-                &body.slice(start, i));
+                &sqlitew_byte_slice(&body, start, i));
             if stmt.len() > 0 {
                 out.push(stmt);
             }
@@ -24113,7 +24158,7 @@ fn sqlitew_split_statements(body: &String) -> List<String> {
             i = i + 1;
         }
     }
-    let tail = sqlitew_sql_trim(&body.slice(start,
+    let tail = sqlitew_sql_trim(&sqlitew_byte_slice(&body, start,
         body.len()));
     if tail.len() > 0 {
         out.push(tail);
@@ -24260,7 +24305,7 @@ fn sqlitew_exec_trigger_select(db: &mut SqliteWDb,
         if close < 0 {
             return sqlitew_fail(db, &"unbalanced RAISE");
         }
-        let inner = stmt.slice(pos + 1, close);
+        let inner = sqlitew_byte_slice(&stmt, pos + 1, close);
         let parts = sqlitew_sql_split_top(
             &inner, 0, inner.len());
         if parts.len() == 0 {
@@ -24281,13 +24326,13 @@ fn sqlitew_exec_trigger_select(db: &mut SqliteWDb,
         }
         // Optional WHERE guard.
         var rest = sqlitew_sql_trim(
-            &stmt.slice(close + 1, stmt.len()));
+            &sqlitew_byte_slice(&stmt, close + 1, stmt.len()));
         if rest.len() > 0 {
             if sqlitew_sql_peek_word(&rest, 0) != "WHERE" {
                 return sqlitew_fail(db,
                     &"unexpected text after RAISE");
             }
-            let where_expr = rest.slice(
+            let where_expr = sqlitew_byte_slice(&rest, 
                 sqlitew_sql_read_ident(&rest, 0).next,
                 rest.len());
             let evaluated = sqlitew_eval_expr(
@@ -24538,8 +24583,8 @@ fn sqlitew_trigger_insert_one(db: &mut SqliteWDb,
         if rowid_conflict {
             var col_name = "rowid";
             if table.ipk_index >= 0 {
-                col_name = table
-                    .columns[table.ipk_index].name.slice(
+                col_name = sqlitew_byte_slice(&table
+                    .columns[table.ipk_index].name, 
                         0, table
                             .columns[table.ipk_index]
                             .name.len());
@@ -24820,7 +24865,7 @@ fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
             return sqlitew_fail(db,
                 &"unbalanced column list in trigger INSERT");
         }
-        let inner = stmt.slice(pos + 1, close);
+        let inner = sqlitew_byte_slice(&stmt, pos + 1, close);
         let parts = sqlitew_sql_split_top(
             &inner, 0, inner.len());
         var i = 0;
@@ -24845,10 +24890,10 @@ fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
     if (sqlitew_sql_peek_word(stmt, pos) == "SELECT"
             || sqlitew_sql_peek_word(stmt, pos) == "WITH")
             && sqlitew_select_needs_full(
-                &stmt.slice(pos, stmt.len())) {
+                &sqlitew_byte_slice(&stmt, pos, stmt.len())) {
         let select_end = sqlitew_insert_select_end(
             stmt, pos);
-        let select_text = stmt.slice(pos, select_end);
+        let select_text = sqlitew_byte_slice(&stmt, pos, select_end);
         var select_ctx = sqlitew_copy_expr_ctx(ctx);
         sqlitew_ctx_attach(db, &mut select_ctx,
             &select_text);
@@ -24916,7 +24961,7 @@ fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
         } else if where_at >= 0 {
             exprs_end = where_at;
         }
-        let exprs_text = stmt.slice(pos, exprs_end);
+        let exprs_text = sqlitew_byte_slice(&stmt, pos, exprs_end);
         let exprs = sqlitew_sql_split_top(
             &exprs_text, 0, exprs_text.len());
         var src_table = sqlitew_table_error(&"", &"");
@@ -24986,7 +25031,7 @@ fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
                 }
             }
             where_expr = sqlitew_sql_trim(
-                &stmt.slice(where_start, where_end));
+                &sqlitew_byte_slice(&stmt, where_start, where_end));
             pos = where_end;
         }
         if have_src {
@@ -25082,7 +25127,7 @@ fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
                 return sqlitew_fail(db,
                     &"unbalanced VALUES in trigger INSERT");
             }
-            let inner = stmt.slice(pos + 1, close);
+            let inner = sqlitew_byte_slice(&stmt, pos + 1, close);
             let parts = sqlitew_sql_split_top(
                 &inner, 0, inner.len());
             var values: List<SqliteValue> = [];
@@ -25123,7 +25168,7 @@ fn sqlitew_exec_trigger_insert(db: &mut SqliteWDb,
     var set_exprs: List<String> = [];
     var upsert_where = "";
     let tail = sqlitew_sql_trim(
-        &stmt.slice(pos, stmt.len()));
+        &sqlitew_byte_slice(&stmt, pos, stmt.len()));
     if tail.len() > 0 {
         if sqlitew_sql_peek_word(&tail, 0) != "ON" {
             return sqlitew_fail(db,
@@ -25278,11 +25323,11 @@ fn sqlitew_parse_trigger_set(stmt: &String, from: Int)
         }
     }
     if where_at < stmt.len() {
-        out.where_expr = sqlitew_sql_trim(&stmt.slice(
+        out.where_expr = sqlitew_sql_trim(&sqlitew_byte_slice(&stmt, 
             sqlitew_sql_read_ident(stmt, where_at).next,
             stmt.len()));
     }
-    let set_text = stmt.slice(from, where_at);
+    let set_text = sqlitew_byte_slice(&stmt, from, where_at);
     let parts = sqlitew_sql_split_top(
         &set_text, 0, set_text.len());
     var i = 0;
@@ -25325,7 +25370,7 @@ fn sqlitew_parse_trigger_set(stmt: &String, from: Int)
         out.cols.push(col_tok.text.slice(
             0, col_tok.text.len()));
         out.exprs.push(sqlitew_sql_trim(
-            &part.slice(eq_at + 1, part.len())));
+            &sqlitew_byte_slice(&part, eq_at + 1, part.len())));
         i = i + 1;
     }
     out.ok = true;
@@ -25551,11 +25596,11 @@ fn sqlitew_exec_trigger_delete(db: &mut SqliteWDb,
     }
     var where_expr = "";
     if sqlitew_sql_peek_word(stmt, pos) == "WHERE" {
-        where_expr = sqlitew_sql_trim(&stmt.slice(
+        where_expr = sqlitew_sql_trim(&sqlitew_byte_slice(&stmt, 
             sqlitew_sql_read_ident(stmt, pos).next,
             stmt.len()));
     } else if sqlitew_sql_trim(
-            &stmt.slice(pos, stmt.len())).len() > 0 {
+            &sqlitew_byte_slice(&stmt, pos, stmt.len())).len() > 0 {
         return sqlitew_fail(db,
             &"unsupported trailing clause in trigger DELETE");
     }
@@ -26314,7 +26359,7 @@ fn sqlitew_parse_view(sql: &String) -> SqliteWView {
             out.error = "unbalanced view column list";
             return sqlitew_copy_view(&out);
         }
-        let inner = sql.slice(pos + 1, close);
+        let inner = sqlitew_byte_slice(&sql, pos + 1, close);
         let parts = sqlitew_sql_split_top(
             &inner, 0, inner.len());
         var i = 0;
@@ -26365,7 +26410,7 @@ fn sqlitew_parse_view(sql: &String) -> SqliteWView {
             out.error = "unbalanced view VALUES body";
             return sqlitew_copy_view(&out);
         }
-        let inner = sql.slice(pos + 1, close);
+        let inner = sqlitew_byte_slice(&sql, pos + 1, close);
         let terms = sqlitew_sql_split_top(
             &inner, 0, inner.len());
         if explicit_cols.len() > 0
@@ -26428,7 +26473,7 @@ fn sqlitew_parse_view(sql: &String) -> SqliteWView {
             >= 0 {
         force_complex = true;
     }
-    let select_text = sql.slice(pos, select_end);
+    let select_text = sqlitew_byte_slice(&sql, pos, select_end);
     let items = sqlitew_sql_split_top(
         &select_text, 0, select_text.len());
     var i = 0;
@@ -26458,10 +26503,10 @@ fn sqlitew_parse_view(sql: &String) -> SqliteWView {
             let alias_tok = sqlitew_sql_read_ident(
                 &item, as_at + 2);
             if alias_tok.ok && sqlitew_sql_trim(
-                    &item.slice(alias_tok.next,
+                    &sqlitew_byte_slice(&item, alias_tok.next,
                         item.len())).len() == 0 {
                 expr = sqlitew_sql_trim(
-                    &item.slice(0, as_at));
+                    &sqlitew_byte_slice(&item, 0, as_at));
                 alias = alias_tok.text.slice(
                     0, alias_tok.text.len());
             }
@@ -26477,7 +26522,7 @@ fn sqlitew_parse_view(sql: &String) -> SqliteWView {
                     let col_tok = sqlitew_sql_read_ident(
                         &item, rest + 1);
                     if col_tok.ok && sqlitew_sql_trim(
-                            &item.slice(col_tok.next,
+                            &sqlitew_byte_slice(&item, col_tok.next,
                                 item.len())).len() == 0 {
                         alias = col_tok.text.slice(
                             0, col_tok.text.len());
@@ -26527,7 +26572,7 @@ fn sqlitew_parse_view(sql: &String) -> SqliteWView {
                         }
                     }
                     if last_start > 0 && sqlitew_sql_trim(
-                            &item.slice(last_start
+                            &sqlitew_byte_slice(&item, last_start
                                 + last_text.len(),
                                 item.len())).len() == 0 {
                         var before = last_start - 1;
@@ -26547,7 +26592,7 @@ fn sqlitew_parse_view(sql: &String) -> SqliteWView {
                                 alias = last_text.slice(
                                     0, last_text.len());
                                 expr = sqlitew_sql_trim(
-                                    &item.slice(
+                                    &sqlitew_byte_slice(&item, 
                                         0, last_start));
                             }
                         }
@@ -26617,12 +26662,12 @@ fn sqlitew_parse_view(sql: &String) -> SqliteWView {
                 }
             }
             let rest = sqlitew_sql_trim(
-                &sql.slice(apos, sql.len()));
+                &sqlitew_byte_slice(&sql, apos, sql.len()));
             if rest.len() > 0 {
                 if sqlitew_sql_peek_word(&rest, 0)
                         == "WHERE" {
                     let where_text = sqlitew_sql_trim(
-                        &rest.slice(sqlitew_sql_read_ident(
+                        &sqlitew_byte_slice(&rest, sqlitew_sql_read_ident(
                             &rest, 0).next, rest.len()));
                     // Trailing GROUP/ORDER/LIMIT/etc make
                     // OLD-row enumeration non-simple.
@@ -26773,8 +26818,8 @@ fn sqlitew_load_view(db: &mut SqliteWDb,
                 var k = 0;
                 while k < snapshot[i].table.columns
                         .len() {
-                    cols.push(snapshot[i].table
-                        .columns[k].name.slice(0,
+                    cols.push(sqlitew_byte_slice(&snapshot[i].table
+                        .columns[k].name, 0,
                             snapshot[i].table
                                 .columns[k].name
                                 .len()));
@@ -27252,7 +27297,7 @@ fn sqlitew_aggregate_order_syntax_error(
                 sql, after);
             if close > after {
                 let inner = sqlitew_sql_trim(
-                    &sql.slice(after + 1, close));
+                    &sqlitew_byte_slice(&sql, after + 1, close));
                 if inner.len() > 0
                         && inner.byte_at(0) == 42 {
                     var order_words: List<String> = [];
@@ -27278,7 +27323,7 @@ fn sqlitew_create_view(db: &mut SqliteWDb,
     if text.len() > 0
         && text.byte_at(text.len() - 1) == 59 {
         text = sqlitew_sql_trim(
-            &text.slice(0, text.len() - 1));
+            &sqlitew_byte_slice(&text, 0, text.len() - 1));
     }
     let view = sqlitew_parse_view(&text);
     if !view.ok {
@@ -27389,7 +27434,7 @@ fn sqlitew_create_trigger(db: &mut SqliteWDb,
     if text.len() > 0
         && text.byte_at(text.len() - 1) == 59 {
         text = sqlitew_sql_trim(
-            &text.slice(0, text.len() - 1));
+            &sqlitew_byte_slice(&text, 0, text.len() - 1));
     }
     let trigger = sqlitew_parse_trigger(&text);
     if !trigger.ok {
@@ -27950,7 +27995,7 @@ fn sqlitew_sql_rewrite_ident(sql: &String, old: &String,
                     j = j + 1;
                 }
             }
-            pieces.push(sql.slice(i, j));
+            pieces.push(sqlitew_byte_slice(&sql, i, j));
             i = j;
         } else if b == 45 && i + 1 < sql.len()
             && sql.byte_at(i + 1) == 45 {
@@ -27958,7 +28003,7 @@ fn sqlitew_sql_rewrite_ident(sql: &String, old: &String,
             while j < sql.len() && sql.byte_at(j) != 10 {
                 j = j + 1;
             }
-            pieces.push(sql.slice(i, j));
+            pieces.push(sqlitew_byte_slice(&sql, i, j));
             i = j;
         } else if b == 47 && i + 1 < sql.len()
             && sql.byte_at(i + 1) == 42 {
@@ -27976,7 +28021,7 @@ fn sqlitew_sql_rewrite_ident(sql: &String, old: &String,
             if !closed {
                 j = sql.len();
             }
-            pieces.push(sql.slice(i, j));
+            pieces.push(sqlitew_byte_slice(&sql, i, j));
             i = j;
         } else if b == 34 || b == 96 || b == 91 {
             let close_byte = if b == 91 { 93 } else { b };
@@ -27987,14 +28032,14 @@ fn sqlitew_sql_rewrite_ident(sql: &String, old: &String,
                 if sql.byte_at(j) == close_byte {
                     if close_byte != 93 && j + 1 < sql.len()
                         && sql.byte_at(j + 1) == close_byte {
-                        name += sql.slice(j, j + 1);
+                        name += byte_string(sql.byte_at(j));
                         j = j + 2;
                     } else {
                         closed = true;
                         j = j + 1;
                     }
                 } else {
-                    name += sql.slice(j, j + 1);
+                    name += byte_string(sql.byte_at(j));
                     j = j + 1;
                 }
             }
@@ -28005,7 +28050,7 @@ fn sqlitew_sql_rewrite_ident(sql: &String, old: &String,
                     armed = false;
                 }
             } else {
-                pieces.push(sql.slice(i, j));
+                pieces.push(sqlitew_byte_slice(&sql, i, j));
                 if mode == 1 && armed {
                     armed = false;
                 }
@@ -28017,7 +28062,7 @@ fn sqlitew_sql_rewrite_ident(sql: &String, old: &String,
                 && sqlitew_is_ident_part(sql.byte_at(j)) {
                 j = j + 1;
             }
-            let word = sql.slice(i, j);
+            let word = sqlitew_byte_slice(&sql, i, j);
             if mode != 0 && sqlitew_name_eq(&word, after)
                 && !in_group {
                 armed = true;
@@ -28050,7 +28095,7 @@ fn sqlitew_sql_rewrite_ident(sql: &String, old: &String,
                     in_group = false;
                 }
             }
-            pieces.push(sql.slice(i, i + 1));
+            pieces.push(byte_string(sql.byte_at(i)));
             i = i + 1;
         }
     }
@@ -28107,7 +28152,7 @@ fn sqlitew_column_def_sql(c: &SqliteWColumn) -> String {
     while start < full.len() && full.byte_at(start) != 40 {
         start = start + 1;
     }
-    return full.slice(start + 1, open);
+    return sqlitew_byte_slice(&full, start + 1, open);
 }
 // True when a CREATE TABLE body segment is a table
 // constraint (PRIMARY KEY / UNIQUE / CHECK / FOREIGN KEY /
@@ -28134,7 +28179,7 @@ fn sqlitew_sql_segment_is_constraint(seg: &String) -> Bool {
             scanning = false;
         }
     }
-    let word = sqlitew_sql_upper(&text.slice(0, word_end));
+    let word = sqlitew_sql_upper(&sqlitew_byte_slice(&text, 0, word_end));
     return word == "PRIMARY" || word == "UNIQUE"
         || word == "CHECK" || word == "FOREIGN"
         || word == "CONSTRAINT";
@@ -28236,8 +28281,8 @@ fn sqlitew_add_column(db: &mut SqliteWDb, table_name: &String,
         body = body + piece;
         seg_i = seg_i + 1;
     }
-    entry.sql = entry.sql.slice(0, start + 1) + body
-        + entry.sql.slice(close, entry.sql.len());
+    entry.sql = sqlitew_byte_slice(&entry.sql, 0, start + 1) + body
+        + sqlitew_byte_slice(&entry.sql, close, entry.sql.len());
     if !sqlitew_update_schema_entry(db, &entry) {
         let message = db.error.slice(0, db.error.len());
         return sqlitew_alter_fail(db, &message);
@@ -28341,11 +28386,11 @@ fn sqlitew_rename_table(db: &mut SqliteWDb, old_name: &String,
                 + old_name.slice(0, old_name.len()) + "_";
             if e.name.len() > auto_prefix.len()
                 && sqlitew_name_eq(
-                    &e.name.slice(0, auto_prefix.len()),
+                    &sqlitew_byte_slice(&e.name, 0, auto_prefix.len()),
                     &auto_prefix) {
                 e.name = "sqlite_autoindex_"
                     + new_name.slice(0, new_name.len()) + "_"
-                    + e.name.slice(auto_prefix.len(),
+                    + sqlitew_byte_slice(&e.name, auto_prefix.len(),
                         e.name.len());
             }
             changed = true;
@@ -28472,9 +28517,9 @@ fn sqlitew_rename_column(db: &mut SqliteWDb,
             let where_at = sqlitew_find_top_keyword(
                 &rewritten, 0, &"WHERE");
             if where_at >= 0 {
-                let head = rewritten.slice(0, where_at);
+                let head = sqlitew_byte_slice(&rewritten, 0, where_at);
                 let tail = sqlitew_sql_rewrite_ident(
-                    &rewritten.slice(where_at,
+                    &sqlitew_byte_slice(&rewritten, where_at,
                         rewritten.len()),
                     old_name, new_name, 0, &"");
                 rewritten = head + tail;
@@ -28679,7 +28724,7 @@ fn sqlitew_drop_column(db: &mut SqliteWDb,
         if !dropped_segment && first.ok
             && sqlitew_name_eq(&first.text, column_name)
             && !sqlitew_sql_mentions_ident(
-                &seg.slice(first.next, seg.len()),
+                &sqlitew_byte_slice(&seg, first.next, seg.len()),
                 &"REFERENCES") {
             dropped_segment = true;
         } else if !dropped_segment && first.ok
@@ -28703,9 +28748,9 @@ fn sqlitew_drop_column(db: &mut SqliteWDb,
         pieces.push(kept[i].slice(0, kept[i].len()));
         i = i + 1;
     }
-    entry.sql = entry.sql.slice(0, start + 1)
+    entry.sql = sqlitew_byte_slice(&entry.sql, 0, start + 1)
         + sqlitew_join_pieces(pieces)
-        + entry.sql.slice(close, entry.sql.len());
+        + sqlitew_byte_slice(&entry.sql, close, entry.sql.len());
     // Rewrite records without the field. Stored order is
     // the new table's record order (WITHOUT ROWID: PK
     // columns first; virtual generated columns unstored;
@@ -28965,7 +29010,7 @@ fn sqlitew_vtab_option(arg: &String, key: &String) -> String {
         }
         return "";
     }
-    return sqlitew_sql_trim(&arg.slice(pos, arg.len()));
+    return sqlitew_sql_trim(&sqlitew_byte_slice(&arg, pos, arg.len()));
 }
 fn sqlitew_vtab_option_key(arg: &String) -> String {
     let tok = sqlitew_sql_read_ident(&arg, 0);
@@ -29018,7 +29063,7 @@ fn sqlitew_vtab_parse(sql: &String,
             return sqlitew_vtab_error(name,
                 &"unbalanced virtual table arguments");
         }
-        if sqlitew_sql_trim(&sql.slice(pos + 1, close)).len()
+        if sqlitew_sql_trim(&sqlitew_byte_slice(&sql, pos + 1, close)).len()
                 > 0 {
             let raw_args = sqlitew_sql_split_top(
                 sql, pos + 1, close);
@@ -29038,7 +29083,7 @@ fn sqlitew_vtab_parse(sql: &String,
             if arg.len() > 0 && arg.byte_at(0) == 43 {
                 aux = true;
                 arg = sqlitew_sql_trim(
-                    &arg.slice(1, arg.len()));
+                    &sqlitew_byte_slice(&arg, 1, arg.len()));
             }
             let tok = sqlitew_sql_read_ident(&arg, 0);
             if !tok.ok {
@@ -30268,7 +30313,7 @@ fn sqlitew_dbstat_hex3(value: Int) -> String {
     var i = places.len();
     while i > 0 {
         i = i - 1;
-        out += digits.slice(places[i], places[i] + 1);
+        out += byte_string(digits.byte_at(places[i]));
     }
     return out;
 }
@@ -30886,7 +30931,7 @@ fn sqlitew_fts_tokenize_words(value: &String)
                         break;
                     }
                 } else {
-                    word += value.slice(j, j + 1);
+                    word += byte_string(value.byte_at(j));
                     j = j + 1;
                 }
             }
@@ -30899,7 +30944,7 @@ fn sqlitew_fts_tokenize_words(value: &String)
                     && value.byte_at(j) != 9 {
                 j = j + 1;
             }
-            out.push(value.slice(i, j));
+            out.push(sqlitew_byte_slice(&value, i, j));
             i = j;
         }
     }
@@ -31059,12 +31104,12 @@ fn sqlitew_fts_parse_options(vtab: &SqliteWVtab)
                     at = at + 2;
                 } else if word == "TOKENCHARS"
                         && at + 1 < words.len() {
-                    out.tokenchars = words[at + 1].slice(
+                    out.tokenchars = sqlitew_byte_slice(&words[at + 1], 
                         0, words[at + 1].len());
                     at = at + 2;
                 } else if word == "SEPARATORS"
                         && at + 1 < words.len() {
-                    out.separators = words[at + 1].slice(
+                    out.separators = sqlitew_byte_slice(&words[at + 1], 
                         0, words[at + 1].len());
                     at = at + 2;
                 } else if word == "CASE_SENSITIVE"
@@ -31104,7 +31149,7 @@ fn sqlitew_sql_contains(text: &String,
     }
     var i = 0;
     while i + needle.len() <= text.len() {
-        if &text.slice(i, i + needle.len()) == needle {
+        if &sqlitew_byte_slice(&text, i, i + needle.len()) == needle {
             return true;
         }
         i = i + 1;
@@ -31384,7 +31429,7 @@ fn sqlitew_porter_ends(word: &String,
     if suffix.len() > word.len() {
         return false;
     }
-    return &word.slice(word.len() - suffix.len(),
+    return &sqlitew_byte_slice(&word, word.len() - suffix.len(),
         word.len()) == suffix;
 }
 fn sqlitew_porter_double_consonant(word: &String)
@@ -31426,7 +31471,7 @@ fn sqlitew_porter_rule(word: &String, suffix: &String,
         if sqlitew_porter_measure(word, stem_end)
                 > min_measure {
             return SqliteWPorterRule {
-                word: word.slice(0, stem_end)
+                word: sqlitew_byte_slice(&word, 0, stem_end)
                     + replacement.slice(
                         0, replacement.len()),
                 matched: true
@@ -31448,19 +31493,19 @@ fn sqlitew_porter_stem(token: &String) -> String {
     }
     // Step 1a.
     if sqlitew_porter_ends(&word, &"sses") {
-        word = word.slice(0, word.len() - 2);
+        word = sqlitew_byte_slice(&word, 0, word.len() - 2);
     } else if sqlitew_porter_ends(&word, &"ies") {
-        word = word.slice(0, word.len() - 2);
+        word = sqlitew_byte_slice(&word, 0, word.len() - 2);
     } else if sqlitew_porter_ends(&word, &"ss") {
     } else if sqlitew_porter_ends(&word, &"s") {
-        word = word.slice(0, word.len() - 1);
+        word = sqlitew_byte_slice(&word, 0, word.len() - 1);
     }
     // Step 1b.
     var step1b_done = false;
     if sqlitew_porter_ends(&word, &"eed") {
         if sqlitew_porter_measure(
                 &word, word.len() - 3) > 0 {
-            word = word.slice(0, word.len() - 1);
+            word = sqlitew_byte_slice(&word, 0, word.len() - 1);
         }
         step1b_done = true;
     }
@@ -31469,12 +31514,12 @@ fn sqlitew_porter_stem(token: &String) -> String {
         if sqlitew_porter_ends(&word, &"ed")
                 && sqlitew_porter_has_vowel(
                     &word, word.len() - 2) {
-            word = word.slice(0, word.len() - 2);
+            word = sqlitew_byte_slice(&word, 0, word.len() - 2);
             trimmed = true;
         } else if sqlitew_porter_ends(&word, &"ing")
                 && sqlitew_porter_has_vowel(
                     &word, word.len() - 3) {
-            word = word.slice(0, word.len() - 3);
+            word = sqlitew_byte_slice(&word, 0, word.len() - 3);
             trimmed = true;
         }
         if trimmed {
@@ -31486,7 +31531,7 @@ fn sqlitew_porter_stem(token: &String) -> String {
                     &word) {
                 let b = word.byte_at(word.len() - 1);
                 if b != 108 && b != 115 && b != 122 {
-                    word = word.slice(0, word.len() - 1);
+                    word = sqlitew_byte_slice(&word, 0, word.len() - 1);
                 }
             } else if sqlitew_porter_measure(
                         &word, word.len()) == 1
@@ -31500,7 +31545,7 @@ fn sqlitew_porter_stem(token: &String) -> String {
     if sqlitew_porter_ends(&word, &"y")
             && sqlitew_porter_has_vowel(
                 &word, word.len() - 1) {
-        word = word.slice(0, word.len() - 1) + "i";
+        word = sqlitew_byte_slice(&word, 0, word.len() - 1) + "i";
     }
     // Step 2.
     let step2_suffixes: List<String> = [
@@ -31569,7 +31614,7 @@ fn sqlitew_porter_stem(token: &String) -> String {
                             == 116);
             }
             if applies {
-                word = word.slice(0, stem_end);
+                word = sqlitew_byte_slice(&word, 0, stem_end);
             }
             matched = true;
         }
@@ -31584,14 +31629,14 @@ fn sqlitew_porter_stem(token: &String) -> String {
                 || (measure == 1
                     && !sqlitew_porter_cvc(
                         &word, stem_end)) {
-            word = word.slice(0, stem_end);
+            word = sqlitew_byte_slice(&word, 0, stem_end);
         }
     }
     // Step 5b.
     if sqlitew_porter_measure(&word, word.len()) > 1
             && sqlitew_porter_double_consonant(&word)
             && word.byte_at(word.len() - 1) == 108 {
-        word = word.slice(0, word.len() - 1);
+        word = sqlitew_byte_slice(&word, 0, word.len() - 1);
     }
     return word.slice(0, word.len());
 }
@@ -32303,7 +32348,7 @@ fn sqlitew_fts5_leaf(entries: &List<SqliteWFtsEntry>)
             piece = sqlitew_varint_bytes(shared)
                 + sqlitew_varint_bytes(
                     entries[i].key.len() - shared)
-                + entries[i].key.slice(
+                + sqlitew_byte_slice(&entries[i].key, 
                     shared, entries[i].key.len())
                 + doclist;
         }
@@ -32738,7 +32783,7 @@ fn sqlitew_fts4_segment(entries: &List<SqliteWFtsEntry>)
         pieces.push(sqlitew_varint_bytes(shared));
         pieces.push(sqlitew_varint_bytes(
             entries[i].key.len() - shared));
-        pieces.push(entries[i].key.slice(
+        pieces.push(sqlitew_byte_slice(&entries[i].key, 
             shared, entries[i].key.len()));
         pieces.push(sqlitew_varint_bytes(doclist.len()));
         pieces.push(doclist.slice(0, doclist.len()));
@@ -33918,7 +33963,7 @@ fn sqlitew_create_virtual_inner(db: &mut SqliteWDb,
         return sqlitew_fail(db, &"table name is empty");
     }
     if name.len() >= 7
-            && sqlitew_name_eq(&name.slice(0, 7),
+            && sqlitew_name_eq(&sqlitew_byte_slice(&name, 0, 7),
                 &"sqlite_") {
         return sqlitew_fail(db,
             &"table name is reserved for internal use");
@@ -34305,7 +34350,7 @@ fn sqlitew_rename_virtual_inner(db: &mut SqliteWDb,
         return sqlitew_alter_fail(db, &"empty table name");
     }
     if new_name.len() >= 7
-            && sqlitew_name_eq(&new_name.slice(0, 7),
+            && sqlitew_name_eq(&sqlitew_byte_slice(&new_name, 0, 7),
                 &"sqlite_") {
         return sqlitew_alter_fail(db,
             &"object name reserved for internal use");
@@ -34405,12 +34450,11 @@ fn sqlitew_rename_virtual_inner(db: &mut SqliteWDb,
                         + old_shadow + "_";
                     if e.name.len() > auto_prefix.len()
                             && sqlitew_name_eq(
-                                &e.name.slice(
-                                    0, auto_prefix.len()),
+                                &sqlitew_byte_slice(&e.name, 0, auto_prefix.len()),
                                 &auto_prefix) {
                         e.name = "sqlite_autoindex_"
                             + new_shadow + "_"
-                            + e.name.slice(
+                            + sqlitew_byte_slice(&e.name, 
                                 auto_prefix.len(),
                                 e.name.len());
                     }

@@ -97,6 +97,7 @@ text=42
 - `struct MuiNode`
 - `struct MuiEvent`
 - `struct MuiApp`
+- `struct MuiHostInputs`
 - `struct MuiSectionList`
 - `struct MuiLifecycle`
 - `struct MuiPointerEvent`
@@ -114,7 +115,7 @@ text=42
 
 ## Functions
 
-441 top-level functions. Methods on the types above are documented by their declarations in `std/mobile_ui.yev` and by `yevc doc std/mobile_ui.yev`.
+447 top-level functions. Methods on the types above are documented by their declarations in `std/mobile_ui.yev` and by `yevc doc std/mobile_ui.yev`.
 
 ```text
 fn mui_default_tokens() -> MuiTokens
@@ -146,6 +147,12 @@ fn mui_set_theme_mode(app: &mut MuiApp, mode: Int) -> Unit
 fn mui_set_dark_mode(app: &mut MuiApp, dark: Bool) -> Unit
 fn mui_set_system_dark(app: &mut MuiApp, dark: Bool) -> Unit
 fn mui_is_dark(app: &MuiApp) -> Bool
+fn mui_set_bold_text(app: &mut MuiApp, bold: Bool) -> Unit
+fn mui_effective_weight(app: &MuiApp, weight: Int) -> Int
+fn mui_apply_high_contrast(app: &mut MuiApp) -> Unit
+fn mui_host_inputs_phone(w_dp: Int, h_dp: Int, density_milli: Int, rtl: Bool, system_dark: Bool) -> MuiHostInputs
+fn mui_apply_host_inputs(app: &mut MuiApp, inputs: &MuiHostInputs) -> Unit
+fn mui_app_new_with_inputs(inputs: &MuiHostInputs) -> MuiApp
 fn mui_theme_contrast_ok(app: &MuiApp) -> Bool
 fn mui_pressed_color(app: &MuiApp, color: Int) -> Int
 fn mui_disabled_container(app: &MuiApp) -> Int

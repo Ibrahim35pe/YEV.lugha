@@ -91,6 +91,72 @@ struct MapsOfflineEstimate {
     bytes: Int
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn maps_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn maps_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if maps_slice_boundary(data, lo)
+        && maps_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !maps_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !maps_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return maps_join_pieces(pieces);
+}
+fn maps_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn maps_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
@@ -2747,8 +2813,8 @@ fn maps_format_fixed(value: Float, decimals: Int) -> String {
         digits = "0" + digits;
     }
     let split = digits.len() - decimals;
-    return sign + digits.slice(0, split) + "."
-        + digits.slice(split, digits.len());
+    return sign + maps_byte_slice(&digits, 0, split) + "."
+        + maps_byte_slice(&digits, split, digits.len());
 }
 fn maps_format_point(p: &MapsPoint) -> String {
     if !maps_point_is_valid(p) {
@@ -2833,7 +2899,7 @@ fn maps_geohash_encode(p: &MapsPoint, precision: Int) -> String {
         even = !even;
         bits = bits + 1;
         if bits == 5 {
-            out = out + alphabet.slice(value, value + 1);
+            out = out + byte_string(alphabet.byte_at(value));
             bits = 0;
             value = 0;
         }
@@ -3151,8 +3217,8 @@ fn maps_plus_code_encode(point: &MapsPoint,
         let res = pair_resolutions[pair];
         let lat_digit = toInt(lat / res);
         let lon_digit = toInt(lon / res);
-        code += alphabet.slice(lat_digit, lat_digit + 1);
-        code += alphabet.slice(lon_digit, lon_digit + 1);
+        code += byte_string(alphabet.byte_at(lat_digit));
+        code += byte_string(alphabet.byte_at(lon_digit));
         lat = lat - toFloat(lat_digit) * res;
         lon = lon - toFloat(lon_digit) * res;
         digits = digits + 2;
@@ -3184,7 +3250,7 @@ fn maps_plus_code_encode(point: &MapsPoint,
             col = 3;
         }
         let index = row * 4 + col;
-        code += alphabet.slice(index, index + 1);
+        code += byte_string(alphabet.byte_at(index));
         lat = lat - toFloat(row) * lat_res;
         lon = lon - toFloat(col) * lon_res;
         digits = digits + 1;

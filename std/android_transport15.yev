@@ -123,6 +123,72 @@ struct And15GattQueue {
     stale_completions: Int
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn at15_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn at15_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if at15_slice_boundary(data, lo)
+        && at15_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !at15_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !at15_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return at15_join_pieces(pieces);
+}
+fn at15_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn and15_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
@@ -233,7 +299,7 @@ fn and15_gatt_enqueue_write(queue: &mut And15GattQueue,
             AND15_GATT_WRITE_NO_RESPONSE
         };
         let id = and15_gatt_enqueue(queue, kind, uuid,
-            &payload.slice(at, at + take), false, 0);
+            &at15_byte_slice(&payload, at, at + take), false, 0);
         if id < 0 {
             return id;
         }
@@ -565,7 +631,7 @@ fn and15_hr_frame_decode(frame: &String)
     if frame.len() < AND15_HR_HEADER_BYTES + 4 {
         return and15_hr_frame_bad(&"frame too short");
     }
-    if &frame.slice(0, 4) != &"YHR1" {
+    if &at15_byte_slice(&frame, 0, 4) != &"YHR1" {
         return and15_hr_frame_bad(&"bad frame magic");
     }
     let frame_type = frame.byte_at(4);
@@ -589,7 +655,7 @@ fn and15_hr_frame_decode(frame: &String)
         return and15_hr_frame_bad(
             &"frame length does not match header");
     }
-    let body = frame.slice(0, frame.len() - 4);
+    let body = at15_byte_slice(&frame, 0, frame.len() - 4);
     let expected = and15_read_u32(frame,
         frame.len() - 4);
     if hr_checksum(&body) != expected {
@@ -602,7 +668,7 @@ fn and15_hr_frame_decode(frame: &String)
         generation: and15_read_u32(frame, 8),
         sequence: and15_read_u32(frame, 12),
         total_chunks: and15_read_u32(frame, 16),
-        payload: frame.slice(AND15_HR_HEADER_BYTES,
+        payload: at15_byte_slice(&frame, AND15_HR_HEADER_BYTES,
             AND15_HR_HEADER_BYTES + payload_len)
     };
 }
@@ -770,7 +836,7 @@ fn and15_is_loopback_host(host: &String) -> Bool {
             i = i + 1;
         }
         if colons == 1 {
-            h = h.slice(0, colon);
+            h = at15_byte_slice(&h, 0, colon);
         }
     }
     if h.len() > 2 && h.byte_at(0) == 91 {
@@ -783,7 +849,7 @@ fn and15_is_loopback_host(host: &String) -> Bool {
             j = j + 1;
         }
         if close > 0 {
-            h = h.slice(1, close);
+            h = at15_byte_slice(&h, 1, close);
         }
     }
     var lower = "";
@@ -924,7 +990,7 @@ fn and16_ble_ad_find(data: &String,
             return "";
         }
         if data.byte_at(i + 1) == ad_type {
-            return data.slice(i + 2, i + 1 + len);
+            return at15_byte_slice(&data, i + 2, i + 1 + len);
         }
         i = i + 1 + len;
     }
@@ -1131,7 +1197,7 @@ fn and18_ble_service_data_body(payload: &String)
     if payload.len() < 2 {
         return "";
     }
-    return payload.slice(2, payload.len());
+    return at15_byte_slice(&payload, 2, payload.len());
 }
 // Scan-filter match over one advertisement (plus
 // scan response concatenated by the caller):
@@ -1182,7 +1248,7 @@ fn and18_scan_match(ad: &String, service_uuid16: Int,
                 ad, AND18_AD_NAME_SHORTENED);
         }
         if name.len() < name_prefix.len()
-            || &name.slice(0, name_prefix.len())
+            || &at15_byte_slice(&name, 0, name_prefix.len())
                 != name_prefix {
             return false;
         }

@@ -31,7 +31,37 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat3_image_extra.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat3_image_extra.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat3_image_extra.yev (see docs/std/cat3_image_extra.md).
+// Build and run: yevc run examples/std/cat3_image_extra.yev
+// Expected stdout:
+// format=qoi
+// roundtrip=8x8
+// webp_ok=false
+import "../../std/cat3_image_extra.yev";
+
+fn main() -> Int {
+    let canvas = img_test_pattern(8, 8);
+    let qoi = cat3_qoi_encode(&canvas);
+    println("format=" + cat3_img_format_name(&qoi));
+    match cat3_qoi_decode(&qoi) {
+        Some(back) => println("roundtrip=" + to_string(back.w) + "x" + to_string(back.h)),
+        None => println("roundtrip=failed"),
+    };
+    println("webp_ok=" + to_string(cat3_webp_probe(&"hello").ok));
+    return 0;
+}
+```
+
+Output:
+
+```output
+format=qoi
+roundtrip=8x8
+webp_ok=false
+```
 
 ## Types
 

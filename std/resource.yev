@@ -45,6 +45,52 @@ struct ResourceResult {
     error: String
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn resource_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn resource_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if resource_slice_boundary(data, lo)
+        && resource_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !resource_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !resource_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return resource_join_pieces(pieces);
+}
 fn resource_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
@@ -272,13 +318,13 @@ fn resource_lines(content: &String) -> List<String> {
             if end > start && content.byte_at(end - 1) == 13 {
                 end = end - 1;
             }
-            lines.push(content.slice(start, end));
+            lines.push(resource_byte_slice(&content, start, end));
             start = i + 1;
         }
         i = i + 1;
     }
     if start < content.len() {
-        lines.push(content.slice(start, content.len()));
+        lines.push(resource_byte_slice(&content, start, content.len()));
     }
     return lines;
 }
@@ -288,7 +334,7 @@ fn resource_split_spaces(line: &String) -> List<String> {
     var i = 0;
     while i <= line.len() {
         if i == line.len() || line.byte_at(i) == 32 {
-            fields.push(line.slice(start, i));
+            fields.push(resource_byte_slice(&line, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -352,7 +398,7 @@ fn resource_parse(content: &String) -> ResourceResult {
         scan = scan - 1;
     }
     head_len = scan;
-    let head = content.slice(0, head_len);
+    let head = resource_byte_slice(&content, 0, head_len);
     // A bundle whose line endings were converted to CRLF in
     // transit (resource_lines already tolerates the CR) verifies
     // against the LF-normalised head; entry fingerprints still
@@ -569,7 +615,7 @@ fn resource_lf_normalised(s: &String) -> String {
     while i < s.len() {
         if s.byte_at(i) == 13 && i + 1 < s.len()
             && s.byte_at(i + 1) == 10 {
-            pieces.push(s.slice(start, i));
+            pieces.push(resource_byte_slice(&s, start, i));
             pieces.push("\n");
             i = i + 2;
             start = i;
@@ -577,7 +623,7 @@ fn resource_lf_normalised(s: &String) -> String {
             i = i + 1;
         }
     }
-    pieces.push(s.slice(start, s.len()));
+    pieces.push(resource_byte_slice(&s, start, s.len()));
     return resource_join_pieces(pieces);
 }
 // Detailed validation: "" when valid, else the first problem
@@ -856,7 +902,7 @@ fn resource_locale_normalised(locale: &String) -> String {
         i = i + 1;
     }
     if dash >= 0 {
-        var fixed = out.slice(0, dash + 1);
+        var fixed = resource_byte_slice(&out, 0, dash + 1);
         i = dash + 1;
         while i < out.len() {
             var b = out.byte_at(i);
@@ -905,7 +951,7 @@ fn resource_variant_name(bundle: &ResourceBundle,
         if dash > 0 {
             var lang_candidate = resource_copy(name);
             lang_candidate += "@";
-            lang_candidate += norm.slice(0, dash);
+            lang_candidate += resource_byte_slice(&norm, 0, dash);
             if resource_has(bundle, &lang_candidate) {
                 return lang_candidate;
             }
@@ -947,7 +993,7 @@ fn resource_name_safe_path(name: &String) -> Bool {
     var i = 0;
     while i <= name.len() {
         if i == name.len() || name.byte_at(i) == 47 {
-            let part = name.slice(start, i);
+            let part = resource_byte_slice(&name, start, i);
             if part.len() == 0 || part == "." || part == ".." {
                 return false;
             }
@@ -1081,7 +1127,7 @@ fn resource_starts_bytes(data: &String,
 fn resource_contains_svg(data: &String) -> Bool {
     var i = 0;
     while i + 4 <= data.len() && i < 512 {
-        if data.slice(i, i + 4) == "<svg" {
+        if resource_byte_slice(&data, i, i + 4) == "<svg" {
             return true;
         }
         i = i + 1;
@@ -1105,12 +1151,12 @@ fn resource_detect_kind(data: &String) -> String {
     }
     if data.len() >= 12
         && resource_starts_bytes(data, &[82, 73, 70, 70])
-        && data.slice(8, 12) == "WEBP" {
+        && resource_byte_slice(&data, 8, 12) == "WEBP" {
         return "image/webp";
     }
     if data.len() >= 12
         && resource_starts_bytes(data, &[82, 73, 70, 70])
-        && data.slice(8, 12) == "WAVE" {
+        && resource_byte_slice(&data, 8, 12) == "WAVE" {
         return "audio/wav";
     }
     if resource_starts_bytes(data, &[73, 68, 51])
@@ -1144,10 +1190,10 @@ fn resource_detect_kind(data: &String) -> String {
     if resource_starts_bytes(data, &[0, 0, 1, 0]) {
         return "image/x-icon";
     }
-    if data.len() >= 12 && data.slice(4, 8) == "ftyp" {
+    if data.len() >= 12 && resource_byte_slice(&data, 4, 8) == "ftyp" {
         // ISO-BMFF brand: AVIF/HEIC stills and MP4/MOV video
         // (what phone cameras actually write) were "binary".
-        let brand = data.slice(8, 12);
+        let brand = resource_byte_slice(&data, 8, 12);
         if brand == "avif" || brand == "avis" {
             return "image/avif";
         }
@@ -1222,7 +1268,7 @@ fn resource_detect_kind(data: &String) -> String {
         // an XML prolog/comment/doctype followed by <svg in
         // the first 512 bytes.
         if j < data.len()
-            && (data.slice(j, j + 4) == "<svg"
+            && (resource_byte_slice(&data, j, j + 4) == "<svg"
             || (data.byte_at(j) == 60
                 && resource_contains_svg(data))) {
             return "image/svg+xml";
@@ -1250,7 +1296,7 @@ fn resource_kind_agrees(declared: &String,
         var prefix = declared.slice(0, declared.len());
         prefix += "/";
         return detected.len() > prefix.len()
-            && detected.slice(0, prefix.len()) == prefix;
+            && resource_byte_slice(&detected, 0, prefix.len()) == prefix;
     }
     return detected == declared;
 }
@@ -1277,8 +1323,8 @@ fn resource_variant_candidate(base: &String,
         i = i + 1;
     }
     if dot > 0 {
-        stem = base.slice(0, dot);
-        ext = base.slice(dot, base.len());
+        stem = resource_byte_slice(&base, 0, dot);
+        ext = resource_byte_slice(&base, dot, base.len());
     }
     var out = stem;
     if locale_tag.len() > 0 {
@@ -1346,7 +1392,7 @@ fn resource_select_variant(bundle: &ResourceBundle,
             i = i + 1;
         }
         if dash > 0 {
-            locale_tags.push(norm.slice(0, dash));
+            locale_tags.push(resource_byte_slice(&norm, 0, dash));
         }
     }
     locale_tags.push("");
@@ -1864,7 +1910,7 @@ fn resource_index_parse(content: &String) -> ResourceIndex {
     if end_parts.len() != 3 || &end_parts[0] != &"END" {
         return ResourceIndex { ok: false, error: "missing END line", entries: [] };
     }
-    let body = content.slice(0, offset);
+    let body = resource_byte_slice(&content, 0, offset);
     if sha256_hex(&body) != end_parts[2] {
         return ResourceIndex { ok: false, error: "bundle checksum mismatch (tampered)", entries: [] };
     }
@@ -1880,7 +1926,7 @@ fn resource_index_get(content: &String, index: &ResourceIndex, name: &String) ->
     var i = 0;
     while i < index.entries.len() {
         if &index.entries[i].name == name {
-            let line = content.slice(index.entries[i].line_start, index.entries[i].line_end);
+            let line = resource_byte_slice(&content, index.entries[i].line_start, index.entries[i].line_end);
             let parts = resource_split_spaces(&line);
             if parts.len() != 5 {
                 return Option::None;
@@ -1915,7 +1961,7 @@ fn resource_mkdir_p(path: &String) -> Bool {
     var i = 1;
     while i <= path.len() {
         if i == path.len() || path.byte_at(i) == 47 {
-            let part = path.slice(0, i);
+            let part = resource_byte_slice(&path, 0, i);
             if part.len() > 0 {
                 let errno = io_mkdir(&part);
                 if errno != 0 && errno != 17 {
@@ -1968,7 +2014,7 @@ fn resource_extract_all_mkdir(bundle: &ResourceBundle, dir: &String) -> Resource
             j = j + 1;
         }
         if slash > 0 {
-            resource_mkdir_p(&path.slice(0, slash));
+            resource_mkdir_p(&resource_byte_slice(&path, 0, slash));
         }
         if !write_file(&path, &bundle.entries[i].data) {
             var msg = "cannot write: ";
@@ -2115,7 +2161,7 @@ fn resource_stream_open_chunked(path: &String, chunk_bytes: Int) -> ResourceStre
             let b = piece.byte_at(i);
             let at = offset + i;
             if b == 10 {
-                segment = piece.slice(segment_start, i);
+                segment = resource_byte_slice(&piece, segment_start, i);
                 // Finalize one line. The hasher includes the
                 // newline; hasher_at_line_start does not
                 // include this line at all.
@@ -2221,7 +2267,7 @@ fn resource_stream_open_chunked(path: &String, chunk_bytes: Int) -> ResourceStre
                             continue;
                         }
                     }
-                    header += piece.slice(i, i + 1);
+                    header += byte_string(piece.byte_at(i));
                     if header.len() > 65536 {
                         return resource_stream_bad(path, &"bundle header line too long");
                     }
@@ -2233,7 +2279,7 @@ fn resource_stream_open_chunked(path: &String, chunk_bytes: Int) -> ResourceStre
             i = i + 1;
         }
         if segment_start < piece.len() {
-            sha256_update(&mut hasher, &piece.slice(segment_start, piece.len()));
+            sha256_update(&mut hasher, &resource_byte_slice(&piece, segment_start, piece.len()));
         }
         offset = offset + want;
     }
@@ -2407,7 +2453,7 @@ fn resource_stream_get_range(stream: &ResourceStream, name: &String, offset: Int
             if skip + want > data.len() {
                 return Option::None;
             }
-            return Option::Some(data.slice(skip, skip + want));
+            return Option::Some(resource_byte_slice(&data, skip, skip + want));
         },
         None => {
             return Option::None;

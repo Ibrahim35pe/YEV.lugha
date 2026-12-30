@@ -98,6 +98,72 @@ struct PluginCallResult {
     error: String
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn plugin_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn plugin_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if plugin_slice_boundary(data, lo)
+        && plugin_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !plugin_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !plugin_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return plugin_join_pieces(pieces);
+}
+fn plugin_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn plugin_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
@@ -157,7 +223,7 @@ fn plugin_trim(s: &String) -> String {
         || s.byte_at(end - 1) == 9 || s.byte_at(end - 1) == 13) {
         end = end - 1;
     }
-    return s.slice(start, end);
+    return plugin_byte_slice(&s, start, end);
 }
 fn plugin_lines(source: &String) -> List<String> {
     var lines: List<String> = [];
@@ -165,13 +231,13 @@ fn plugin_lines(source: &String) -> List<String> {
     var i = 0;
     while i < source.len() {
         if source.byte_at(i) == 10 {
-            lines.push(source.slice(start, i));
+            lines.push(plugin_byte_slice(&source, start, i));
             start = i + 1;
         }
         i = i + 1;
     }
     if start < source.len() {
-        lines.push(source.slice(start, source.len()));
+        lines.push(plugin_byte_slice(&source, start, source.len()));
     }
     return lines;
 }
@@ -190,7 +256,7 @@ fn plugin_words(line: &String) -> List<String> {
             i = i + 1;
         }
         if i > start {
-            words.push(line.slice(start, i));
+            words.push(plugin_byte_slice(&line, start, i));
         }
     }
     return words;
@@ -228,7 +294,7 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
     while li < lines.len() {
         let line = plugin_trim(&lines[li]);
         if line.starts_with(&"// @") {
-            let words = plugin_words(&line.slice(3, line.len()));
+            let words = plugin_words(&plugin_byte_slice(&line, 3, line.len()));
             if words.len() == 0 {
                 return plugin_invalid_manifest(source,
                     &"empty plugin directive");
@@ -251,14 +317,14 @@ fn plugin_parse_manifest(source: &String) -> PluginManifest {
                                 &"duplicate name= field");
                         }
                         seen_name = true;
-                        name = word.slice(5, word.len());
+                        name = plugin_byte_slice(&word, 5, word.len());
                     } else if word.starts_with(&"version=") {
                         if seen_version {
                             return plugin_invalid_manifest(source,
                                 &"duplicate version= field");
                         }
                         seen_version = true;
-                        version = word.slice(8, word.len());
+                        version = plugin_byte_slice(&word, 8, word.len());
                     } else {
                         return plugin_invalid_manifest(source,
                             &"unknown @plugin field");
@@ -483,14 +549,14 @@ fn plugin_entry_for_cap(pair: &String) -> String {
     if at < 0 {
         return plugin_copy(pair);
     }
-    return pair.slice(0, at);
+    return plugin_byte_slice(&pair, 0, at);
 }
 fn plugin_entry_for_fn(pair: &String) -> String {
     let at = plugin_index_of_byte(pair, 61);
     if at < 0 {
         return "";
     }
-    return pair.slice(at + 1, pair.len());
+    return plugin_byte_slice(&pair, at + 1, pair.len());
 }
 // Entry function for one capability: its @entry-for when
 // declared, else the default @entry ("" when neither).
@@ -932,8 +998,8 @@ fn plugin_first_unmet(registry: &PluginRegistry,
         if at <= 0 || at == req.len() - 1 {
             return plugin_copy(req);
         }
-        let cap = req.slice(0, at);
-        let range = req.slice(at + 1, req.len());
+        let cap = plugin_byte_slice(&req, 0, at);
+        let range = plugin_byte_slice(&req, at + 1, req.len());
         let owner = plugin_capability_owner(registry, &cap);
         if owner < 0 || !registry.plugins[owner].enabled
             || !plugin_version_satisfies(
@@ -959,7 +1025,7 @@ fn plugin_split_char(s: &String, sep: Int) -> List<String> {
     var i = 0;
     while i <= s.len() {
         if i == s.len() || s.byte_at(i) == sep {
-            out.push(s.slice(start, i));
+            out.push(plugin_byte_slice(&s, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -1044,7 +1110,7 @@ fn plugin_semver_parse(version: &String) -> PluginSemver {
     var rest = plugin_copy(version);
     let plus = plugin_index_of_byte(&rest, 43);
     if plus >= 0 {
-        let build = rest.slice(plus + 1, rest.len());
+        let build = plugin_byte_slice(&rest, plus + 1, rest.len());
         let ids = plugin_split_char(&build, 46);
         var i = 0;
         while i < ids.len() {
@@ -1053,13 +1119,13 @@ fn plugin_semver_parse(version: &String) -> PluginSemver {
             }
             i = i + 1;
         }
-        rest = rest.slice(0, plus);
+        rest = plugin_byte_slice(&rest, 0, plus);
     }
     var prerelease = "";
     let dash = plugin_index_of_byte(&rest, 45);
     if dash >= 0 {
-        prerelease = rest.slice(dash + 1, rest.len());
-        rest = rest.slice(0, dash);
+        prerelease = plugin_byte_slice(&rest, dash + 1, rest.len());
+        rest = plugin_byte_slice(&rest, 0, dash);
         let ids = plugin_split_char(&prerelease, 46);
         var i = 0;
         while i < ids.len() {
@@ -1214,21 +1280,21 @@ fn plugin_parse_partial(text: &String) -> PluginPartial {
     if rest.len() >= 2
         && (rest.byte_at(0) == 118 || rest.byte_at(0) == 86)
         && plugin_is_digit(rest.byte_at(1)) {
-        rest = rest.slice(1, rest.len());
+        rest = plugin_byte_slice(&rest, 1, rest.len());
     }
     let plus = plugin_index_of_byte(&rest, 43);
     if plus >= 0 {
-        let build = rest.slice(plus + 1, rest.len());
+        let build = plugin_byte_slice(&rest, plus + 1, rest.len());
         if !plugin_ident_chars_ok(&build) {
             return plugin_partial_bad();
         }
-        rest = rest.slice(0, plus);
+        rest = plugin_byte_slice(&rest, 0, plus);
     }
     var prerelease = "";
     let dash = plugin_index_of_byte(&rest, 45);
     if dash >= 0 {
-        prerelease = rest.slice(dash + 1, rest.len());
-        rest = rest.slice(0, dash);
+        prerelease = plugin_byte_slice(&rest, dash + 1, rest.len());
+        rest = plugin_byte_slice(&rest, 0, dash);
         let ids = plugin_split_char(&prerelease, 46);
         var i = 0;
         while i < ids.len() {
@@ -1327,7 +1393,7 @@ fn plugin_expand_comparator(word: &String) -> PluginExpansion {
         start = 1;
     }
     let partial = plugin_parse_partial(
-        &word.slice(start, word.len()));
+        &plugin_byte_slice(&word, start, word.len()));
     if !partial.ok {
         return plugin_expansion_bad();
     }
@@ -1440,9 +1506,9 @@ fn plugin_expand_set(set_text: &String) -> PluginExpansion {
         if trimmed.byte_at(i) == 32
             && trimmed.byte_at(i + 1) == 45
             && trimmed.byte_at(i + 2) == 32 {
-            let low = plugin_trim(&trimmed.slice(0, i));
+            let low = plugin_trim(&plugin_byte_slice(&trimmed, 0, i));
             let high = plugin_trim(
-                &trimmed.slice(i + 3, trimmed.len()));
+                &plugin_byte_slice(&trimmed, i + 3, trimmed.len()));
             if low.len() == 0 || high.len() == 0
                 || plugin_words(&low).len() != 1
                 || plugin_words(&high).len() != 1 {
@@ -1509,7 +1575,7 @@ fn plugin_expand_range(range: &String) -> List<PluginExpansion> {
         if trimmed.byte_at(i) == 124 && i + 1 < trimmed.len()
             && trimmed.byte_at(i + 1) == 124 {
             sets.push(plugin_expand_set(
-                &trimmed.slice(start, i)));
+                &plugin_byte_slice(&trimmed, start, i)));
             start = i + 2;
             i = i + 2;
         } else {
@@ -1517,7 +1583,7 @@ fn plugin_expand_range(range: &String) -> List<PluginExpansion> {
         }
     }
     sets.push(plugin_expand_set(
-        &trimmed.slice(start, trimmed.len())));
+        &plugin_byte_slice(&trimmed, start, trimmed.len())));
     return sets;
 }
 fn plugin_range_valid(range: &String) -> Bool {
@@ -1536,13 +1602,13 @@ fn plugin_primitive_satisfied(version: &PluginSemver,
     var op = "=";
     var start = 1;
     if primitive.len() >= 2 && primitive.byte_at(1) == 61 {
-        op = primitive.slice(0, 2);
+        op = plugin_byte_slice(&primitive, 0, 2);
         start = 2;
     } else {
-        op = primitive.slice(0, 1);
+        op = plugin_byte_slice(&primitive, 0, 1);
     }
     let target = plugin_semver_parse(
-        &primitive.slice(start, primitive.len()));
+        &plugin_byte_slice(&primitive, start, primitive.len()));
     if !target.ok {
         return false;
     }
@@ -1605,7 +1671,7 @@ fn plugin_range_satisfies(version: &String,
                         start = 2;
                     }
                     let target = plugin_semver_parse(
-                        &prim.slice(start, prim.len()));
+                        &plugin_byte_slice(&prim, start, prim.len()));
                     if target.ok
                         && target.prerelease.len() > 0
                         && target.major == parsed.major
@@ -1661,7 +1727,7 @@ fn plugin_entry_declared(source: &String,
         while i + 1 < line.len() {
             if line.byte_at(i) == 47
                 && line.byte_at(i + 1) == 47 {
-                line = line.slice(0, i);
+                line = plugin_byte_slice(&line, 0, i);
                 i = line.len();
             } else {
                 i = i + 1;
@@ -1670,10 +1736,10 @@ fn plugin_entry_declared(source: &String,
         let trimmed = plugin_trim(&line);
         var rest = plugin_copy(&trimmed);
         if rest.starts_with(&"pub ") {
-            rest = plugin_trim(&rest.slice(4, rest.len()));
+            rest = plugin_trim(&plugin_byte_slice(&rest, 4, rest.len()));
         }
         if rest.starts_with(&"fn ") {
-            let after = plugin_trim(&rest.slice(3, rest.len()));
+            let after = plugin_trim(&plugin_byte_slice(&rest, 3, rest.len()));
             if after.starts_with(entry) {
                 var j = entry.len();
                 while j < after.len()
@@ -1698,8 +1764,8 @@ fn plugin_depends_valid(req: &String) -> Bool {
     if at <= 0 || at == req.len() - 1 {
         return false;
     }
-    let cap = req.slice(0, at);
-    let range = req.slice(at + 1, req.len());
+    let cap = plugin_byte_slice(&req, 0, at);
+    let range = plugin_byte_slice(&req, at + 1, req.len());
     return plugin_name_valid(&cap)
         && plugin_range_valid(&range);
 }
@@ -1708,7 +1774,7 @@ fn plugin_depends_cap(req: &String) -> String {
     if at < 0 {
         return plugin_copy(req);
     }
-    return req.slice(0, at);
+    return plugin_byte_slice(&req, 0, at);
 }
 fn plugin_depends_cap_seen(depends: &List<String>,
                            req: &String) -> Bool {
@@ -1885,7 +1951,7 @@ fn plugin_unmet_dependencies(reg: &PluginRegistry,
     while i < reg.plugins[at].manifest.depends.len() {
         let req = &reg.plugins[at].manifest.depends[i];
         let cap = plugin_depends_cap(req);
-        let range = req.slice(cap.len() + 1, req.len());
+        let range = plugin_byte_slice(&req, cap.len() + 1, req.len());
         let owner = plugin_capability_owner(reg, &cap);
         var met = false;
         if owner >= 0 && reg.plugins[owner].enabled
@@ -2347,7 +2413,7 @@ fn plugin_fetch_plan(reg: &PluginRegistry) -> List<String> {
             let req = &reg.plugins[i].manifest.depends[j];
             let cap = plugin_depends_cap(req);
             let at = plugin_index_of_byte(req, 64);
-            let range = req.slice(at + 1, req.len());
+            let range = plugin_byte_slice(&req, at + 1, req.len());
             let owner = plugin_capability_owner(reg, &cap);
             var met = false;
             if owner >= 0 && reg.plugins[owner].enabled {
@@ -2469,7 +2535,7 @@ fn plugin_sandbox_strip(source: &String) -> String {
                 i = i + 1;
             }
         } else {
-            out += source.slice(i, i + 1);
+            out += byte_string(source.byte_at(i));
             i = i + 1;
         }
     }
@@ -2477,7 +2543,7 @@ fn plugin_sandbox_strip(source: &String) -> String {
 }
 
 fn plugin_sandbox_starts_with(name: &String, prefix: &String) -> Bool {
-    return name.len() >= prefix.len() && name.slice(0, prefix.len()) == prefix.slice(0, prefix.len());
+    return name.len() >= prefix.len() && plugin_byte_slice(&name, 0, prefix.len()) == prefix.slice(0, prefix.len());
 }
 
 // Permission an identifier needs: "" = none, "!" = always
@@ -2596,7 +2662,7 @@ fn plugin_sandbox_import_path(line: &String) -> String {
     if j >= line.len() {
         return "";
     }
-    return line.slice(i + 1, j);
+    return plugin_byte_slice(&line, i + 1, j);
 }
 fn plugin_sandbox_audit_imports(source: &String, granted: &List<String>, allowed_imports: &List<String>) -> PluginSandboxReport {
     var violations: List<String> = [];
@@ -2612,7 +2678,7 @@ fn plugin_sandbox_audit_imports(source: &String, granted: &List<String>, allowed
         while start < line.len() && (line.byte_at(start) == 32 || line.byte_at(start) == 9) {
             start = start + 1;
         }
-        line = line.slice(start, line.len());
+        line = plugin_byte_slice(&line, start, line.len());
         if plugin_sandbox_starts_with(&line, &"import ") || plugin_sandbox_starts_with(&line, &"import\"") {
             imports.push(plugin_copy(&line));
             let path = plugin_sandbox_import_path(&line);
@@ -2679,7 +2745,7 @@ fn plugin_sandbox_audit_imports(source: &String, granted: &List<String>, allowed
                 break;
             }
         }
-        let name = stripped.slice(i, j);
+        let name = plugin_byte_slice(&stripped, i, j);
         i = j;
         if name == "import" {
             continue;

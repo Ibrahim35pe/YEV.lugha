@@ -36,6 +36,72 @@ const CC_RECUR_YEARLY: Int = 4;
 const CC_MAX_OCCURRENCES: Int = 1000;
 const CC_MINUTES_PER_DAY: Int = 1440;
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn cc_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn cc_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if cc_slice_boundary(data, lo)
+        && cc_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !cc_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !cc_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return cc_join_pieces(pieces);
+}
+fn cc_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn cc_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
@@ -51,7 +117,7 @@ fn cc_trim(s: &String) -> String {
     while end > start && cc_is_space(s.byte_at(end - 1)) {
         end = end - 1;
     }
-    return s.slice(start, end);
+    return cc_byte_slice(&s, start, end);
 }
 fn cc_lower(s: &String) -> String {
     var out = "";
@@ -60,9 +126,9 @@ fn cc_lower(s: &String) -> String {
         let b = s.byte_at(i);
         if b >= 65 && b <= 90 {
             let letters = "abcdefghijklmnopqrstuvwxyz";
-            out += letters.slice(b - 65, b - 64);
+            out += cc_byte_slice(&letters, b - 65, b - 64);
         } else {
-            out += s.slice(i, i + 1);
+            out += byte_string(s.byte_at(i));
         }
         i = i + 1;
     }
@@ -89,7 +155,7 @@ fn cc_normalize_phone(raw: &String) -> String {
     while i < raw.len() {
         let b = raw.byte_at(i);
         if b >= 48 && b <= 57 {
-            digits += raw.slice(i, i + 1);
+            digits += byte_string(raw.byte_at(i));
         } else if b == 43 {
             if plus || digits.len() > 0 {
                 return "";
@@ -104,9 +170,9 @@ fn cc_normalize_phone(raw: &String) -> String {
         i = i + 1;
     }
     if !plus && digits.len() > 2
-        && digits.slice(0, 2) == "00" {
+        && cc_byte_slice(&digits, 0, 2) == "00" {
         plus = true;
-        digits = digits.slice(2, digits.len());
+        digits = cc_byte_slice(&digits, 2, digits.len());
     }
     if digits.len() < 7 || digits.len() > 15 {
         return "";
@@ -495,7 +561,7 @@ fn cc_contact_search(book: &CcAddressBook,
     while i < q.len() {
         let b = q.byte_at(i);
         if b >= 48 && b <= 57 {
-            digits += q.slice(i, i + 1);
+            digits += byte_string(q.byte_at(i));
         }
         i = i + 1;
     }
@@ -1243,7 +1309,7 @@ fn cc_escape_vcard(s: &String) -> String {
         let b = s.byte_at(i);
         if b == 44 || b == 59 || b == 92 {
             out += "\\";
-            out += s.slice(i, i + 1);
+            out += byte_string(s.byte_at(i));
         } else if b == 10 || b == 13 {
             // CR alone is a line break to iCalendar/vCard
             // parsers: leaving it raw let a title inject whole
@@ -1256,7 +1322,7 @@ fn cc_escape_vcard(s: &String) -> String {
         } else if b < 32 || b == 127 {
             // Other controls are dropped, never emitted raw.
         } else {
-            out += s.slice(i, i + 1);
+            out += byte_string(s.byte_at(i));
         }
         i = i + 1;
     }
@@ -1455,7 +1521,7 @@ fn cc_normalized_name(name: &String) -> String {
                 last_space = true;
             }
         } else {
-            out += lowered.slice(i, i + 1);
+            out += byte_string(lowered.byte_at(i));
             last_space = false;
         }
         i = i + 1;
@@ -2000,7 +2066,7 @@ fn cc_split(s: &String, separator: Int) -> List<String> {
     var i = 0;
     while i <= s.len() {
         if i == s.len() || s.byte_at(i) == separator {
-            out.push(s.slice(start, i));
+            out.push(cc_byte_slice(&s, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -2052,9 +2118,9 @@ fn cc_parse_ical_stamp(s: &String) -> CcParseStamp {
         ok: false, epoch_min: 0, all_day: false
     };
     if s.len() == 8 {
-        let y = cc_parse_int(&s.slice(0, 4));
-        let m = cc_parse_int(&s.slice(4, 6));
-        let d = cc_parse_int(&s.slice(6, 8));
+        let y = cc_parse_int(&cc_byte_slice(&s, 0, 4));
+        let m = cc_parse_int(&cc_byte_slice(&s, 4, 6));
+        let d = cc_parse_int(&cc_byte_slice(&s, 6, 8));
         if !y.ok || !m.ok || !d.ok
             || !cc_date_valid(y.value, m.value, d.value) {
             return result;
@@ -2072,12 +2138,12 @@ fn cc_parse_ical_stamp(s: &String) -> CcParseStamp {
         if s.len() == 16 && s.byte_at(15) != 90 {
             return result;
         }
-        let y = cc_parse_int(&s.slice(0, 4));
-        let m = cc_parse_int(&s.slice(4, 6));
-        let d = cc_parse_int(&s.slice(6, 8));
-        let hh = cc_parse_int(&s.slice(9, 11));
-        let mm = cc_parse_int(&s.slice(11, 13));
-        let ss = cc_parse_int(&s.slice(13, 15));
+        let y = cc_parse_int(&cc_byte_slice(&s, 0, 4));
+        let m = cc_parse_int(&cc_byte_slice(&s, 4, 6));
+        let d = cc_parse_int(&cc_byte_slice(&s, 6, 8));
+        let hh = cc_parse_int(&cc_byte_slice(&s, 9, 11));
+        let mm = cc_parse_int(&cc_byte_slice(&s, 11, 13));
+        let ss = cc_parse_int(&cc_byte_slice(&s, 13, 15));
         if !y.ok || !m.ok || !d.ok || !hh.ok || !mm.ok || !ss.ok
             || !cc_date_valid(y.value, m.value, d.value)
             || hh.value > 23 || mm.value > 59
@@ -2128,8 +2194,8 @@ fn cc_rrule_parse(text: &String) -> CcRruleResult {
         if eq <= 0 {
             return cc_rrule_bad();
         }
-        let key = cc_lower(&part.slice(0, eq));
-        let value = part.slice(eq + 1, part.len());
+        let key = cc_lower(&cc_byte_slice(&part, 0, eq));
+        let value = cc_byte_slice(&part, eq + 1, part.len());
         if key == "freq" {
             seen_freq = true;
             let f = cc_lower(&value);
@@ -2175,10 +2241,10 @@ fn cc_rrule_parse(text: &String) -> CcRruleResult {
                         | (1 << wd);
                 } else if token.len() == 3
                     || token.len() == 4 {
-                    let code = token.slice(token.len() - 2,
+                    let code = cc_byte_slice(&token, token.len() - 2,
                                            token.len());
                     let num = cc_parse_int(
-                        &token.slice(0, token.len() - 2));
+                        &cc_byte_slice(&token, 0, token.len() - 2));
                     let wd = cc_parse_weekday_code(
                         &cc_upper(&code));
                     if !num.ok || wd < 0
@@ -2235,9 +2301,9 @@ fn cc_upper(s: &String) -> String {
         let b = s.byte_at(i);
         if b >= 97 && b <= 122 {
             let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-            out += letters.slice(b - 97, b - 96);
+            out += cc_byte_slice(&letters, b - 97, b - 96);
         } else {
-            out += s.slice(i, i + 1);
+            out += byte_string(s.byte_at(i));
         }
         i = i + 1;
     }
@@ -2266,7 +2332,7 @@ fn cc_rrule_format(r: &CcRrule) -> String {
     } else if r.until_min != 0 {
         if r.until_is_date {
             let stamp = cc_ical_stamp(r.until_min);
-            out += ";UNTIL=" + stamp.slice(0, 8);
+            out += ";UNTIL=" + cc_byte_slice(&stamp, 0, 8);
         } else {
             out += ";UNTIL=" + cc_ical_stamp(r.until_min);
         }
@@ -2598,7 +2664,7 @@ fn cc_fold_line(line: &String) -> String {
             out += "\r\n ";
             col = 1;
         }
-        out += line.slice(i, i + width);
+        out += cc_byte_slice(&line, i, i + width);
         col = col + width;
         i = i + width;
     }
@@ -2619,13 +2685,13 @@ fn cc_unfold_lines(text: &String) -> List<String> {
             var line = current;
             if line.len() > 0
                 && line.byte_at(line.len() - 1) == 13 {
-                line = line.slice(0, line.len() - 1);
+                line = cc_byte_slice(&line, 0, line.len() - 1);
             }
             if line.len() > 0
                 && (line.byte_at(0) == 32
                     || line.byte_at(0) == 9) && have {
                 lines[lines.len() - 1] = lines[lines.len() - 1]
-                    + line.slice(1, line.len());
+                    + cc_byte_slice(&line, 1, line.len());
             } else if line.len() > 0 {
                 lines.push(line);
                 have = true;
@@ -2633,7 +2699,7 @@ fn cc_unfold_lines(text: &String) -> List<String> {
             current = "";
             i = i + 1;
         } else {
-            current += text.slice(i, i + 1);
+            current += byte_string(text.byte_at(i));
             i = i + 1;
         }
     }
@@ -2649,11 +2715,11 @@ fn cc_unescape_text(s: &String) -> String {
             if next == 110 || next == 78 {
                 out += "\n";
             } else {
-                out += s.slice(i + 1, i + 2);
+                out += cc_byte_slice(&s, i + 1, i + 2);
             }
             i = i + 2;
         } else {
-            out += s.slice(i, i + 1);
+            out += byte_string(s.byte_at(i));
             i = i + 1;
         }
     }
@@ -2679,7 +2745,7 @@ fn cc_parse_property(line: &String) -> CcProperty {
             name: "", params: "", value: ""
         };
     }
-    let head = line.slice(0, colon);
+    let head = cc_byte_slice(&line, 0, colon);
     var semi = 0 - 1;
     var k = 0;
     while k < head.len() {
@@ -2691,13 +2757,13 @@ fn cc_parse_property(line: &String) -> CcProperty {
     if semi < 0 {
         return CcProperty {
             name: cc_upper(&head), params: "",
-            value: line.slice(colon + 1, line.len())
+            value: cc_byte_slice(&line, colon + 1, line.len())
         };
     }
     return CcProperty {
-        name: cc_upper(&head.slice(0, semi)),
-        params: head.slice(semi + 1, head.len()),
-        value: line.slice(colon + 1, line.len())
+        name: cc_upper(&cc_byte_slice(&head, 0, semi)),
+        params: cc_byte_slice(&head, semi + 1, head.len()),
+        value: cc_byte_slice(&line, colon + 1, line.len())
     };
 }
 struct CcVcardResult {
@@ -2744,7 +2810,7 @@ fn cc_vcard_parse(text: &String) -> CcVcardResult {
         } else if prop.name == "TEL" {
             var raw = cc_trim(&prop.value);
             if cc_lower(&raw).starts_with(&"tel:") {
-                raw = raw.slice(4, raw.len());
+                raw = cc_byte_slice(&raw, 4, raw.len());
             }
             let phone = cc_normalize_phone(&raw);
             if phone.len() == 0 {
@@ -2789,7 +2855,7 @@ fn cc_vcard_parse(text: &String) -> CcVcardResult {
             let uid = cc_trim(&prop.value);
             if uid.starts_with(&"yev-contact-") {
                 let parsed = cc_parse_int(
-                    &uid.slice(12, uid.len()));
+                    &cc_byte_slice(&uid, 12, uid.len()));
                 if parsed.ok && parsed.value > 0 {
                     contact.id = parsed.value;
                 }
@@ -2838,8 +2904,8 @@ fn cc_vcard_export(contact: &CcContact) -> String {
         i = i + 1;
     }
     if last_space > 0 {
-        given = contact.name.slice(0, last_space);
-        family = contact.name.slice(last_space + 1,
+        given = cc_byte_slice(&contact.name, 0, last_space);
+        family = cc_byte_slice(&contact.name, last_space + 1,
                                     contact.name.len());
     }
     out += cc_fold_line(&("N:" + cc_escape_vcard(&family)
@@ -2906,14 +2972,14 @@ fn cc_parse_duration_min(text: &String) -> CcParseInt {
     var sign = 1;
     if s.starts_with(&"-") {
         sign = 0 - 1;
-        s = s.slice(1, s.len());
+        s = cc_byte_slice(&s, 1, s.len());
     } else if s.starts_with(&"+") {
-        s = s.slice(1, s.len());
+        s = cc_byte_slice(&s, 1, s.len());
     }
     if !s.starts_with(&"P") {
         return result;
     }
-    s = s.slice(1, s.len());
+    s = cc_byte_slice(&s, 1, s.len());
     var total = 0;
     var any = false;
     var in_time = false;
@@ -2932,7 +2998,7 @@ fn cc_parse_duration_min(text: &String) -> CcParseInt {
         if j == i || j >= s.len() {
             return result;
         }
-        let num = cc_parse_int(&s.slice(i, j));
+        let num = cc_parse_int(&cc_byte_slice(&s, i, j));
         if !num.ok {
             return result;
         }
@@ -3247,10 +3313,10 @@ fn cc_vfreebusy_parse(text: &String) -> List<CcBusyPeriod> {
         while end < text.len() && text.byte_at(end) != 10 {
             end = end + 1;
         }
-        var line = text.slice(pos, end);
+        var line = cc_byte_slice(&text, pos, end);
         if line.len() > 0
             && line.byte_at(line.len() - 1) == 13 {
-            line = line.slice(0, line.len() - 1);
+            line = cc_byte_slice(&line, 0, line.len() - 1);
         }
         pos = end + 1;
         if !line.starts_with(&"FREEBUSY") {
@@ -3268,12 +3334,12 @@ fn cc_vfreebusy_parse(text: &String) -> List<CcBusyPeriod> {
         if colon < 0 {
             continue;
         }
-        let params = cc_upper(&line.slice(0, colon));
+        let params = cc_upper(&cc_byte_slice(&line, 0, colon));
         if params.contains(&"FBTYPE=")
             && !params.contains(&"FBTYPE=BUSY") {
             continue;
         }
-        let value = line.slice(colon + 1, line.len());
+        let value = cc_byte_slice(&line, colon + 1, line.len());
         var slash = 0 - 1;
         i = 0;
         while i < value.len() {
@@ -3287,9 +3353,9 @@ fn cc_vfreebusy_parse(text: &String) -> List<CcBusyPeriod> {
             continue;
         }
         let start = cc_parse_ical_stamp(
-            &value.slice(0, slash));
+            &cc_byte_slice(&value, 0, slash));
         let finish = cc_parse_ical_stamp(
-            &value.slice(slash + 1, value.len()));
+            &cc_byte_slice(&value, slash + 1, value.len()));
         if start.ok && finish.ok
             && finish.epoch_min > start.epoch_min {
             periods.push(CcBusyPeriod {
@@ -3644,14 +3710,14 @@ fn cc19_duration_seconds(text: &String)
     var sign = 1;
     if s.starts_with(&"-") {
         sign = 0 - 1;
-        s = s.slice(1, s.len());
+        s = cc_byte_slice(&s, 1, s.len());
     } else if s.starts_with(&"+") {
-        s = s.slice(1, s.len());
+        s = cc_byte_slice(&s, 1, s.len());
     }
     if !s.starts_with(&"P") || s.len() < 2 {
         return result;
     }
-    s = s.slice(1, s.len());
+    s = cc_byte_slice(&s, 1, s.len());
     var total = 0;
     var stage = 0;
     var any = false;
@@ -3676,7 +3742,7 @@ fn cc19_duration_seconds(text: &String)
         if j == i || j >= s.len() || j - i > 9 {
             return result;
         }
-        let num = cc_parse_int(&s.slice(i, j));
+        let num = cc_parse_int(&cc_byte_slice(&s, i, j));
         if !num.ok {
             return result;
         }

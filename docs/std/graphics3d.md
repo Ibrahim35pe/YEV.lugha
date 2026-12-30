@@ -98,9 +98,12 @@ rad=true
 
 ## Functions
 
-184 top-level functions. Methods on the types above are documented by their declarations in `std/graphics3d.yev` and by `yevc doc std/graphics3d.yev`.
+187 top-level functions. Methods on the types above are documented by their declarations in `std/graphics3d.yev` and by `yevc doc std/graphics3d.yev`.
 
 ```text
+fn g3_slice_boundary(data: &String, at: Int) -> Bool
+fn g3_byte_slice(data: &String, start: Int, end: Int) -> String
+fn g3_join_pieces(parts: List<String>) -> String
 fn g3_sin(x: Float) -> Float
 fn g3_cos(x: Float) -> Float
 fn g3_tan(x: Float) -> Float

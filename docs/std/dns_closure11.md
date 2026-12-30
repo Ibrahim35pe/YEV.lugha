@@ -125,9 +125,12 @@ u32be_len=4
 
 ## Functions
 
-296 top-level functions. Methods on the types above are documented by their declarations in `std/dns_closure11.yev` and by `yevc doc std/dns_closure11.yev`.
+299 top-level functions. Methods on the types above are documented by their declarations in `std/dns_closure11.yev` and by `yevc doc std/dns_closure11.yev`.
 
 ```text
+fn krb26_slice_boundary(data: &String, at: Int) -> Bool
+fn krb26_byte_slice(data: &String, start: Int, end: Int) -> String
+fn krb26_join_pieces(parts: List<String>) -> String
 fn dns11_copy(s: &String) -> String
 fn dns11_u32be(value: Int) -> String
 fn dns11_time48be(value: Int) -> String

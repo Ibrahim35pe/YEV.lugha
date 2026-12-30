@@ -170,9 +170,12 @@ client_gen=1
 
 ## Functions
 
-129 top-level functions. Methods on the types above are documented by their declarations in `std/mqtt_broker.yev` and by `yevc doc std/mqtt_broker.yev`.
+132 top-level functions. Methods on the types above are documented by their declarations in `std/mqtt_broker.yev` and by `yevc doc std/mqtt_broker.yev`.
 
 ```text
+fn mqtt_slice_boundary(data: &String, at: Int) -> Bool
+fn mqtt_byte_slice(data: &String, start: Int, end: Int) -> String
+fn mqttb_join_pieces(parts: List<String>) -> String
 fn mqtt_broker_auth_method(method: &String, challenge: &String, expected_data: &String) -> MqttBrokerAuthMethod
 fn mqtt_broker_clone_auth_methods( methods: &List<MqttBrokerAuthMethod>) -> List<MqttBrokerAuthMethod>
 fn mqtt_broker_config() -> MqttBrokerConfig

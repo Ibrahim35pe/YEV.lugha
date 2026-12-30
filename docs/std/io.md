@@ -22,6 +22,13 @@ list(directory)                 -> Result<List<FileInfo>, IoError>
 createDirectory(path, recursive)-> Result<(), IoError>
 watch(path)                     -> Result<Stream<FileEvent>, IoError>
 
+Process execution (closure69-b, end of this unit):
+process_run(program, args)      -> Result<ProcessResult, IoError>
+process_run_with(program, args, options)
+No shell is ever involved; see the process section
+for capture/inherit, stdin, env, cwd, timeout, output
+caps and PATH resolution rules.
+
 Types: Path, Bytes, FileInfo, FileEvent, IoError (below).
 Bytes is a validated wrapper over the core/data convention
 `List<Int>` with every element in 0..255.
@@ -151,6 +158,8 @@ valid=true
 - `struct FileInfo`
 - `enum FileEvent`
 - `struct FileWatch`
+- `struct ProcessOptions`
+- `struct ProcessResult`
 
 ## Constants
 
@@ -158,7 +167,7 @@ valid=true
 
 ## Functions
 
-60 top-level functions. Methods on the types above are documented by their declarations in `std/io.yev` and by `yevc doc std/io.yev`.
+71 top-level functions. Methods on the types above are documented by their declarations in `std/io.yev` and by `yevc doc std/io.yev`.
 
 ```text
 fn io_error_kind(error: &IoError) -> String
@@ -204,8 +213,10 @@ fn is_directory(path: &Path) -> Bool
 fn is_symbolic_link(path: &Path) -> Bool
 fn copy(source: &Path, target: &Path) -> Result<(), IoError>
 fn copy_directory(source: &Path, target: &Path) -> Result<(), IoError>
+fn io_copy_directory_depth(source: &Path, target: &Path, depth: Int) -> Result<(), IoError>
 fn move(source: &Path, target: &Path) -> Result<(), IoError>
 fn delete(path: &Path) -> Result<(), IoError>
+fn io_delete_recursive_refused(path: &Path) -> Bool
 fn delete_recursive(path: &Path) -> Result<(), IoError>
 fn io_str_cmp(a: &String, b: &String) -> Int
 fn io_clone_info(info: &FileInfo) -> FileInfo
@@ -221,4 +232,13 @@ fn watch_start(path: &Path) -> Result<FileWatch, IoError>
 fn watch_stop(watch: FileWatch) -> Unit
 fn watch(path: &Path) -> Result<Stream<FileEvent>, IoError>
 fn set_permissions(path: &Path, mode: Int) -> Result<(), IoError>
+fn process_options_new() -> ProcessOptions
+fn process_success(result: &ProcessResult) -> Bool
+fn io_process_has_nul(text: &String) -> Bool
+fn io_process_clone_list(items: &List<String>) -> List<String>
+fn io_process_path_value(options: &ProcessOptions) -> String
+fn io_process_resolve(program: &String, options: &ProcessOptions) -> Option<String>
+fn io_process_parse_int(raw: &String, pos: Int) -> (Int, Int)
+fn process_run_with(program: &String, args: &List<String>, options: &ProcessOptions) -> Result<ProcessResult, IoError>
+fn process_run(program: &String, args: &List<String>) -> Result<ProcessResult, IoError>
 ```

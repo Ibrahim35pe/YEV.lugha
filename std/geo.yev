@@ -30,6 +30,72 @@ struct GeoBBox {
 // ---- float helpers (self-contained; std modules do not import
 // each other except where noted, so names carry the geo_ prefix) ----
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn geo_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn geo_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if geo_slice_boundary(data, lo)
+        && geo_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !geo_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !geo_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return geo_join_pieces(pieces);
+}
+fn geo_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn geo_is_nan(x: Float) -> Bool {
     // Same IEEE test + runtime workaround as std/math.yev.
     return x != x || (x < 0.0 && x * 2.0 == x && (1.0 / x) < 0.0);
@@ -1632,7 +1698,7 @@ fn geo_geohash_encode(p: &GeoPoint, precision: Int) -> String {
         even = !even;
         bits = bits + 1;
         if bits == 5 {
-            out += GEO_GEOHASH_ALPHABET.slice(value, value + 1);
+            out += byte_string(GEO_GEOHASH_ALPHABET.byte_at(value));
             bits = 0;
             value = 0;
         }
@@ -1917,9 +1983,9 @@ fn geo_parse_point(text: &String) -> GeoPointParse {
     if comma < 0 {
         return bad;
     }
-    let lat = geo_parse_coord(&text.slice(0, comma), true);
+    let lat = geo_parse_coord(&geo_byte_slice(&text, 0, comma), true);
     let lon = geo_parse_coord(
-        &text.slice(comma + 1, text.len()), false);
+        &geo_byte_slice(&text, comma + 1, text.len()), false);
     if !lat.ok || !lon.ok {
         return bad;
     }
@@ -2412,8 +2478,8 @@ fn geo_json_escape(s: &String) -> String {
         } else if b < 32 {
             out += "\\u00";
             let hex = "0123456789abcdef";
-            out += hex.slice(b / 16, b / 16 + 1);
-            out += hex.slice(b % 16, b % 16 + 1);
+            out += byte_string(hex.byte_at(b / 16));
+            out += byte_string(hex.byte_at(b % 16));
         } else {
             out += byte_string(s.byte_at(i));
         }
@@ -2699,7 +2765,7 @@ fn geo_geojson_parse(text: &String) -> GeoGeometry {
         return geo_geometry_error(
             &"GeoJSON coordinates array is unbalanced");
     }
-    let coords = text.slice(start, end + 1);
+    let coords = geo_byte_slice(&text, start, end + 1);
     // closure64-b: letters inside coordinates were
     // silently skipped by the number scanner.
     var ci = 0;
@@ -3227,7 +3293,7 @@ fn geo_geojson_parse_alt(text: &String) -> GeoGeometryAlt {
         } else if in_position
             && ((b >= 48 && b <= 57) || b == 45) {
             // One number, same grammar as geo_scan_numbers.
-            let slice = text.slice(i, text.len());
+            let slice = geo_byte_slice(&text, i, text.len());
             let scanned = geo_scan_numbers(&slice, 0);
             if scanned.len() == 0 {
                 bad = "GeoJSON coordinate is not a number";
@@ -3316,7 +3382,7 @@ fn geo_wkt_parse_empty(text: &String) -> GeoGeometry {
         }
         if b >= 65 && b <= 90 {
             let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-            upper += letters.slice(b - 65, b - 64);
+            upper += geo_byte_slice(&letters, b - 65, b - 64);
         } else {
             upper += byte_string(text.byte_at(i));
         }
@@ -3483,9 +3549,9 @@ fn geo_timezone_candidates(p: &GeoPoint,
                 distance_km: out[j].distance_km
             };
             out[j] = GeoTimezoneCandidate {
-                zone: out[j - 1].zone.slice(
+                zone: geo_byte_slice(&out[j - 1].zone, 
                     0, out[j - 1].zone.len()),
-                country: out[j - 1].country.slice(
+                country: geo_byte_slice(&out[j - 1].country, 
                     0, out[j - 1].country.len()),
                 distance_km: out[j - 1].distance_km
             };
@@ -4838,7 +4904,7 @@ fn geo_json_foreign_json(text: &String,
             if out.len() > 0 {
                 out += ",";
             }
-            out += text.slice(member_start, value_end);
+            out += geo_byte_slice(&text, member_start, value_end);
         }
         i = geo_json_skip_ws(text, value_end);
         if i < text.len() && text.byte_at(i) == 44 {
@@ -4855,7 +4921,7 @@ fn geo_json_member_text(text: &String,
     if !span.ok {
         return "";
     }
-    return text.slice(span.start, span.end);
+    return geo_byte_slice(&text, span.start, span.end);
 }
 
 // Coordinate-array scan shared by the Multi* GeoJSON
@@ -4948,7 +5014,7 @@ fn geo_scan_coordinates(text: &String, span: &GeoJsonSpan,
         return geo_coord_scan_error(
             &"GeoJSON coordinates array is unbalanced");
     }
-    let coords = text.slice(span.start, span.end);
+    let coords = geo_byte_slice(&text, span.start, span.end);
     let numbers = geo_scan_numbers(&coords, 0);
     if numbers.len() != numbers_seen
         || numbers.len() % 2 != 0 {
@@ -5128,7 +5194,7 @@ fn geo_geojson_parse_any_inner(text: &String)
         var sets: List<GeoGeometrySet> = [];
         var i = 0;
         while i < elements.len() {
-            let member = text.slice(
+            let member = geo_byte_slice(&text, 
                 elements[i].start, elements[i].end);
             let inner = geo_geojson_parse_any(&member);
             if !inner.ok {
@@ -5155,9 +5221,9 @@ fn geo_geojson_parse_any_inner(text: &String)
             return geo_geometry_set_error(
                 &"GeoJSON Feature has no geometry member");
         }
-        let member = text.slice(span.start, span.end);
+        let member = geo_byte_slice(&text, span.start, span.end);
         if geo_json_skip_ws(&member, 0) < member.len()
-            && member.slice(
+            && geo_byte_slice(&member, 
                 geo_json_skip_ws(&member, 0),
                 member.len()) == "null" {
             return GeoGeometrySet {
@@ -5190,7 +5256,7 @@ fn geo_geojson_parse_any_inner(text: &String)
         var sets: List<GeoGeometrySet> = [];
         var i = 0;
         while i < elements.len() {
-            let member = text.slice(
+            let member = geo_byte_slice(&text, 
                 elements[i].start, elements[i].end);
             let inner = geo_geojson_parse_any(&member);
             if !inner.ok {
@@ -5447,7 +5513,7 @@ fn geo_geojson_geometry_set(s: &GeoGeometrySet) -> String {
     if out.byte_at(out.len() - 1) != 125 {
         return out.slice(0, out.len());
     }
-    return out.slice(0, out.len() - 1) + ","
+    return geo_byte_slice(&out, 0, out.len() - 1) + ","
         + s.foreign_json.slice(0, s.foreign_json.len())
         + "}";
 }
@@ -5461,7 +5527,7 @@ fn geo_ascii_upper(text: &String) -> String {
         let b = text.byte_at(i);
         if b >= 97 && b <= 122 {
             let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-            out += letters.slice(b - 97, b - 96);
+            out += geo_byte_slice(&letters, b - 97, b - 96);
         } else {
             out += byte_string(text.byte_at(i));
         }
@@ -5486,7 +5552,7 @@ fn geo_trim_ws(text: &String) -> String {
             || text.byte_at(to - 1) == 13) {
         to = to - 1;
     }
-    return text.slice(from, to);
+    return geo_byte_slice(&text, from, to);
 }
 // Parenthesis scan for MULTIPOINT / MULTILINESTRING /
 // MULTIPOLYGON bodies: same shape as the GeoJSON scan
@@ -5587,7 +5653,7 @@ fn geo_wkt_collection_members(text: &String, from: Int)
             depth = depth - 1;
             if depth == 0 && start >= 0 {
                 let member = geo_trim_ws(
-                    &text.slice(start, i));
+                    &geo_byte_slice(&text, start, i));
                 if member.len() > 0 {
                     out.push(member.slice(
                         0, member.len()));
@@ -5596,7 +5662,7 @@ fn geo_wkt_collection_members(text: &String, from: Int)
             }
         } else if b == 44 && depth == 1 && start >= 0 {
             let member = geo_trim_ws(
-                &text.slice(start, i));
+                &geo_byte_slice(&text, start, i));
             if member.len() > 0 {
                 out.push(member.slice(0, member.len()));
             }
@@ -5648,7 +5714,7 @@ fn geo_wkt_parse_any(text: &String) -> GeoGeometrySet {
         };
     }
     let rest = geo_trim_ws(
-        &trimmed.slice(prefix_len, trimmed.len()));
+        &geo_byte_slice(&trimmed, prefix_len, trimmed.len()));
     let rest_upper = geo_ascii_upper(&rest);
     if rest_upper == "EMPTY" {
         return GeoGeometrySet {
@@ -6236,7 +6302,7 @@ fn geo_number_token_end(text: &String, from: Int) -> Int {
 }
 fn geo_number_token_value(text: &String, from: Int,
                           to: Int) -> Float {
-    let token = text.slice(from, to);
+    let token = geo_byte_slice(&text, from, to);
     var start = 0;
     var sign = 1.0;
     if token.len() > 0 && token.byte_at(0) == 43 {
@@ -6247,7 +6313,7 @@ fn geo_number_token_value(text: &String, from: Int,
         start = 1;
     }
     // ".5" needs a leading zero for geo_scan_numbers.
-    var body = token.slice(start, token.len());
+    var body = geo_byte_slice(&token, start, token.len());
     if body.len() > 0 && body.byte_at(0) == 46 {
         body = "0" + body;
     }
@@ -6350,9 +6416,9 @@ fn geo_strip_coordinates(text: &String,
                         && out.byte_at(cut - 1) == 44 {
                         cut = cut - 1;
                     }
-                    out = out.slice(0, cut);
+                    out = geo_byte_slice(&out, 0, cut);
                 } else {
-                    out += text.slice(i, end);
+                    out += geo_byte_slice(&text, i, end);
                 }
                 i = end;
             }
@@ -6407,9 +6473,9 @@ fn geo_geojson_strip_alt(text: &String,
         }
         return GeoAltStrip {
             ok: true, error: "",
-            text: text.slice(0, span.start)
+            text: geo_byte_slice(&text, 0, span.start)
                 + stripped.text
-                + text.slice(span.end, text.len())
+                + geo_byte_slice(&text, span.end, text.len())
         };
     }
     if kind == "GeometryCollection"
@@ -6433,13 +6499,13 @@ fn geo_geojson_strip_alt(text: &String,
                 text: text.slice(0, text.len())
             };
         }
-        var out = text.slice(0, elements[0].start);
+        var out = geo_byte_slice(&text, 0, elements[0].start);
         var i = 0;
         while i < elements.len() {
             if i > 0 {
                 out += ",";
             }
-            let member = text.slice(
+            let member = geo_byte_slice(&text, 
                 elements[i].start, elements[i].end);
             let inner = geo_geojson_strip_alt(
                 &member, altitudes);
@@ -6449,7 +6515,7 @@ fn geo_geojson_strip_alt(text: &String,
             out += inner.text;
             i = i + 1;
         }
-        out += text.slice(
+        out += geo_byte_slice(&text, 
             elements[elements.len() - 1].end,
             text.len());
         return GeoAltStrip {
@@ -6466,10 +6532,10 @@ fn geo_geojson_strip_alt(text: &String,
                 text: text.slice(0, text.len())
             };
         }
-        let member = text.slice(span.start, span.end);
+        let member = geo_byte_slice(&text, span.start, span.end);
         let first = geo_json_skip_ws(&member, 0);
         if first < member.len()
-            && member.slice(first, member.len())
+            && geo_byte_slice(&member, first, member.len())
                 == "null" {
             return GeoAltStrip {
                 ok: true, error: "",
@@ -6483,9 +6549,9 @@ fn geo_geojson_strip_alt(text: &String,
         }
         return GeoAltStrip {
             ok: true, error: "",
-            text: text.slice(0, span.start)
+            text: geo_byte_slice(&text, 0, span.start)
                 + inner.text
-                + text.slice(span.end, text.len())
+                + geo_byte_slice(&text, span.end, text.len())
         };
     }
     return GeoAltStrip {
@@ -6749,7 +6815,7 @@ fn geo_geojson_geometry_set_alt(
     if out.byte_at(out.len() - 1) != 125 {
         return out.slice(0, out.len());
     }
-    return out.slice(0, out.len() - 1) + ","
+    return geo_byte_slice(&out, 0, out.len() - 1) + ","
         + s.foreign_json.slice(0, s.foreign_json.len())
         + "}";
 }
@@ -6814,7 +6880,7 @@ fn geo_wkt_parse_any_dim(text: &String)
         }
         srid = value;
         rest = geo_trim_ws(
-            &rest.slice(i + 1, rest.len()));
+            &geo_byte_slice(&rest, i + 1, rest.len()));
         upper = geo_ascii_upper(&rest);
     }
     // Find dimension markers after type names and remove
@@ -6863,7 +6929,7 @@ fn geo_wkt_parse_any_dim(text: &String)
                         && (k + 1 >= rest.len()
                             || !geo_is_letter(
                                 rest.byte_at(k + 1))) {
-                        marker = upper.slice(k, k + 1);
+                        marker = byte_string(upper.byte_at(k));
                         marker_end = k + 1;
                     }
                     if marker.len() > 0 {
@@ -6874,14 +6940,14 @@ fn geo_wkt_parse_any_dim(text: &String)
                         }
                         dimension = marker.slice(
                             0, marker.len());
-                        cleaned += rest.slice(i, j);
+                        cleaned += geo_byte_slice(&rest, i, j);
                         cleaned += " ";
                         i = marker_end;
                         matched = true;
                     } else if j >= rest.len()
                         || !geo_is_letter(
                             rest.byte_at(j)) {
-                        cleaned += rest.slice(i, j);
+                        cleaned += geo_byte_slice(&rest, i, j);
                         i = j;
                         matched = true;
                     }
@@ -6930,7 +6996,7 @@ fn geo_wkt_parse_any_dim(text: &String)
                     &cleaned, i, end);
             }
             if group_count <= 2 {
-                stripped += cleaned.slice(i, end);
+                stripped += geo_byte_slice(&cleaned, i, end);
             }
             i = end;
         } else {

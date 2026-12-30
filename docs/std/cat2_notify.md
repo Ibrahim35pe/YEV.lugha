@@ -21,7 +21,38 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_notify.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_notify.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_notify.yev (see docs/std/cat2_notify.md).
+// Build and run: yevc run examples/std/cat2_notify.yev
+// Expected stdout:
+// due=1:2
+// backoff=4000
+// quiet=true
+import "../../std/cat2_notify.yev";
+
+fn main() -> Int {
+    var items: List<Cat2Notification> = [];
+    items.push(cat2_notify_new(1, &"normal", &"body", 1000, 0, &"k1"));
+    items.push(cat2_notify_new(2, &"urgent", &"body", 1000, 2, &"k2"));
+    let due = cat2_notify_due_ids(&items, 2000, 23, 22, 7);
+    println("due=" + to_string(due.len()) + ":" + to_string(due[0]));
+    var job = cat2_job_new(1, &"sync", 1000, 60000, 5, 1000);
+    job.attempts = 2;
+    println("backoff=" + to_string(cat2_job_backoff_ms(&job)));
+    println("quiet=" + to_string(cat2_notify_in_quiet_hours(23, 22, 7)));
+    return 0;
+}
+```
+
+Output:
+
+```output
+due=1:2
+backoff=4000
+quiet=true
+```
 
 ## Types
 

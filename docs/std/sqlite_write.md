@@ -318,9 +318,11 @@ u16_len=2
 
 ## Functions
 
-697 top-level functions. Methods on the types above are documented by their declarations in `std/sqlite_write.yev` and by `yevc doc std/sqlite_write.yev`.
+699 top-level functions. Methods on the types above are documented by their declarations in `std/sqlite_write.yev` and by `yevc doc std/sqlite_write.yev`.
 
 ```text
+fn sqlitew_slice_boundary(data: &String, at: Int) -> Bool
+fn sqlitew_byte_slice(data: &String, start: Int, end: Int) -> String
 fn sqlitew_null() -> SqliteValue
 fn sqlitew_int(v: Int) -> SqliteValue
 fn sqlitew_real(v: Float) -> SqliteValue

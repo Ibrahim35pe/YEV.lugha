@@ -56,6 +56,72 @@
 import "dns.yev";
 import "http2.yev";
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn krb26_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn krb26_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if krb26_slice_boundary(data, lo)
+        && krb26_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !krb26_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !krb26_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return krb26_join_pieces(pieces);
+}
+fn krb26_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn dns11_copy(s: &String) -> String {
     return s.slice(0, s.len());
 }
@@ -114,8 +180,8 @@ fn dns11_append_tsig(message: &String, key_name: &String,
         + dns_u16be(0) + dns_u16be(0)
         + dns_u16be(rdata.len()) + rdata;
     let ar = dns_read_u16(message, 10) + 1;
-    return message.slice(0, 10) + dns_u16be(ar)
-        + message.slice(12, message.len()) + record;
+    return krb26_byte_slice(&message, 0, 10) + dns_u16be(ar)
+        + krb26_byte_slice(&message, 12, message.len()) + record;
 }
 // MAC input for a subsequent envelope message: prior MAC
 // length-prefixed, unsigned intermediaries in order,
@@ -410,7 +476,7 @@ fn dns11_envelope_verify_next(
     if !crypto_ct_equal(
             &crypto_bytes_of(&info.mac),
             &crypto_bytes_of(
-                &expected.slice(0, info.mac.len()))) {
+                &krb26_byte_slice(&expected, 0, info.mac.len()))) {
         return dns11_envelope_fail(
             16, &"TSIG envelope MAC mismatch");
     }
@@ -643,7 +709,7 @@ fn dns11_tkey_parse(message: &String) -> Dns11Tkey {
                         &"truncated TKEY key data");
                 }
                 let key_data =
-                    message.slice(at, at + key_size);
+                    krb26_byte_slice(&message, at, at + key_size);
                 at = at + key_size;
                 let other_size =
                     dns_read_u16(message, at);
@@ -663,7 +729,7 @@ fn dns11_tkey_parse(message: &String) -> Dns11Tkey {
                     expiration: expiration,
                     mode: mode, error_code: error_code,
                     key_data: key_data,
-                    other: message.slice(
+                    other: krb26_byte_slice(&message, 
                         at, at + other_size)
                 };
             }
@@ -846,7 +912,7 @@ fn dns11_doh2_parse_response(status: Int,
     let wanted = "application/dns-message";
     var type_ok = false;
     if content_type.len() >= wanted.len()
-        && &content_type.slice(0, wanted.len())
+        && &krb26_byte_slice(&content_type, 0, wanted.len())
             == &wanted {
         type_ok = content_type.len() == wanted.len()
             || content_type.byte_at(wanted.len()) == 59
@@ -1052,7 +1118,7 @@ fn dns11_key_parse_rdata(rdata: &String) -> Dns11KeyRr {
         flags: dns_read_u16(rdata, 0),
         protocol: rdata.byte_at(2),
         algorithm: rdata.byte_at(3),
-        public_key: rdata.slice(4, rdata.len())
+        public_key: krb26_byte_slice(&rdata, 4, rdata.len())
     };
 }
 // A message carrying one KEY RR in the additional
@@ -1146,7 +1212,7 @@ fn dns11_key_parse_message(message: &String)
                         "KEY class/TTL must be ANY/0"));
                 }
                 var parsed = dns11_key_parse_rdata(
-                    &message.slice(pos, pos + rdlen));
+                    &krb26_byte_slice(&message, pos, pos + rdlen));
                 if !parsed.ok {
                     return dns11_key_error(&parsed.error);
                 }
@@ -1280,7 +1346,7 @@ fn dns11_dh_key_decode(public_key: &String)
             return dns11_dh_error(
                 &"truncated DH field");
         }
-        fields.push(public_key.slice(pos, pos + size));
+        fields.push(krb26_byte_slice(&public_key, pos, pos + size));
         pos = pos + size;
         i = i + 1;
     }
@@ -1387,7 +1453,7 @@ fn dns11_bigint_strip(s: &String) -> String {
     while i + 1 < s.len() && s.byte_at(i) == 0 {
         i = i + 1;
     }
-    return s.slice(i, s.len());
+    return krb26_byte_slice(&s, i, s.len());
 }
 // Prime minus one, same byte length (prime >= 3 here).
 fn dns11_bigint_minus_one(s: &String) -> String {
@@ -1953,7 +2019,7 @@ fn krb26_dk(key: &Krb26Key, constant: &String) -> String {
         }
         out += krb26_copy(&cur);
     }
-    return out.slice(0, key.key.len());
+    return krb26_byte_slice(&out, 0, key.key.len());
 }
 fn krb26_usage_constant(usage: Int, kind: Int) -> String {
     // 4-octet big-endian usage || one kind octet
@@ -1989,7 +2055,7 @@ fn krb26_cts_encrypt(key: &String,
     var prev = krb26_zeros(16);
     var i = 0;
     while i < blocks {
-        let block = padded.slice(i * 16, i * 16 + 16);
+        let block = krb26_byte_slice(&padded, i * 16, i * 16 + 16);
         let enc = krb26_aes_block(key,
             &krb26_xor(&block, &prev), true);
         if enc.len() != 16 {
@@ -2000,7 +2066,7 @@ fn krb26_cts_encrypt(key: &String,
         i = i + 1;
     }
     if blocks == 1 {
-        return cipher[0].slice(0, n);
+        return krb26_byte_slice(&cipher[0], 0, n);
     }
     // CS3: swap the last two ciphertext blocks, then
     // truncate the final (partial) block.
@@ -2012,7 +2078,7 @@ fn krb26_cts_encrypt(key: &String,
     }
     out += cipher[blocks - 1];
     let tail = n - (blocks - 1) * 16;
-    out += cipher[blocks - 2].slice(0, tail);
+    out += krb26_byte_slice(&cipher[blocks - 2], 0, tail);
     return out;
 }
 fn krb26_cts_decrypt(key: &String,
@@ -2024,15 +2090,15 @@ fn krb26_cts_decrypt(key: &String,
     let blocks = (n + 15) / 16;
     if blocks == 1 {
         let dec = krb26_aes_block(key, ciphertext, false);
-        return dec.slice(0, n);
+        return krb26_byte_slice(&dec, 0, n);
     }
     let tail = n - (blocks - 1) * 16;
     // Undo CS3: the penultimate wire block is the last
     // CBC block; the truncated tail is the head of the
     // block before it.
-    let last_full = ciphertext.slice((blocks - 2) * 16,
+    let last_full = krb26_byte_slice(&ciphertext, (blocks - 2) * 16,
                                      (blocks - 1) * 16);
-    let tail_part = ciphertext.slice((blocks - 1) * 16, n);
+    let tail_part = krb26_byte_slice(&ciphertext, (blocks - 1) * 16, n);
     // Decrypt last_full to recover the padded final
     // plaintext block XOR the previous ciphertext.
     let dec_last = krb26_aes_block(key, &last_full, false);
@@ -2050,7 +2116,7 @@ fn krb26_cts_decrypt(key: &String,
     var cipher: List<String> = [];
     i = 0;
     while i < blocks - 2 {
-        cipher.push(ciphertext.slice(i * 16, i * 16 + 16));
+        cipher.push(krb26_byte_slice(&ciphertext, i * 16, i * 16 + 16));
         i = i + 1;
     }
     cipher.push(prev_block);
@@ -2067,7 +2133,7 @@ fn krb26_cts_decrypt(key: &String,
         prev = krb26_copy(&cipher[i]);
         i = i + 1;
     }
-    return out.slice(0, n);
+    return krb26_byte_slice(&out, 0, n);
 }
 
 // ---- RFC 3961 simplified-profile encrypt/decrypt ----
@@ -2093,7 +2159,7 @@ fn krb26_encrypt(key: &Krb26Key, usage: Int,
         return "";
     }
     let mac = krb26_hmac_sha1(&ki.key, &plain);
-    return cipher + mac.slice(0, 12);
+    return cipher + krb26_byte_slice(&mac, 0, 12);
 }
 fn krb26_decrypt(key: &Krb26Key, usage: Int,
                  ciphertext: &String) -> String {
@@ -2109,20 +2175,20 @@ fn krb26_decrypt(key: &Krb26Key, usage: Int,
     if !krb26_key_valid(&ke) || !krb26_key_valid(&ki) {
         return "";
     }
-    let body = ciphertext.slice(0, ciphertext.len() - 12);
-    let mac = ciphertext.slice(ciphertext.len() - 12,
+    let body = krb26_byte_slice(&ciphertext, 0, ciphertext.len() - 12);
+    let mac = krb26_byte_slice(&ciphertext, ciphertext.len() - 12,
                                ciphertext.len());
     let plain = krb26_cts_decrypt(&ke.key, &body);
     if plain.len() != body.len() || plain.len() < 16 {
         return "";
     }
-    let expected = krb26_hmac_sha1(&ki.key, &plain)
-        .slice(0, 12);
+    let mac_full = krb26_hmac_sha1(&ki.key, &plain);
+    let expected = krb26_byte_slice(&mac_full, 0, 12);
     if !crypto_ct_equal(&crypto_bytes_of(&mac),
                          &crypto_bytes_of(&expected)) {
         return "";
     }
-    return plain.slice(16, plain.len());
+    return krb26_byte_slice(&plain, 16, plain.len());
 }
 // Checksum (Kc derivation, HMAC-SHA1-96).
 fn krb26_checksum(key: &Krb26Key, usage: Int,
@@ -2134,7 +2200,8 @@ fn krb26_checksum(key: &Krb26Key, usage: Int,
     if !krb26_key_valid(&kc) {
         return "";
     }
-    return krb26_hmac_sha1(&kc.key, data).slice(0, 12);
+    let mac_full = krb26_hmac_sha1(&kc.key, data);
+    return krb26_byte_slice(&mac_full, 0, 12);
 }
 fn krb26_random_confounder() -> String {
     match crypto_os_random(16) {
@@ -2172,7 +2239,7 @@ fn krb26_pbkdf2_sha1(password: &String, salt: &String,
         out += t;
         block_index = block_index + 1;
     }
-    return out.slice(0, out_len);
+    return krb26_byte_slice(&out, 0, out_len);
 }
 fn krb26_string_to_key(etype: Int, password: &String,
                        salt: &String,
@@ -2435,7 +2502,7 @@ fn krb26_read_tlv(data: &String, at: Int) -> Krb26Tlv {
     }
     return Krb26Tlv {
         ok: true, tag: tag,
-        content: data.slice(pos, pos + length),
+        content: krb26_byte_slice(&data, pos, pos + length),
         next: pos + length
     };
 }
@@ -3560,7 +3627,7 @@ fn krb26_gss_parse_init_token(token: &String) -> String {
         || app.content.byte_at(12) != 0 {
         return "";
     }
-    return app.content.slice(13, app.content.len());
+    return krb26_byte_slice(&app.content, 13, app.content.len());
 }
 fn krb26_gss_seq_bytes(seq: Int) -> String {
     var out = "";
@@ -3628,7 +3695,7 @@ fn krb26_gss_verify_mic(key: &Krb26Key, token: &String,
     if from_acceptor != expect_acceptor {
         return krb26_bad_gss_mic();
     }
-    let header = token.slice(0, 16);
+    let header = krb26_byte_slice(&token, 0, 16);
     let usage = if from_acceptor {
         KRB26_USAGE_GSS_ACCEPTOR_SIGN
     } else {
@@ -3637,7 +3704,7 @@ fn krb26_gss_verify_mic(key: &Krb26Key, token: &String,
     let expected = krb26_checksum(key, usage,
         &(krb26_copy(message) + header));
     if !crypto_ct_equal(
-            &crypto_bytes_of(&token.slice(16, 28)),
+            &crypto_bytes_of(&krb26_byte_slice(&token, 16, 28)),
             &crypto_bytes_of(&expected)) {
         return krb26_bad_gss_mic();
     }
@@ -3740,14 +3807,14 @@ fn krb26_gss_unwrap(key: &Krb26Key, token: &String,
         if ec != 12 || token.len() < 16 + ec {
             return krb26_bad_gss_unwrap();
         }
-        let data = token.slice(16, token.len() - ec);
-        var header_zero = token.slice(0, 4)
-            + krb26_zeros(4) + token.slice(8, 16);
+        let data = krb26_byte_slice(&token, 16, token.len() - ec);
+        var header_zero = krb26_byte_slice(&token, 0, 4)
+            + krb26_zeros(4) + krb26_byte_slice(&token, 8, 16);
         let expected = krb26_checksum(key, usage,
             &(krb26_copy(&data) + header_zero));
         if !crypto_ct_equal(
                 &crypto_bytes_of(
-                    &token.slice(token.len() - ec,
+                    &krb26_byte_slice(&token, token.len() - ec,
                                  token.len())),
                 &crypto_bytes_of(&expected)) {
             return krb26_bad_gss_unwrap();
@@ -3758,31 +3825,31 @@ fn krb26_gss_unwrap(key: &Krb26Key, token: &String,
             sealed: false, data: data
         };
     }
-    var body = token.slice(16, token.len());
+    var body = krb26_byte_slice(&token, 16, token.len());
     if rrc > 0 {
         if rrc >= body.len() {
             return krb26_bad_gss_unwrap();
         }
         // Undo the right rotation of the encrypted part.
-        body = body.slice(body.len() - rrc, body.len())
-            + body.slice(0, body.len() - rrc);
+        body = krb26_byte_slice(&body, body.len() - rrc, body.len())
+            + krb26_byte_slice(&body, 0, body.len() - rrc);
     }
     let plain = krb26_decrypt(key, usage, &body);
     if plain.len() < 16 + ec {
         return krb26_bad_gss_unwrap();
     }
     // Trailer is the header with EC/RRC zeroed.
-    let trailer = plain.slice(plain.len() - 16,
+    let trailer = krb26_byte_slice(&plain, plain.len() - 16,
                               plain.len());
-    let header_zero = token.slice(0, 4) + krb26_zeros(4)
-        + token.slice(8, 16);
+    let header_zero = krb26_byte_slice(&token, 0, 4) + krb26_zeros(4)
+        + krb26_byte_slice(&token, 8, 16);
     if &trailer != &header_zero {
         return krb26_bad_gss_unwrap();
     }
     return Krb26GssUnwrap {
         ok: true, seq: seq,
         from_acceptor: from_acceptor, sealed: true,
-        data: plain.slice(0, plain.len() - 16 - ec)
+        data: krb26_byte_slice(&plain, 0, plain.len() - 16 - ec)
     };
 }
 
@@ -3853,8 +3920,8 @@ fn krb26_gss_tsig_sign(message: &String,
         + dns_u16be(0) + dns_u16be(0)
         + dns_u16be(rdata.len()) + rdata;
     let ar = dns_read_u16(message, 10) + 1;
-    return message.slice(0, 10) + dns_u16be(ar)
-        + message.slice(12, message.len()) + record;
+    return krb26_byte_slice(&message, 0, 10) + dns_u16be(ar)
+        + krb26_byte_slice(&message, 12, message.len()) + record;
 }
 struct Krb26GssTsigResult {
     ok: Bool,
@@ -3948,7 +4015,7 @@ fn krb26_tcp_unframe(data: &String) -> Krb26TcpFrame {
         return krb26_bad_tcp_frame();
     }
     return Krb26TcpFrame {
-        ok: true, message: data.slice(4, 4 + n),
+        ok: true, message: krb26_byte_slice(&data, 4, 4 + n),
         consumed: 4 + n
     };
 }

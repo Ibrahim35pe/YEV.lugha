@@ -24415,6 +24415,7 @@ fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
             pre = pre + "\n";
         }
         p = expect(ctx, src, p, &"=>");
+        let body_pos: Int = p;
         ctx.want = if want >= 0 {
             want
         } else if inferred_ty >= 0
@@ -24454,6 +24455,17 @@ fn compile_match(ctx: &mut Ctx, src: &String, pos: Int) -> Res {
         ctx.count = saved_count;
         ctx.next_slot = saved_next;
         let body_ty: Int = body_r.ty;
+        // Empty-list first arm with no expected type stays
+        // rejected, as in Stage 0 (see the inferred_ty
+        // comment above): the sibling placeholder type
+        // must not let a later arm rescue it, because
+        // Stage 0 cannot guess a pattern-bound sibling.
+        if want < 0 && arm_tys.len() == 0 && body_ty >= 0
+            && ctx.tys_kind[body_ty] == 1
+            && ty_is_sibling_unknown(ctx, ctx.tys_aux1[body_ty]) {
+            return die_res(src, body_pos,
+                &"cannot infer element type of empty list; annotate the type");
+        }
         if inferred_ty < 0 && body_ty >= 0
             && body_ty != TY_UNIT && !body_diverges {
             inferred_ty = body_ty;

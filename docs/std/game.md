@@ -132,9 +132,11 @@ roll=2
 
 ## Functions
 
-252 top-level functions. Methods on the types above are documented by their declarations in `std/game.yev` and by `yevc doc std/game.yev`.
+254 top-level functions. Methods on the types above are documented by their declarations in `std/game.yev` and by `yevc doc std/game.yev`.
 
 ```text
+fn game_slice_boundary(data: &String, at: Int) -> Bool
+fn game_byte_slice(data: &String, start: Int, end: Int) -> String
 fn game_world_new(width: Float, height: Float) -> GameWorld
 fn game_world_seed(world: &mut GameWorld, seed: Int) -> Unit
 fn game_rand_next(world: &mut GameWorld) -> Int

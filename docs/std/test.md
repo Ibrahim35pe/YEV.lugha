@@ -146,9 +146,11 @@ failed=0
 
 ## Functions
 
-75 top-level functions. Methods on the types above are documented by their declarations in `std/test.yev` and by `yevc doc std/test.yev`.
+77 top-level functions. Methods on the types above are documented by their declarations in `std/test.yev` and by `yevc doc std/test.yev`.
 
 ```text
+fn test_slice_boundary(data: &String, at: Int) -> Bool
+fn test_byte_slice(data: &String, start: Int, end: Int) -> String
 fn test_context_new(name: &String, seed: Int) -> TestContext
 fn test_contains(haystack: &String, needle: &String) -> Bool
 fn test_record(ctx: &mut TestContext, name: &String, ok: Bool, detail: &String) -> Bool

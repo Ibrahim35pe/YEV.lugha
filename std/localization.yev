@@ -59,6 +59,52 @@ struct LocCatalog {
 
 // Decode UTF-8 into codepoints. Invalid bytes become U+FFFD and
 // consume one byte, so decoding never fails or loops.
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn loc_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn loc_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if loc_slice_boundary(data, lo)
+        && loc_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !loc_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !loc_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return loc_join_pieces(pieces);
+}
 fn loc_utf8_decode(s: &String) -> List<Int> {
     var out: List<Int> = [];
     var i = 0;
@@ -374,7 +420,7 @@ fn loc_language_of(locale: &String) -> String {
     while i < locale.len() {
         let b = locale.byte_at(i);
         if b == 45 || b == 95 {
-            return loc_lower(&locale.slice(0, i));
+            return loc_lower(&loc_byte_slice(&locale, 0, i));
         }
         i = i + 1;
     }
@@ -390,7 +436,7 @@ fn loc_subtags(locale: &String) -> List<String> {
         if i == locale.len() || locale.byte_at(i) == 45
             || locale.byte_at(i) == 95 {
             if i > start {
-                out.push(locale.slice(start, i));
+                out.push(loc_byte_slice(&locale, start, i));
             }
             start = i + 1;
         }
@@ -440,8 +486,8 @@ fn loc_title(s: &String) -> String {
     if s.len() == 0 {
         return "";
     }
-    var out = loc_upper(&s.slice(0, 1));
-    out += loc_lower(&s.slice(1, s.len()));
+    var out = loc_upper(&loc_byte_slice(&s, 0, 1));
+    out += loc_lower(&loc_byte_slice(&s, 1, s.len()));
     return out;
 }
 // Region subtag (2 letters or 3 digits, after any script):
@@ -536,7 +582,7 @@ fn loc_lower(s: &String) -> String {
         if b >= 65 && b <= 90 {
             pieces.push(byte_string(b + 32));
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         }
         i = i + 1;
     }
@@ -550,7 +596,7 @@ fn loc_upper(s: &String) -> String {
         if b >= 97 && b <= 122 {
             pieces.push(byte_string(b - 32));
         } else {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         }
         i = i + 1;
     }
@@ -614,7 +660,7 @@ fn loc_split_on(s: &String, sep: Int) -> List<String> {
     var i = 0;
     while i <= s.len() {
         if i == s.len() || s.byte_at(i) == sep {
-            out.push(s.slice(start, i));
+            out.push(loc_byte_slice(&s, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -864,7 +910,7 @@ fn loc_apply_pattern(pattern: &String, number: &String,
             out += symbol.slice(0, symbol.len());
             i = i + 3;
         } else {
-            out += pattern.slice(i, i + 1);
+            out += byte_string(pattern.byte_at(i));
             i = i + 1;
         }
     }
@@ -1040,10 +1086,10 @@ fn loc_format(template: &String, names: &List<String>,
                 j = j + 1;
             }
             if j >= template.len() {
-                pieces.push(template.slice(i, template.len()));
+                pieces.push(loc_byte_slice(&template, i, template.len()));
                 i = template.len();
             } else {
-                let name = template.slice(i + 1, j);
+                let name = loc_byte_slice(&template, i + 1, j);
                 var found = false;
                 var k = 0;
                 while k < names.len() && k < values.len() {
@@ -1057,12 +1103,12 @@ fn loc_format(template: &String, names: &List<String>,
                     }
                 }
                 if !found {
-                    pieces.push(template.slice(i, j + 1));
+                    pieces.push(loc_byte_slice(&template, i, j + 1));
                 }
                 i = j + 1;
             }
         } else {
-            pieces.push(template.slice(i, i + 1));
+            pieces.push(byte_string(template.byte_at(i)));
             i = i + 1;
         }
     }
@@ -1823,7 +1869,7 @@ fn loc_group_digits(loc: &LocLocale, raw: &String) -> String {
         if start < 0 {
             start = 0;
         }
-        pieces.push(raw.slice(start, end));
+        pieces.push(loc_byte_slice(&raw, start, end));
         end = start;
         size = secondary;
     }
@@ -1842,7 +1888,7 @@ fn loc_format_int_data(loc: &LocLocale, n: Int) -> String {
     let negative = n < 0;
     var magnitude_text = loc_int_to_string(n);
     if negative {
-        magnitude_text = magnitude_text.slice(
+        magnitude_text = loc_byte_slice(&magnitude_text, 
             1, magnitude_text.len());
     }
     let grouped = loc_group_digits(loc, &magnitude_text);
@@ -1918,20 +1964,20 @@ fn loc_format_decimal_data(loc: &LocLocale, value: Float,
         var digits_text = "";
         var r = rev.len() - 1;
         while r >= 0 {
-            digits_text += rev.slice(r, r + 1);
+            digits_text += byte_string(rev.byte_at(r));
             r = r - 1;
         }
         while digits_text.len() <= places {
             digits_text = "0" + digits_text;
         }
-        let int_text = digits_text.slice(
+        let int_text = loc_byte_slice(&digits_text, 
             0, digits_text.len() - places);
         var large_out = loc_digits_base(loc.digit_base,
             &loc_group_digits(loc, &int_text));
         if places > 0 {
             large_out += loc_field(loc, 3);
             large_out += loc_digits_base(loc.digit_base,
-                &digits_text.slice(
+                &loc_byte_slice(&digits_text, 
                     digits_text.len() - places,
                     digits_text.len()));
         }
@@ -2241,7 +2287,7 @@ fn loc_relative_time_unit(locale: &String, count: Int,
             out += loc_format_int_data(&loc, magnitude);
             i = i + 3;
         } else {
-            out += pattern.slice(i, i + 1);
+            out += byte_string(pattern.byte_at(i));
             i = i + 1;
         }
     }
@@ -2326,7 +2372,7 @@ fn loc_list_template(template: &String,
             }
             i = i + 3;
         } else {
-            out += template.slice(i, i + 1);
+            out += byte_string(template.byte_at(i));
             i = i + 1;
         }
     }
@@ -3230,7 +3276,7 @@ fn loc_currency_is_known(code: &String) -> Bool {
         + "XOF XPF XSU YER ZAR ZMW ZWG ZWL";
     var i = 0;
     while i + 3 <= codes.len() {
-        if codes.slice(i, i + 3) == c {
+        if loc_byte_slice(&codes, i, i + 3) == c {
             return true;
         }
         i = i + 4;
@@ -3556,9 +3602,9 @@ fn loc_compact_render(loc: &LocLocale, locale: &String,
     var suffix_zero = sep.slice(0, sep.len());
     suffix_zero += zero.slice(0, zero.len());
     if text.len() > suffix_zero.len()
-        && text.slice(text.len() - suffix_zero.len(),
+        && loc_byte_slice(&text, text.len() - suffix_zero.len(),
                       text.len()) == suffix_zero {
-        text = text.slice(0, text.len() - suffix_zero.len());
+        text = loc_byte_slice(&text, 0, text.len() - suffix_zero.len());
     }
     var prefix = loc_subfield(loc, 28, base_index + 1);
     var suffix = loc_subfield(loc, 28, base_index + 2);
@@ -3581,9 +3627,9 @@ fn loc_compact_render(loc: &LocLocale, locale: &String,
                 && variant.byte_at(split_at) != 2 {
                 split_at = split_at + 1;
             }
-            prefix = variant.slice(0, split_at);
+            prefix = loc_byte_slice(&variant, 0, split_at);
             if split_at < variant.len() {
-                suffix = variant.slice(
+                suffix = loc_byte_slice(&variant, 
                     split_at + 1, variant.len());
             }
         }
@@ -3732,7 +3778,7 @@ fn loc_trim_spaces(s: &String) -> String {
         && (s.byte_at(hi - 1) == 32 || s.byte_at(hi - 1) == 9) {
         hi = hi - 1;
     }
-    return s.slice(lo, hi);
+    return loc_byte_slice(&s, lo, hi);
 }
 // q value per-mille from a parameter list like ";q=0.8" (1000
 // when absent or unparsable, 0 for q=0).
@@ -3800,7 +3846,7 @@ fn loc_negotiate(available: &List<String>,
         if i == accept_language.len()
             || accept_language.byte_at(i) == 44 {
             let entry = loc_trim_spaces(
-                &accept_language.slice(start, i));
+                &loc_byte_slice(&accept_language, start, i));
             if entry.len() > 0 {
                 var semi = entry.len();
                 var j = 0;
@@ -3810,9 +3856,9 @@ fn loc_negotiate(available: &List<String>,
                     }
                     j = j + 1;
                 }
-                let tag = loc_trim_spaces(&entry.slice(0, semi));
+                let tag = loc_trim_spaces(&loc_byte_slice(&entry, 0, semi));
                 let q = loc_q_milli(
-                    &entry.slice(semi, entry.len()));
+                    &loc_byte_slice(&entry, semi, entry.len()));
                 if tag.len() > 0 && q > 0 {
                     tags.push(tag);
                     qs.push(q);
@@ -4029,7 +4075,7 @@ fn loc_mf_read_word(parser: &mut LocMfParser) -> String {
         }
         parser.pos = parser.pos + 1;
     }
-    return parser.text.slice(start, parser.pos);
+    return loc_byte_slice(&parser.text, start, parser.pos);
 }
 fn loc_mf_parse_message(parser: &mut LocMfParser,
                         stop_at_brace: Bool,
@@ -4061,8 +4107,7 @@ fn loc_mf_parse_message(parser: &mut LocMfParser,
                 parser.pos = parser.pos + 1;
                 while parser.pos < parser.text.len()
                     && parser.text.byte_at(parser.pos) != 39 {
-                    pieces.push(parser.text.slice(
-                        parser.pos, parser.pos + 1));
+                    pieces.push(byte_string(parser.text.byte_at(parser.pos)));
                     parser.pos = parser.pos + 1;
                 }
                 if parser.pos < parser.text.len() {
@@ -4073,8 +4118,7 @@ fn loc_mf_parse_message(parser: &mut LocMfParser,
                 parser.pos = parser.pos + 1;
             }
         } else {
-            pieces.push(parser.text.slice(
-                parser.pos, parser.pos + 1));
+            pieces.push(byte_string(parser.text.byte_at(parser.pos)));
             parser.pos = parser.pos + 1;
         }
     }
@@ -4137,7 +4181,7 @@ fn loc_mf_parse_argument(parser: &mut LocMfParser,
                 parser.pos = parser.pos + 1;
             }
             style = loc_trim_spaces(
-                &parser.text.slice(start, parser.pos));
+                &loc_byte_slice(&parser.text, start, parser.pos));
         }
         if parser.pos < parser.text.len()
             && parser.text.byte_at(parser.pos) == 125 {
@@ -4176,9 +4220,9 @@ fn loc_mf_parse_argument(parser: &mut LocMfParser,
         }
         let selector = loc_mf_read_word(parser);
         if selector.len() > 7
-            && selector.slice(0, 7) == "offset:" {
+            && loc_byte_slice(&selector, 0, 7) == "offset:" {
             offset = loc_parse_small_int(
-                &selector.slice(7, selector.len()));
+                &loc_byte_slice(&selector, 7, selector.len()));
             continue;
         }
         loc_mf_skip_spaces(parser);
@@ -4237,7 +4281,7 @@ fn loc_mf_parse_argument(parser: &mut LocMfParser,
             if selectors[i].len() > 1
                 && selectors[i].byte_at(0) == 61 {
                 match loc_mf_parse_scaled(
-                    &selectors[i].slice(
+                    &loc_byte_slice(&selectors[i], 
                         1, selectors[i].len())) {
                     Some(pair) => {
                         var divisor = 1;
@@ -4360,11 +4404,11 @@ fn loc_mf_format_typed(locale: &String, kind: &String,
                 locale, value, 0);
         }
         var code = "";
-        if style.len() > 9 && style.slice(0, 9) == "currency:" {
-            code = style.slice(9, style.len());
+        if style.len() > 9 && loc_byte_slice(&style, 0, 9) == "currency:" {
+            code = loc_byte_slice(&style, 9, style.len());
         } else if style.len() > 11
-            && style.slice(0, 11) == "::currency/" {
-            code = style.slice(11, style.len());
+            && loc_byte_slice(&style, 0, 11) == "::currency/" {
+            code = loc_byte_slice(&style, 11, style.len());
         }
         if code.len() > 0 {
             let exponent = loc_currency_exponent(&code);
@@ -4390,11 +4434,11 @@ fn loc_mf_format_typed(locale: &String, kind: &String,
             return raw_value.slice(0, raw_value.len());
         }
         let year = loc_parse_small_int(
-            &raw_value.slice(0, 4));
+            &loc_byte_slice(&raw_value, 0, 4));
         let month = loc_parse_small_int(
-            &raw_value.slice(5, 7));
+            &loc_byte_slice(&raw_value, 5, 7));
         let day = loc_parse_small_int(
-            &raw_value.slice(8, 10));
+            &loc_byte_slice(&raw_value, 8, 10));
         var date_style = LOC_DATE_MEDIUM;
         if style == "short" {
             date_style = LOC_DATE_SHORT;
@@ -4410,11 +4454,11 @@ fn loc_mf_format_typed(locale: &String, kind: &String,
     if raw_value.len() < 5 {
         return raw_value.slice(0, raw_value.len());
     }
-    let hour = loc_parse_small_int(&raw_value.slice(0, 2));
-    let minute = loc_parse_small_int(&raw_value.slice(3, 5));
+    let hour = loc_parse_small_int(&loc_byte_slice(&raw_value, 0, 2));
+    let minute = loc_parse_small_int(&loc_byte_slice(&raw_value, 3, 5));
     var second = 0;
     if raw_value.len() >= 8 {
-        second = loc_parse_small_int(&raw_value.slice(6, 8));
+        second = loc_parse_small_int(&loc_byte_slice(&raw_value, 6, 8));
     }
     var time_style = LOC_TIME_SHORT;
     if style == "medium" || style == "long"
@@ -4617,7 +4661,7 @@ fn loc_render_date(loc: &LocLocale, pattern: &String,
                 && pattern.byte_at(j) != 125 {
                 j = j + 1;
             }
-            let token = pattern.slice(i + 1, j);
+            let token = loc_byte_slice(&pattern, i + 1, j);
             if token == "EEEE" {
                 out += loc_subfield(loc, 40, weekday);
             } else if token == "EEE" {
@@ -4651,7 +4695,7 @@ fn loc_render_date(loc: &LocLocale, pattern: &String,
             }
             i = j + 1;
         } else {
-            out += pattern.slice(i, i + 1);
+            out += byte_string(pattern.byte_at(i));
             i = i + 1;
         }
     }
@@ -4696,7 +4740,7 @@ fn loc_format_time(locale: &String, hour: Int, minute: Int,
                 && pattern.byte_at(j) != 125 {
                 j = j + 1;
             }
-            let token = pattern.slice(i + 1, j);
+            let token = loc_byte_slice(&pattern, i + 1, j);
             if token == "H" {
                 out += loc_digits_base(
                     loc.digit_base, &loc_int_to_string(hour));
@@ -4726,7 +4770,7 @@ fn loc_format_time(locale: &String, hour: Int, minute: Int,
             }
             i = j + 1;
         } else {
-            out += pattern.slice(i, i + 1);
+            out += byte_string(pattern.byte_at(i));
             i = i + 1;
         }
     }
@@ -4965,7 +5009,7 @@ fn loc_hijri_month_name(language: &String, month: Int) -> String {
             "جمادى الأولى", "جمادى الآخرة", "رجب", "شعبان",
             "رمضان", "شوال", "ذو القعدة", "ذو الحجة"
         ];
-        return names[month - 1].slice(
+        return loc_byte_slice(&names[month - 1], 
             0, names[month - 1].len());
     }
     let names: List<String> = [
@@ -4973,7 +5017,7 @@ fn loc_hijri_month_name(language: &String, month: Int) -> String {
         "Jumada I", "Jumada II", "Rajab", "Shaʻban",
         "Ramadan", "Shawwal", "Dhuʻl-Qiʻdah", "Dhuʻl-Hijjah"
     ];
-    return names[month - 1].slice(0, names[month - 1].len());
+    return loc_byte_slice(&names[month - 1], 0, names[month - 1].len());
 }
 // Format a Hijri date in the locale pattern.
 fn loc_format_hijri_date(locale: &String, year: Int,
@@ -5120,7 +5164,7 @@ fn loc_parse_posix_locale(value: &String) -> String {
             i = i + 1;
         }
     }
-    let tag = value.slice(0, end);
+    let tag = loc_byte_slice(&value, 0, end);
     if tag.len() == 0 || tag == "C" || tag == "POSIX" {
         return "";
     }
@@ -5215,7 +5259,7 @@ fn loc_catalog_escape(text: &String) -> String {
         } else if b == 9 {
             out += "\\t";
         } else {
-            out += text.slice(i, i + 1);
+            out += byte_string(text.byte_at(i));
         }
         i = i + 1;
     }
@@ -5232,11 +5276,11 @@ fn loc_catalog_unescape(text: &String) -> String {
             } else if next == 116 {
                 out += "\t";
             } else {
-                out += text.slice(i + 1, i + 2);
+                out += loc_byte_slice(&text, i + 1, i + 2);
             }
             i = i + 2;
         } else {
-            out += text.slice(i, i + 1);
+            out += byte_string(text.byte_at(i));
             i = i + 1;
         }
     }
@@ -5251,10 +5295,10 @@ fn loc_catalog_import(cat: &mut LocCatalog, locale: &String,
     var i = 0;
     while i <= text.len() {
         if i == text.len() || text.byte_at(i) == 10 {
-            var line = text.slice(start, i);
+            var line = loc_byte_slice(&text, start, i);
             if line.len() > 0
                 && line.byte_at(line.len() - 1) == 13 {
-                line = line.slice(0, line.len() - 1);
+                line = loc_byte_slice(&line, 0, line.len() - 1);
             }
             if line.len() > 0 && line.byte_at(0) != 35 {
                 var eq = 0;
@@ -5264,9 +5308,9 @@ fn loc_catalog_import(cat: &mut LocCatalog, locale: &String,
                 }
                 if eq < line.len() && eq > 0 {
                     let key = loc_trim_spaces(
-                        &line.slice(0, eq));
+                        &loc_byte_slice(&line, 0, eq));
                     let value = loc_catalog_unescape(
-                        &line.slice(eq + 1, line.len()));
+                        &loc_byte_slice(&line, eq + 1, line.len()));
                     loc_add(cat, locale, &key, &value);
                     count = count + 1;
                 }
@@ -5296,7 +5340,7 @@ fn loc_template_placeholders(template: &String) -> List<String> {
                     j = j + 1;
                 }
                 if j < template.len() && j > i + 1 {
-                    let name = template.slice(i + 1, j);
+                    let name = loc_byte_slice(&template, i + 1, j);
                     var seen = false;
                     var k = 0;
                     while k < out.len() {
@@ -5360,7 +5404,7 @@ fn loc_catalog_validate(cat: &LocCatalog,
             var skip_placeholders = false;
             if loc_is_plural_entry_key(key) {
                 let base = loc_plural_base_key(key);
-                let suffix = key.slice(
+                let suffix = loc_byte_slice(&key, 
                     base.len() + 1, key.len());
                 if suffix == "zero" || suffix == "one"
                     || suffix == "two" {
@@ -5457,9 +5501,9 @@ fn loc_plural_base_key(key: &String) -> String {
         var suffix = ".";
         suffix += categories[i].slice(0, categories[i].len());
         if key.len() > suffix.len()
-            && key.slice(key.len() - suffix.len(), key.len())
+            && loc_byte_slice(&key, key.len() - suffix.len(), key.len())
                 == suffix {
-            return key.slice(0, key.len() - suffix.len());
+            return loc_byte_slice(&key, 0, key.len() - suffix.len());
         }
         i = i + 1;
     }

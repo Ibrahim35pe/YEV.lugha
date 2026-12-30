@@ -125,9 +125,12 @@ ops=0
 
 ## Functions
 
-100 top-level functions. Methods on the types above are documented by their declarations in `std/android_transport15.yev` and by `yevc doc std/android_transport15.yev`.
+103 top-level functions. Methods on the types above are documented by their declarations in `std/android_transport15.yev` and by `yevc doc std/android_transport15.yev`.
 
 ```text
+fn at15_slice_boundary(data: &String, at: Int) -> Bool
+fn at15_byte_slice(data: &String, start: Int, end: Int) -> String
+fn at15_join_pieces(parts: List<String>) -> String
 fn and15_copy(s: &String) -> String
 fn and15_gatt_queue_new() -> And15GattQueue
 fn and15_gatt_connected(queue: &mut And15GattQueue) -> Unit

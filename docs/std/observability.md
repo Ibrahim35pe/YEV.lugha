@@ -102,9 +102,11 @@ escaped=a\"b
 
 ## Functions
 
-229 top-level functions. Methods on the types above are documented by their declarations in `std/observability.yev` and by `yevc doc std/observability.yev`.
+231 top-level functions. Methods on the types above are documented by their declarations in `std/observability.yev` and by `yevc doc std/observability.yev`.
 
 ```text
+fn obs_slice_boundary(data: &String, at: Int) -> Bool
+fn obs_byte_slice(data: &String, start: Int, end: Int) -> String
 fn obs_level_name(level: Int) -> String
 fn obs_level_name_lower(level: Int) -> String
 fn obs_parse_level(name: &String) -> Int

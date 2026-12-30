@@ -115,9 +115,12 @@ codec=h264
 
 ## Functions
 
-180 top-level functions. Methods on the types above are documented by their declarations in `std/video.yev` and by `yevc doc std/video.yev`.
+183 top-level functions. Methods on the types above are documented by their declarations in `std/video.yev` and by `yevc doc std/video.yev`.
 
 ```text
+fn vid_slice_boundary(data: &String, at: Int) -> Bool
+fn vid_byte_slice(data: &String, start: Int, end: Int) -> String
+fn vid_join_pieces(parts: List<String>) -> String
 fn vid_copy(s: &String) -> String
 fn vid_is_blank(s: &String) -> Bool
 fn vid_outcome_name(outcome: Int) -> String

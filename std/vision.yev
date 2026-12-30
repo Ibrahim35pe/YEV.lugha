@@ -43,6 +43,52 @@ struct VisionImage {
     pixels: List<Int>
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn vision_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn vision_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if vision_slice_boundary(data, lo)
+        && vision_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !vision_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !vision_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return vision_join_pieces(pieces);
+}
 fn vision_clamp_pixel(v: Int) -> Int {
     if v < 0 {
         return 0;
@@ -579,7 +625,7 @@ fn vision_to_ascii(img: &VisionImage) -> String {
         while x < img.width {
             let v = vision_clamp_pixel(img.pixels[y * img.width + x]);
             let at = v * 9 / 255;
-            pieces.push(ramp.slice(at, at + 1));
+            pieces.push(byte_string(ramp.byte_at(at)));
             x = x + 1;
         }
         y = y + 1;
@@ -5393,7 +5439,7 @@ fn vision_strip_jpeg_metadata(data: &String) -> String {
         return "";
     }
     var pieces: List<String> = [];
-    pieces.push(data.slice(0, 2));
+    pieces.push(vision_byte_slice(&data, 0, 2));
     var pos = 2;
     var saw_scan = false;
     while pos + 1 < data.len() {
@@ -5410,12 +5456,12 @@ fn vision_strip_jpeg_metadata(data: &String) -> String {
             return "";
         }
         if marker == 217 {
-            pieces.push(data.slice(marker_at, pos + 2));
+            pieces.push(vision_byte_slice(&data, marker_at, pos + 2));
             pos = pos + 2;
             break;
         }
         if marker == 1 || (marker >= 208 && marker <= 215) {
-            pieces.push(data.slice(marker_at, pos + 2));
+            pieces.push(vision_byte_slice(&data, marker_at, pos + 2));
             pos = pos + 2;
         } else {
             if pos + 3 >= data.len() {
@@ -5428,7 +5474,7 @@ fn vision_strip_jpeg_metadata(data: &String) -> String {
             }
             if marker == 218 {
                 // SOS: header + entropy data + EOI verbatim.
-                pieces.push(data.slice(marker_at, data.len()));
+                pieces.push(vision_byte_slice(&data, marker_at, data.len()));
                 saw_scan = true;
                 pos = data.len();
                 break;
@@ -5437,7 +5483,7 @@ fn vision_strip_jpeg_metadata(data: &String) -> String {
                 || marker == 254;
             if !drop {
                 pieces.push(
-                    data.slice(marker_at, pos + 2 + length));
+                    vision_byte_slice(&data, marker_at, pos + 2 + length));
             }
             pos = pos + 2 + length;
         }
@@ -5500,7 +5546,7 @@ fn vision_strip_png_metadata(data: &String) -> String {
         s = s + 1;
     }
     var pieces: List<String> = [];
-    pieces.push(data.slice(0, 8));
+    pieces.push(vision_byte_slice(&data, 0, 8));
     var pos = 8;
     var saw_ihdr = false;
     var saw_idat = false;
@@ -5524,7 +5570,7 @@ fn vision_strip_png_metadata(data: &String) -> String {
             saw_idat = true;
         }
         if vision_png_chunk_kept(data, pos + 4) {
-            pieces.push(data.slice(pos, pos + 12 + length));
+            pieces.push(vision_byte_slice(&data, pos, pos + 12 + length));
         }
         pos = pos + 12 + length;
         if a == 73 && b == 69 && c == 78 && d == 68 {

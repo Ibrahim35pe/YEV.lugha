@@ -45,7 +45,41 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat4_ai_text.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat4_ai_text.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat4_ai_text.yev (see docs/std/cat4_ai_text.md).
+// Build and run: yevc run examples/std/cat4_ai_text.yev
+// Expected stdout:
+// docs=3
+// tfidf=0
+// bm25=1
+// token=المدرسه
+import "../../std/cat4_ai_text.yev";
+
+fn main() -> Int {
+    var docs: List<String> = [
+        "yev is a programming language",
+        "القاهرة عاصمة مصر",
+        "cooking recipes and food"
+    ];
+    let index = cat4_text_index(&docs);
+    println("docs=" + to_string(index.doc_count));
+    println("tfidf=" + to_string(cat4_tfidf_search(&index, &"programming", 2)[0].doc));
+    println("bm25=" + to_string(cat4_bm25_search(&index, &"القاهرة", 2)[0].doc));
+    println("token=" + cat4_tokenize(&"المدرسة")[0]);
+    return 0;
+}
+```
+
+Output:
+
+```output
+docs=3
+tfidf=0
+bm25=1
+token=المدرسه
+```
 
 ## Types
 

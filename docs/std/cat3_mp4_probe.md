@@ -30,7 +30,41 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat3_mp4_probe.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat3_mp4_probe.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat3_mp4_probe.yev (see docs/std/cat3_mp4_probe.md).
+// Build and run: yevc run examples/std/cat3_mp4_probe.yev
+// Expected stdout:
+// brand=isom
+// faststart=true
+// ok=false
+// error=no audio or video track
+import "../../std/cat3_mp4_probe.yev";
+
+fn main() -> Int {
+    // Minimal ftyp + empty moov: the probe reads the brand
+    // and faststart, then fails closed (no tracks).
+    var data = byte_string(0) + byte_string(0) + byte_string(0) + byte_string(16)
+        + "ftypisom" + byte_string(0) + byte_string(0) + byte_string(0) + byte_string(0)
+        + byte_string(0) + byte_string(0) + byte_string(0) + byte_string(8) + "moov";
+    let info = cat3_mp4_probe(&data);
+    println("brand=" + info.major_brand);
+    println("faststart=" + to_string(info.has_faststart));
+    println("ok=" + to_string(info.ok));
+    println("error=" + info.error);
+    return 0;
+}
+```
+
+Output:
+
+```output
+brand=isom
+faststart=true
+ok=false
+error=no audio or video track
+```
 
 ## Types
 

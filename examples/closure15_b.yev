@@ -66,7 +66,16 @@ async fn main() -> Int {
         &final.data
     )));
 
-    var db = sqlitew_create_encoding(&arg(1), 4096, &"UTF-16le");
+    // Generated data goes under target/example-data/
+    // (relative to the working directory) when no
+    // database path argument is given.
+    make_dir(&"target");
+    make_dir(&"target/example-data");
+    var db_path = "target/example-data/closure15_b.db";
+    if arg_count() > 1 {
+        db_path = arg(1);
+    }
+    var db = sqlitew_create_encoding(&db_path, 4096, &"UTF-16le");
     if !db.ok {
         println("db failed: " + db.error);
         return 1;

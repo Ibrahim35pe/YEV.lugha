@@ -19,6 +19,72 @@ const CONTRACT_POST: Int = 2;
 const CONTRACT_INVARIANT: Int = 3;
 const CONTRACT_RANGE: Int = 4;
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn contracts_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn contracts_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if contracts_slice_boundary(data, lo)
+        && contracts_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !contracts_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !contracts_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return contracts_join_pieces(pieces);
+}
+fn contracts_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn contract_kind_name(kind: Int) -> String {
     if kind == CONTRACT_PRE {
         return "pre";
@@ -1328,7 +1394,7 @@ fn contract_lin_term(p: &mut ContractLinParser,
                 break;
             }
         }
-        let name = p.text.slice(start, p.at);
+        let name = contracts_byte_slice(&p.text, start, p.at);
         // abs/min/max followed by '(' are functions; the
         // bare names remain ordinary variables.
         if name == "abs" || name == "min"
@@ -2118,7 +2184,7 @@ fn contract_lin_formula_clause(
             &"unbalanced parenthesis in formula");
         return contract_lin_formula_error(&p.error);
     }
-    let text = p.text.slice(start, p.at);
+    let text = contracts_byte_slice(&p.text, start, p.at);
     if contract_is_blank(&text) {
         contract_lin_formula_fail(p,
             &"expected a clause in formula");

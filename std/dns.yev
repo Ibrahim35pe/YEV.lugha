@@ -79,6 +79,52 @@ const DNS_TYPE_CAA: Int = 257;
 const DNS_CLASS_IN: Int = 1;
 const DNS_MAX_MESSAGE: Int = 65535;
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn dns_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn dns_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if dns_slice_boundary(data, lo)
+        && dns_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !dns_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !dns_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return dns_join_pieces(&pieces);
+}
 fn dns_join_pieces(parts: &List<String>) -> String {
     var cur: List<String> = [];
     var i = 0;
@@ -195,7 +241,7 @@ fn dns_encode_name(name: &String) -> String {
             if !ok {
                 return "";
             }
-            label += name.slice(i, i + 1);
+            label += byte_string(name.byte_at(i));
             i = i + 1;
         }
         if label.len() > 63 {
@@ -261,7 +307,7 @@ fn dns_escape_label(label: &String) -> String {
         if b == 46 || b == 92 || b == 59 || b == 40 || b == 41
             || b == 34 || b == 64 || b == 36 || b == 32 {
             pieces.push("\\");
-            pieces.push(label.slice(i, i + 1));
+            pieces.push(byte_string(label.byte_at(i)));
         } else if b < 33 || b > 126 {
             var digits = to_string(b);
             while digits.len() < 3 {
@@ -269,7 +315,7 @@ fn dns_escape_label(label: &String) -> String {
             }
             pieces.push("\\" + digits);
         } else {
-            pieces.push(label.slice(i, i + 1));
+            pieces.push(byte_string(label.byte_at(i)));
         }
         i = i + 1;
     }
@@ -344,7 +390,7 @@ fn dns_parse_name(msg: &String, offset: Int) -> DnsNameResult {
                 return dns_name_error(&"name too long");
             }
             labels.push(dns_escape_label(
-                &msg.slice(pos + 1, pos + 1 + len)));
+                &dns_byte_slice(&msg, pos + 1, pos + 1 + len)));
             pos = pos + 1 + len;
         }
     }
@@ -403,8 +449,8 @@ fn dns_hex(data: &String) -> String {
     var i = 0;
     while i < data.len() {
         let b = data.byte_at(i);
-        pieces.push(digits.slice(b >> 4, (b >> 4) + 1)
-            + digits.slice(b & 15, (b & 15) + 1));
+        pieces.push(dns_byte_slice(&digits, b >> 4, (b >> 4) + 1)
+            + dns_byte_slice(&digits, b & 15, (b & 15) + 1));
         i = i + 1;
     }
     return dns_join_pieces(&pieces);
@@ -417,7 +463,7 @@ fn dns_hex_group(value: Int) -> String {
     var out = "";
     var v = value;
     while v > 0 {
-        out = digits.slice(v & 15, (v & 15) + 1) + out;
+        out = dns_byte_slice(&digits, v & 15, (v & 15) + 1) + out;
         v = v >> 4;
     }
     return out;
@@ -549,7 +595,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         }
         return DnsNameResult {
             ok: true,
-            name: dns_format_aaaa(&msg.slice(offset, end)),
+            name: dns_format_aaaa(&dns_byte_slice(&msg, offset, end)),
             next_offset: 0 - 1, error: ""
         };
     }
@@ -591,7 +637,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
             if pos + 1 + slen > end {
                 return dns_name_error(&"TXT string overruns record");
             }
-            pieces.push(msg.slice(pos + 1, pos + 1 + slen));
+            pieces.push(dns_byte_slice(&msg, pos + 1, pos + 1 + slen));
             pos = pos + 1 + slen;
         }
         return DnsNameResult {
@@ -660,9 +706,9 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         return DnsNameResult {
             ok: true,
             name: to_string(msg.byte_at(offset)) + " "
-                + msg.slice(offset + 2, offset + 2 + tag_len)
+                + dns_byte_slice(&msg, offset + 2, offset + 2 + tag_len)
                 + " \""
-                + msg.slice(offset + 2 + tag_len, end) + "\"",
+                + dns_byte_slice(&msg, offset + 2 + tag_len, end) + "\"",
             next_offset: 0 - 1, error: ""
         };
     }
@@ -675,7 +721,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
             name: to_string(dns_read_u16(msg, offset)) + " "
                 + to_string(msg.byte_at(offset + 2)) + " "
                 + to_string(msg.byte_at(offset + 3)) + " "
-                + dns_hex(&msg.slice(offset + 4, end)),
+                + dns_hex(&dns_byte_slice(&msg, offset + 4, end)),
             next_offset: 0 - 1, error: ""
         };
     }
@@ -688,7 +734,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
             name: to_string(dns_read_u16(msg, offset)) + " "
                 + to_string(msg.byte_at(offset + 2)) + " "
                 + to_string(msg.byte_at(offset + 3)) + " "
-                + dns_hex(&msg.slice(offset + 4, end)),
+                + dns_hex(&dns_byte_slice(&msg, offset + 4, end)),
             next_offset: 0 - 1, error: ""
         };
     }
@@ -715,7 +761,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
                 + to_string(dns_read_u32(msg, offset + 12)) + " "
                 + to_string(dns_read_u16(msg, offset + 16)) + " "
                 + signer.name.slice(0, signer.name.len()) + " "
-                + dns_hex(&msg.slice(signer.next_offset, end)),
+                + dns_hex(&dns_byte_slice(&msg, signer.next_offset, end)),
             next_offset: 0 - 1, error: ""
         };
     }
@@ -730,7 +776,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         return DnsNameResult {
             ok: true,
             name: dns_copy_str(&next_name.name).slice(0, next_name.name.len())
-                + " " + dns_hex(&msg.slice(
+                + " " + dns_hex(&dns_byte_slice(&msg, 
                     next_name.next_offset, end)),
             next_offset: 0 - 1, error: ""
         };
@@ -753,7 +799,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
             + target.name.slice(0, target.name.len());
         if target.next_offset < end {
             text += " params="
-                + dns_hex(&msg.slice(target.next_offset, end));
+                + dns_hex(&dns_byte_slice(&msg, target.next_offset, end));
         }
         return DnsNameResult {
             ok: true, name: text, next_offset: 0 - 1, error: ""
@@ -793,11 +839,11 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
             name: to_string(msg.byte_at(offset)) + " "
                 + to_string(msg.byte_at(offset + 1)) + " "
                 + to_string(dns_read_u16(msg, offset + 2)) + " "
-                + dns_hex(&msg.slice(offset + 5,
+                + dns_hex(&dns_byte_slice(&msg, offset + 5,
                     offset + 5 + salt_len)) + " "
-                + dns_hex(&msg.slice(offset + 6 + salt_len,
+                + dns_hex(&dns_byte_slice(&msg, offset + 6 + salt_len,
                     offset + 6 + salt_len + hash_len)) + " "
-                + dns_hex(&msg.slice(
+                + dns_hex(&dns_byte_slice(&msg, 
                     offset + 6 + salt_len + hash_len, end)),
             next_offset: 0 - 1, error: ""
         };
@@ -817,7 +863,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
             name: to_string(msg.byte_at(offset)) + " "
                 + to_string(msg.byte_at(offset + 1)) + " "
                 + to_string(dns_read_u16(msg, offset + 2)) + " "
-                + dns_hex(&msg.slice(offset + 5, end)),
+                + dns_hex(&dns_byte_slice(&msg, offset + 5, end)),
             next_offset: 0 - 1, error: ""
         };
     }
@@ -834,7 +880,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
             text += " " + to_string(msg.byte_at(offset + hi));
             hi = hi + 1;
         }
-        text += " " + dns_hex(&msg.slice(offset + head, end));
+        text += " " + dns_hex(&dns_byte_slice(&msg, offset + head, end));
         return DnsNameResult {
             ok: true, name: text, next_offset: 0 - 1, error: ""
         };
@@ -849,7 +895,7 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
             name: to_string(dns_read_u16(msg, offset)) + " "
                 + to_string(msg.byte_at(offset + 2)) + " "
                 + to_string(msg.byte_at(offset + 3)) + " "
-                + dns_hex(&msg.slice(offset + 4, end)),
+                + dns_hex(&dns_byte_slice(&msg, offset + 4, end)),
             next_offset: 0 - 1, error: ""
         };
     }
@@ -857,12 +903,12 @@ fn dns_format_rdata(msg: &String, rtype: Int, offset: Int,
         // Pseudo-record: formatted by dns_parse_message from
         // class/ttl; here just expose option bytes as hex.
         return DnsNameResult {
-            ok: true, name: dns_hex(&msg.slice(offset, end)),
+            ok: true, name: dns_hex(&dns_byte_slice(&msg, offset, end)),
             next_offset: 0 - 1, error: ""
         };
     }
     return DnsNameResult {
-        ok: true, name: dns_hex(&msg.slice(offset, end)),
+        ok: true, name: dns_hex(&dns_byte_slice(&msg, offset, end)),
         next_offset: 0 - 1, error: ""
     };
 }
@@ -1144,7 +1190,7 @@ fn dns_resolve(server: &String, port: Int, name: &String,
     if wanted < 0 || buffer.len() < 2 + wanted {
         return dns_message_error(&"incomplete response");
     }
-    let message = dns_parse_message(&buffer.slice(2, 2 + wanted));
+    let message = dns_parse_message(&dns_byte_slice(&buffer, 2, 2 + wanted));
     if !message.ok {
         return dns_message_error(&message.error);
     }
@@ -1279,7 +1325,7 @@ fn dns_reverse_name_ipv4(ip: &String) -> String {
             if value > 255 {
                 return "";
             }
-            parts.push(ip.slice(start, i));
+            parts.push(dns_byte_slice(&ip, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -1368,7 +1414,7 @@ fn dns_resolv_conf_values(content: &String,
     var i = 0;
     while i <= content.len() {
         if i == content.len() || content.byte_at(i) == 10 {
-            var line = content.slice(start, i);
+            var line = dns_byte_slice(&content, start, i);
             // Strip comments (# or ;) and trailing CR.
             var cut = line.len();
             var j = 0;
@@ -1381,7 +1427,7 @@ fn dns_resolv_conf_values(content: &String,
                     j = j + 1;
                 }
             }
-            line = line.slice(0, cut);
+            line = dns_byte_slice(&line, 0, cut);
             // Tokenize on space/tab/CR.
             var tokens: List<String> = [];
             var tstart = 0 - 1;
@@ -1395,7 +1441,7 @@ fn dns_resolv_conf_values(content: &String,
                 }
                 if is_space {
                     if tstart >= 0 {
-                        tokens.push(line.slice(tstart, k));
+                        tokens.push(dns_byte_slice(&line, tstart, k));
                         tstart = 0 - 1;
                     }
                 } else if tstart < 0 {
@@ -1569,7 +1615,7 @@ fn dns_type_from_name(name: &String) -> Int {
             code = 32768;
         }
     }
-    if upper.len() > 4 && &upper.slice(0, 4) == &"TYPE" {
+    if upper.len() > 4 && &dns_byte_slice(&upper, 0, 4) == &"TYPE" {
         var value = 0;
         i = 4;
         while i < upper.len() {
@@ -1700,7 +1746,7 @@ fn dns_decode_labels(msg: &String, offset: Int,
             if total > 254 {
                 return dns_labels_error(&"name too long");
             }
-            labels.push(msg.slice(pos + 1, pos + 1 + len));
+            labels.push(dns_byte_slice(&msg, pos + 1, pos + 1 + len));
             pos = pos + 1 + len;
         }
     }
@@ -1926,7 +1972,7 @@ fn dns_canonical_rdata(msg: &String, rtype: Int, offset: Int,
             ok: true,
             name: dns_copy_str(&first.name)
                 + dns_copy_str(&second.name)
-                + msg.slice(second.next_offset, end),
+                + dns_byte_slice(&msg, second.next_offset, end),
             next_offset: end, error: ""
         };
     }
@@ -1947,9 +1993,9 @@ fn dns_canonical_rdata(msg: &String, rtype: Int, offset: Int,
         if (rtype == 64 || rtype == 65) {
             return DnsNameResult {
                 ok: true,
-                name: msg.slice(offset, offset + head)
+                name: dns_byte_slice(&msg, offset, offset + head)
                     + dns_copy_str(&name.name)
-                    + msg.slice(name.next_offset, end),
+                    + dns_byte_slice(&msg, name.next_offset, end),
                 next_offset: end, error: ""
             };
         }
@@ -1958,7 +2004,7 @@ fn dns_canonical_rdata(msg: &String, rtype: Int, offset: Int,
         }
         return DnsNameResult {
             ok: true,
-            name: msg.slice(offset, offset + head)
+            name: dns_byte_slice(&msg, offset, offset + head)
                 + dns_copy_str(&name.name),
             next_offset: end, error: ""
         };
@@ -1991,7 +2037,7 @@ fn dns_canonical_rdata(msg: &String, rtype: Int, offset: Int,
         }
         return DnsNameResult {
             ok: true,
-            name: msg.slice(offset, pos)
+            name: dns_byte_slice(&msg, offset, pos)
                 + dns_copy_str(&name.name),
             next_offset: end, error: ""
         };
@@ -2008,9 +2054,9 @@ fn dns_canonical_rdata(msg: &String, rtype: Int, offset: Int,
         }
         return DnsNameResult {
             ok: true,
-            name: msg.slice(offset, offset + 18)
+            name: dns_byte_slice(&msg, offset, offset + 18)
                 + dns_copy_str(&signer.name)
-                + msg.slice(signer.next_offset, end),
+                + dns_byte_slice(&msg, signer.next_offset, end),
             next_offset: end, error: ""
         };
     }
@@ -2024,12 +2070,12 @@ fn dns_canonical_rdata(msg: &String, rtype: Int, offset: Int,
         return DnsNameResult {
             ok: true,
             name: dns_copy_str(&next_name.name)
-                + msg.slice(next_name.next_offset, end),
+                + dns_byte_slice(&msg, next_name.next_offset, end),
             next_offset: end, error: ""
         };
     }
     return DnsNameResult {
-        ok: true, name: msg.slice(offset, end),
+        ok: true, name: dns_byte_slice(&msg, offset, end),
         next_offset: end, error: ""
     };
 }
@@ -2178,7 +2224,7 @@ fn dns_parse_raw_section(msg: &String, offset: Int,
             name: dns_labels_presentation(&owner.labels),
             name_wire: dns_labels_canonical_wire(&owner.labels),
             rtype: rtype, rclass: rclass, ttl: ttl,
-            rdata: msg.slice(pos, pos + rdlen),
+            rdata: dns_byte_slice(&msg, pos, pos + rdlen),
             rdata_canonical: dns_copy_str(&canonical.name)
         });
         pos = pos + rdlen;
@@ -2215,7 +2261,7 @@ fn dns_parse_edns_options(data: &String) -> DnsEdnsOptionsResult {
         }
         options.push(DnsEdnsOption {
             code: code,
-            data: data.slice(pos + 4, pos + 4 + len)
+            data: dns_byte_slice(&data, pos + 4, pos + 4 + len)
         });
         pos = pos + 4 + len;
     }
@@ -2508,8 +2554,8 @@ fn dns_parse_ds(record: &DnsRawRecord) -> DnsDs {
         key_tag: dns_read_u16(&data, 0),
         algorithm: data.byte_at(2),
         digest_type: data.byte_at(3),
-        digest: data.slice(4, data.len()),
-        digest_hex: dns_hex(&data.slice(4, data.len()))
+        digest: dns_byte_slice(&data, 4, data.len()),
+        digest_hex: dns_hex(&dns_byte_slice(&data, 4, data.len()))
     };
 }
 struct DnsDnskey {
@@ -2556,8 +2602,8 @@ fn dns_parse_dnskey(record: &DnsRawRecord) -> DnsDnskey {
         ok: true, error: "", flags: flags,
         protocol: data.byte_at(2),
         algorithm: data.byte_at(3),
-        public_key: data.slice(4, data.len()),
-        public_key_hex: dns_hex(&data.slice(4, data.len())),
+        public_key: dns_byte_slice(&data, 4, data.len()),
+        public_key_hex: dns_hex(&dns_byte_slice(&data, 4, data.len())),
         key_tag: dns_key_tag(&data),
         is_zone_key: (flags & 256) != 0,
         is_sep: (flags & 1) != 0,
@@ -2617,9 +2663,9 @@ fn dns_parse_rrsig(record: &DnsRawRecord) -> DnsRrsig {
         key_tag: dns_read_u16(&data, 16),
         signer: dns_labels_presentation(&signer.labels),
         signer_wire: dns_labels_canonical_wire(&signer.labels),
-        signature: data.slice(signer.next_offset, data.len()),
+        signature: dns_byte_slice(&data, signer.next_offset, data.len()),
         signature_hex: dns_hex(
-            &data.slice(signer.next_offset, data.len()))
+            &dns_byte_slice(&data, signer.next_offset, data.len()))
     };
 }
 struct DnsNsec {
@@ -2645,7 +2691,7 @@ fn dns_parse_nsec(record: &DnsRawRecord) -> DnsNsec {
         };
     }
     let types = dns_parse_type_bitmap(
-        &data.slice(next_name.next_offset, data.len()));
+        &dns_byte_slice(&data, next_name.next_offset, data.len()));
     if types.len() == 0 {
         return DnsNsec {
             ok: false, error: "malformed NSEC type bitmap",
@@ -2700,7 +2746,7 @@ fn dns_parse_nsec3(record: &DnsRawRecord) -> DnsNsec3 {
             next_hashed_hex: "", types: [], opt_out: false
         };
     }
-    let types = dns_parse_type_bitmap(&data.slice(
+    let types = dns_parse_type_bitmap(&dns_byte_slice(&data, 
         6 + salt_len + hash_len, data.len()));
     if types.len() == 0 {
         return DnsNsec3 {
@@ -2715,11 +2761,11 @@ fn dns_parse_nsec3(record: &DnsRawRecord) -> DnsNsec3 {
         hash_algorithm: data.byte_at(0),
         flags: data.byte_at(1),
         iterations: dns_read_u16(&data, 2),
-        salt: data.slice(5, 5 + salt_len),
-        salt_hex: dns_hex(&data.slice(5, 5 + salt_len)),
-        next_hashed: data.slice(6 + salt_len,
+        salt: dns_byte_slice(&data, 5, 5 + salt_len),
+        salt_hex: dns_hex(&dns_byte_slice(&data, 5, 5 + salt_len)),
+        next_hashed: dns_byte_slice(&data, 6 + salt_len,
             6 + salt_len + hash_len),
-        next_hashed_hex: dns_hex(&data.slice(6 + salt_len,
+        next_hashed_hex: dns_hex(&dns_byte_slice(&data, 6 + salt_len,
             6 + salt_len + hash_len)),
         types: types,
         opt_out: (data.byte_at(1) & 1) != 0
@@ -2786,7 +2832,7 @@ fn dns_svc_param_text(key: Int, value: &String) -> String {
                 if b == 44 || b == 92 {
                     parts.push("\\");
                 }
-                parts.push(value.slice(pos + 1 + j,
+                parts.push(dns_byte_slice(&value, pos + 1 + j,
                     pos + 2 + j));
                 j = j + 1;
             }
@@ -2830,7 +2876,7 @@ fn dns_svc_param_text(key: Int, value: &String) -> String {
                 parts.push(",");
             }
             parts.push(dns_format_aaaa(
-                &value.slice(i, i + 16)));
+                &dns_byte_slice(&value, i, i + 16)));
             i = i + 16;
         }
         return dns_join_pieces(&parts);
@@ -2886,7 +2932,7 @@ fn dns_parse_svcb(record: &DnsRawRecord) -> DnsSvcb {
                 params: []
             };
         }
-        let value = data.slice(pos + 4, pos + 4 + len);
+        let value = dns_byte_slice(&data, pos + 4, pos + 4 + len);
         // Value-shape checks RFC 9460 makes mandatory.
         var shape_ok = true;
         if key == 0 && (len == 0 || (len & 1) != 0) {
@@ -3037,10 +3083,10 @@ fn dns_edns_option_ecs(family: Int, source_prefix: Int,
         return DnsEdnsOption { code: 0 - 1, data: "" };
     }
     let sent = (source_prefix + 7) / 8;
-    var bytes = address.slice(0, sent);
+    var bytes = dns_byte_slice(&address, 0, sent);
     if (source_prefix & 7) != 0 && sent > 0 {
         let keep = 256 - (1 << (8 - (source_prefix & 7)));
-        bytes = bytes.slice(0, sent - 1)
+        bytes = dns_byte_slice(&bytes, 0, sent - 1)
             + byte_string(bytes.byte_at(sent - 1) & keep);
     }
     return DnsEdnsOption {
@@ -3078,7 +3124,7 @@ fn dns_parse_ecs(option: &DnsEdnsOption) -> DnsEcs {
             address: ""
         };
     }
-    var address = data.slice(4, data.len());
+    var address = dns_byte_slice(&data, 4, data.len());
     while address.len() < addr_len {
         address += byte_string(0);
     }
@@ -3163,8 +3209,8 @@ fn dns_ipv6_bytes(text: &String) -> String {
     var head_text = text.slice(0, text.len());
     var tail_text = "";
     if dc >= 0 {
-        head_text = text.slice(0, dc);
-        tail_text = text.slice(dc + 2, text.len());
+        head_text = dns_byte_slice(&text, 0, dc);
+        tail_text = dns_byte_slice(&text, dc + 2, text.len());
     }
     let head = dns_ipv6_groups(&head_text);
     let tail = dns_ipv6_groups(&tail_text);
@@ -3227,7 +3273,7 @@ fn dns_ipv6_groups(text: &String) -> List<Int> {
                 groups.push(65536);
                 return dns_clone_ints(&groups);
             }
-            let piece = text.slice(start, i);
+            let piece = dns_byte_slice(&text, start, i);
             var has_dot = false;
             var j = 0;
             while j < piece.len() {
@@ -3641,8 +3687,8 @@ fn dns_rsa_verify(algorithm: Int, public_key: &String,
         return false;
     }
     let exponent = dns_bn_of(
-        &public_key.slice(pos, pos + exp_len));
-    let modulus = dns_bn_of(&public_key.slice(
+        &dns_byte_slice(&public_key, pos, pos + exp_len));
+    let modulus = dns_bn_of(&dns_byte_slice(&public_key, 
         pos + exp_len, public_key.len()));
     let mod_bits = crypto_bn_bit_len(&modulus);
     if mod_bits < 1024 {
@@ -3848,8 +3894,8 @@ fn dns_ecdsa_p384_verify(public_key: &String,
     }
     let p = dns_p384_p();
     let n = dns_p384_n();
-    let qx = dns_bn_of(&public_key.slice(0, 48));
-    let qy = dns_bn_of(&public_key.slice(48, 96));
+    let qx = dns_bn_of(&dns_byte_slice(&public_key, 0, 48));
+    let qy = dns_bn_of(&dns_byte_slice(&public_key, 48, 96));
     if crypto_bn_cmp(&qx, &p) >= 0
         || crypto_bn_cmp(&qy, &p) >= 0 {
         return false;
@@ -3867,8 +3913,8 @@ fn dns_ecdsa_p384_verify(public_key: &String,
     if crypto_bn_cmp(&lhs, &rhs) != 0 {
         return false;
     }
-    let r = dns_bn_of(&signature.slice(0, 48));
-    let s = dns_bn_of(&signature.slice(48, 96));
+    let r = dns_bn_of(&dns_byte_slice(&signature, 0, 48));
+    let s = dns_bn_of(&dns_byte_slice(&signature, 48, 96));
     if crypto_bn_is_zero(&r) || crypto_bn_cmp(&r, &n) >= 0
         || crypto_bn_is_zero(&s)
         || crypto_bn_cmp(&s, &n) >= 0 {
@@ -4088,7 +4134,7 @@ fn dns_ed25519_verify(public_key: &String,
     if !a_decoded.ok || dns_ed_small_order(&a_decoded.point) {
         return false;
     }
-    let r_encoded = signature.slice(0, 32);
+    let r_encoded = dns_byte_slice(&signature, 0, 32);
     let r_decoded = dns_ed_decode(&r_encoded);
     if !r_decoded.ok || dns_ed_small_order(&r_decoded.point) {
         return false;
@@ -4137,7 +4183,7 @@ fn dns_reverse_bytes(data: &String) -> String {
     var pieces: List<String> = [];
     var i = data.len() - 1;
     while i >= 0 {
-        pieces.push(data.slice(i, i + 1));
+        pieces.push(byte_string(data.byte_at(i)));
         i = i - 1;
     }
     return dns_join_pieces(&pieces);
@@ -4159,11 +4205,11 @@ fn dns_dnssec_verify_signature(algorithm: Int,
             return false;
         }
         return ecdsa_p256_sha256_verify(
-            &dns_bn_of(&public_key.slice(0, 32)),
-            &dns_bn_of(&public_key.slice(32, 64)),
+            &dns_bn_of(&dns_byte_slice(&public_key, 0, 32)),
+            &dns_bn_of(&dns_byte_slice(&public_key, 32, 64)),
             &crypto_bytes_of(message),
-            &dns_bn_of(&signature.slice(0, 32)),
-            &dns_bn_of(&signature.slice(32, 64)));
+            &dns_bn_of(&dns_byte_slice(&signature, 0, 32)),
+            &dns_bn_of(&dns_byte_slice(&signature, 32, 64)));
     }
     if algorithm == 14 {
         return dns_ecdsa_p384_verify(public_key, message,
@@ -4270,7 +4316,7 @@ fn dns_signed_data(rrset: &List<DnsRawRecord>,
         }
         i = i + 1;
     }
-    let head = rrsig_record.rdata_canonical.slice(0, 18)
+    let head = dns_byte_slice(&rrsig_record.rdata_canonical, 0, 18)
         + dns_copy_str(&rrsig.signer_wire);
     var pieces: List<String> = [];
     pieces.push(head);
@@ -4665,7 +4711,7 @@ fn dns_base32hex_encode(data: &String) -> String {
         bits = bits + 8;
         while bits >= 5 {
             bits = bits - 5;
-            pieces.push(alphabet.slice(
+            pieces.push(dns_byte_slice(&alphabet, 
                 (buffer >> bits) & 31,
                 ((buffer >> bits) & 31) + 1));
         }
@@ -4674,7 +4720,7 @@ fn dns_base32hex_encode(data: &String) -> String {
     }
     if bits > 0 {
         let value = (buffer << (5 - bits)) & 31;
-        pieces.push(alphabet.slice(value, value + 1));
+        pieces.push(byte_string(alphabet.byte_at(value)));
     }
     return dns_join_pieces(&pieces);
 }
@@ -5081,7 +5127,7 @@ fn dns_tcp_exchange(server: &String, port: Int,
     }
     return DnsExchange {
         ok: true, error: "",
-        response: buffer.slice(2, 2 + wanted)
+        response: dns_byte_slice(&buffer, 2, 2 + wanted)
     };
 }
 // "" when the response answers our question; else the reason
@@ -5188,7 +5234,7 @@ fn dns_candidate_names(name: &String,
         var domain = dns_copy_str(&search_domains[i]);
         if domain.len() > 0
             && domain.byte_at(domain.len() - 1) == 46 {
-            domain = domain.slice(0, domain.len() - 1);
+            domain = dns_byte_slice(&domain, 0, domain.len() - 1);
         }
         if domain.len() > 0 {
             searched.push(dns_copy_str(name) + "." + domain);
@@ -5401,7 +5447,7 @@ fn dns_resolve_dot(dial_host: &String, port: Int,
             &"incomplete DoT response");
     }
     let message = dns_parse_message_raw(
-        &buffer.slice(2, 2 + wanted));
+        &dns_byte_slice(&buffer, 2, 2 + wanted));
     let mismatch = dns_response_mismatch(&message, id, name,
                                          qtype, true);
     if mismatch.len() > 0 {
@@ -5460,7 +5506,7 @@ fn dns_doh_parse_response(raw: &String, name: &String,
     var type_ok = false;
     let wanted_type = "application/dns-message";
     if content_type.len() >= wanted_type.len()
-        && &content_type.slice(0, wanted_type.len())
+        && &dns_byte_slice(&content_type, 0, wanted_type.len())
             == &wanted_type {
         type_ok = content_type.len() == wanted_type.len()
             || content_type.byte_at(wanted_type.len()) == 59
@@ -5611,8 +5657,8 @@ fn dns_axfr(server: &String, port: Int,
             }
             if buffer.len() >= 2 + wanted {
                 let message = dns_parse_message_raw(
-                    &buffer.slice(2, 2 + wanted));
-                buffer = buffer.slice(2 + wanted,
+                    &dns_byte_slice(&buffer, 2, 2 + wanted));
+                buffer = dns_byte_slice(&buffer, 2 + wanted,
                                       buffer.len());
                 let mismatch = dns_response_mismatch(
                     &message, id, zone, DNS_TYPE_AXFR, true);
@@ -5719,7 +5765,7 @@ fn dns_serve_once_tcp(port: Int,
     var served = false;
     if wanted >= 12 && buffer.len() >= 2 + wanted {
         let response: String = handler(
-            buffer.slice(2, 2 + wanted));
+            dns_byte_slice(&buffer, 2, 2 + wanted));
         if response.len() > 0 {
             served = tcp_send(client,
                 &(dns_u16be(response.len()) + response));
@@ -6853,12 +6899,12 @@ fn dns_ed448_verify(public_key: &String,
     if !a_decoded.ok || dns448_small_order(&a_decoded.point) {
         return false;
     }
-    let r_encoded = signature.slice(0, 57);
+    let r_encoded = dns_byte_slice(&signature, 0, 57);
     let r_decoded = dns448_decode(&r_encoded);
     if !r_decoded.ok || dns448_small_order(&r_decoded.point) {
         return false;
     }
-    let s = dns448_le_to_bn(&signature.slice(57, 114));
+    let s = dns448_le_to_bn(&dns_byte_slice(&signature, 57, 114));
     let order = dns448_order();
     if crypto_bn_cmp(&s, &order) >= 0 {
         return false;
@@ -7047,13 +7093,13 @@ fn dns_tsig_algorithm_base(algorithm: &String) -> String {
     }
     if name.len() > 0
         && name.byte_at(name.len() - 1) == 46 {
-        name = name.slice(0, name.len() - 1);
+        name = dns_byte_slice(&name, 0, name.len() - 1);
     }
     let suffix = ".sig-alg.reg.int";
     if name.len() > suffix.len()
-        && &name.slice(name.len() - suffix.len(),
+        && &dns_byte_slice(&name, name.len() - suffix.len(),
                        name.len()) == &suffix {
-        name = name.slice(0, name.len() - suffix.len());
+        name = dns_byte_slice(&name, 0, name.len() - suffix.len());
     }
     if &name == &"hmac-md5" || &name == &"hmac-sha1"
         || &name == &"hmac-sha224" || &name == &"hmac-sha256"
@@ -7220,7 +7266,7 @@ fn dns_tsig_parse(msg: &String) -> DnsTsigInfo {
                     return dns_tsig_info_error(
                         &"truncated TSIG MAC");
                 }
-                let mac = msg.slice(at, at + mac_size);
+                let mac = dns_byte_slice(&msg, at, at + mac_size);
                 at = at + mac_size;
                 let original_id = dns_read_u16(msg, at);
                 let tsig_error = dns_read_u16(msg, at + 2);
@@ -7230,13 +7276,13 @@ fn dns_tsig_parse(msg: &String) -> DnsTsigInfo {
                     return dns_tsig_info_error(
                         &"TSIG other data length mismatch");
                 }
-                let other = msg.slice(at, at + other_len);
-                var unsigned = msg.slice(0, tsig_start);
+                let other = dns_byte_slice(&msg, at, at + other_len);
+                var unsigned = dns_byte_slice(&msg, 0, tsig_start);
                 // ARCOUNT decremented to exclude the TSIG.
                 let ar = counts[3] - 1;
-                unsigned = unsigned.slice(0, 10)
+                unsigned = dns_byte_slice(&unsigned, 0, 10)
                     + dns_u16be(ar)
-                    + unsigned.slice(12, unsigned.len());
+                    + dns_byte_slice(&unsigned, 12, unsigned.len());
                 return DnsTsigInfo {
                     ok: true, error: "", present: true,
                     key_name: dns_labels_presentation(
@@ -7380,8 +7426,8 @@ fn dns_tsig_sign_ex(message: &String, key_name: &String,
         + dns_u16be(0) + dns_u16be(0)
         + dns_u16be(rdata.len()) + rdata;
     let ar = dns_read_u16(message, 10) + 1;
-    return message.slice(0, 10) + dns_u16be(ar)
-        + message.slice(12, message.len()) + record;
+    return dns_byte_slice(&message, 0, 10) + dns_u16be(ar)
+        + dns_byte_slice(&message, 12, message.len()) + record;
 }
 fn dns_tsig_sign(message: &String, key_name: &String,
                  algorithm: &String, secret: &String,
@@ -7486,7 +7532,7 @@ fn dns_tsig_verify(message: &String, key_name: &String,
     if !crypto_ct_equal(
         &crypto_bytes_of(&info.mac),
         &crypto_bytes_of(
-            &expected.slice(0, info.mac.len()))) {
+            &dns_byte_slice(&expected, 0, info.mac.len()))) {
         return dns_tsig_result(&info, false, false, 16,
                                &"TSIG MAC mismatch");
     }
@@ -7607,7 +7653,7 @@ fn dns_doq_decode_stream(data: &String) -> DnsDoqStream {
         if pos + 2 + len > data.len() {
             break;
         }
-        let message = data.slice(pos + 2, pos + 2 + len);
+        let message = dns_byte_slice(&data, pos + 2, pos + 2 + len);
         if !dns_parse_message_raw(&message).ok {
             return DnsDoqStream {
                 ok: false,
@@ -7694,13 +7740,13 @@ fn dns_mdns_is_local(name: &String) -> Bool {
     }
     if lowered.len() > 0
         && lowered.byte_at(lowered.len() - 1) == 46 {
-        lowered = lowered.slice(0, lowered.len() - 1);
+        lowered = dns_byte_slice(&lowered, 0, lowered.len() - 1);
     }
     if &lowered == &"local" {
         return true;
     }
     return lowered.len() > 6
-        && &lowered.slice(lowered.len() - 6,
+        && &dns_byte_slice(&lowered, lowered.len() - 6,
                           lowered.len()) == &".local";
 }
 // One mDNS query: ID 0, RD clear, QU bit per
@@ -7905,7 +7951,7 @@ fn dns_mdns_service_name(instance: &String,
     }
     var dom = dns_copy_str(domain);
     if dom.byte_at(dom.len() - 1) == 46 {
-        dom = dom.slice(0, dom.len() - 1);
+        dom = dns_byte_slice(&dom, 0, dom.len() - 1);
     }
     let name = dns_escape_label(instance) + "."
         + dns_copy_str(service) + "." + dom + ".";
@@ -7920,7 +7966,7 @@ fn dns_mdns_enumeration_name(domain: &String) -> String {
     var dom = dns_copy_str(domain);
     if dom.len() > 0
         && dom.byte_at(dom.len() - 1) == 46 {
-        dom = dom.slice(0, dom.len() - 1);
+        dom = dns_byte_slice(&dom, 0, dom.len() - 1);
     }
     if dom.len() == 0 {
         return "";
@@ -8315,7 +8361,7 @@ fn dns_tcp_exchange_timeout(server: &String, port: Int,
     }
     return DnsExchange {
         ok: true, error: "",
-        response: buffer.slice(2, 2 + wanted)
+        response: dns_byte_slice(&buffer, 2, 2 + wanted)
     };
 }
 fn dns_resolve_tcp_timeout(server: &String, port: Int,
@@ -8457,7 +8503,7 @@ fn dns_doq_query(client: &mut DnsDoqClient, name: &String,
             return dns_raw_message_error(&decoded.error);
         }
         if decoded.messages.len() > 0 {
-            let query = received.slice(2,
+            let query = dns_byte_slice(&received, 2,
                 2 + dns_read_u16(&received, 0));
             let problem = dns_doq_validate_response(
                 &dns_doq_unframe(&framed),
@@ -8475,7 +8521,7 @@ fn dns_doq_unframe(framed: &String) -> String {
     if framed.len() < 2 {
         return "";
     }
-    return framed.slice(2, framed.len());
+    return dns_byte_slice(&framed, 2, framed.len());
 }
 fn dns_doq_query_once(host: &String, port: Int,
         server_name: &String, ca_pem: &String,
@@ -9047,7 +9093,7 @@ fn dns_mdns_next_instance_name(instance: &String) -> String {
         if digits > 0 && i >= 2
             && instance.byte_at(i) == 40
             && instance.byte_at(i - 1) == 32 {
-            return instance.slice(0, i - 1) + " ("
+            return dns_byte_slice(&instance, 0, i - 1) + " ("
                 + to_string(number + 1) + ")";
         }
     }
@@ -9332,8 +9378,8 @@ fn dns_ixfr(server: &String, port: Int, zone: &String,
                 };
             }
             if buffer.len() >= 2 + wanted {
-                let raw = buffer.slice(2, 2 + wanted);
-                buffer = buffer.slice(2 + wanted,
+                let raw = dns_byte_slice(&buffer, 2, 2 + wanted);
+                buffer = dns_byte_slice(&buffer, 2 + wanted,
                     buffer.len());
                 let parsed = dns_parse_message_raw(&raw);
                 if parsed.ok {
@@ -9643,7 +9689,7 @@ fn dns_parse_ede(option: &DnsEdnsOption) -> DnsEde {
     return DnsEde {
         ok: true, error: "",
         info_code: dns_read_u16(&option.data, 0),
-        extra_text: option.data.slice(2, option.data.len())
+        extra_text: dns_byte_slice(&option.data, 2, option.data.len())
     };
 }
 fn dns_ede_name(info_code: Int) -> String {
@@ -9726,7 +9772,7 @@ fn dns_cookie_server_mint(secret: &String,
     if mac.len() < 8 {
         return "";
     }
-    return header + mac.slice(0, 8);
+    return header + dns_byte_slice(&mac, 0, 8);
 }
 fn dns_cookie_equal(a: &String, b: &String) -> Bool {
     if a.len() != b.len() {
@@ -9869,7 +9915,7 @@ fn dns_qname_minimisation_plan(name: &String)
     var text = dns_copy_str(name);
     if text.len() > 0
         && text.byte_at(text.len() - 1) == 46 {
-        text = text.slice(0, text.len() - 1);
+        text = dns_byte_slice(&text, 0, text.len() - 1);
     }
     if text.len() == 0 {
         var root_plan: List<String> = ["."];
@@ -9881,7 +9927,7 @@ fn dns_qname_minimisation_plan(name: &String)
                 var empty: List<String> = [];
                 return empty;
             }
-            labels.push(text.slice(start, i));
+            labels.push(dns_byte_slice(&text, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -9916,7 +9962,7 @@ fn dns_qname_minimisation_next(name: &String, revealed: Int)
         return plan[0].slice(0, plan[0].len());
     }
     if revealed >= plan.len() {
-        return plan[plan.len() - 1].slice(
+        return dns_byte_slice(&plan[plan.len() - 1], 
             0, plan[plan.len() - 1].len());
     }
     return plan[revealed].slice(0, plan[revealed].len());
@@ -9946,7 +9992,7 @@ fn dns_zone_next_serial(serial: Int) -> Int {
 fn dns_name_normalized(name: &String) -> String {
     if name.len() > 1
         && name.byte_at(name.len() - 1) == 46 {
-        return name.slice(0, name.len() - 1);
+        return dns_byte_slice(&name, 0, name.len() - 1);
     }
     return name.slice(0, name.len());
 }

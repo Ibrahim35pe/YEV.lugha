@@ -20,7 +20,40 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_chat.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_chat.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_chat.yev (see docs/std/cat2_chat.md).
+// Build and run: yevc run examples/std/cat2_chat.yev
+// Expected stdout:
+// unread=3
+// deduped=2
+// first=1
+// roundtrip=true
+import "../../std/cat2_chat.yev";
+
+fn main() -> Int {
+    var msgs: List<Cat2Msg> = [];
+    msgs.push(cat2_chat_msg_new(2, &"room", &"sara", &"hello", 2000));
+    msgs.push(cat2_chat_msg_new(1, &"room", &"ali", &"سلام", 1000));
+    msgs.push(cat2_chat_msg_new(1, &"room", &"ali", &"dup", 1000));
+    println("unread=" + to_string(cat2_chat_unread_count(&msgs, &"room", &"me")));
+    println("deduped=" + to_string(cat2_chat_dedupe_by_id(&msgs).len()));
+    println("first=" + to_string(cat2_chat_sorted(&msgs)[0].id));
+    let wire = cat2_chat_wire_encode(&"سلام");
+    println("roundtrip=" + to_string(&cat2_chat_wire_decode(&wire) == &"سلام"));
+    return 0;
+}
+```
+
+Output:
+
+```output
+unread=3
+deduped=2
+first=1
+roundtrip=true
+```
 
 ## Types
 

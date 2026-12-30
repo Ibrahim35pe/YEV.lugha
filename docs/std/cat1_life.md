@@ -22,7 +22,38 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat1_life.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat1_life.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat1_life.yev (see docs/std/cat1_life.md).
+// Build and run: yevc run examples/std/cat1_life.yev
+// Expected stdout:
+// grade=A
+// pace=5:30
+// streak=2
+// bmi=normal
+// water=2450
+import "../../std/cat1_life.yev";
+
+fn main() -> Int {
+    println("grade=" + cat1_grade_letter(92));
+    println("pace=" + cat1_pace_format(cat1_pace_sec_per_km(10.0, 3300)));
+    println("streak=" + to_string(cat1_streak(&[true, true, false, true, true])));
+    println("bmi=" + cat1_bmi_category(cat1_bmi(70.0, 1.75)));
+    println("water=" + to_string(cat1_water_ml(70.0)));
+    return 0;
+}
+```
+
+Output:
+
+```output
+grade=A
+pace=5:30
+streak=2
+bmi=normal
+water=2450
+```
 
 ## Functions
 

@@ -12,6 +12,10 @@
 import "../std/sqlite_write.yev";
 
 fn main() -> Int {
+    if arg_count() < 3 {
+        println("usage: closure25_a <db> insert <value> | checkpoint <MODE> | info | journal <MODE> | close");
+        return 2;
+    }
     let path = arg(1);
     let mode = arg(2);
     if &mode == &"info" {

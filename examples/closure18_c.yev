@@ -79,7 +79,16 @@ fn main() -> Int {
     println("remainder_bit(41) " + to_string(remainder_bit(41)));
     println("half_at_most(41) " + to_string(half_at_most(41)));
 
-    var db = sqlitew_create(&arg(1), 512);
+    // Generated data goes under target/example-data/
+    // (relative to the working directory) when no
+    // database path argument is given.
+    make_dir(&"target");
+    make_dir(&"target/example-data");
+    var db_path = "target/example-data/closure18_c.db";
+    if arg_count() > 1 {
+        db_path = arg(1);
+    }
+    var db = sqlitew_create(&db_path, 512);
     if !db.ok {
         println(db.error);
         return 1;

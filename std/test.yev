@@ -132,6 +132,52 @@ impl TestReport {
     }
 }
 
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn test_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn test_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if test_slice_boundary(data, lo)
+        && test_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !test_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !test_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return test_join_pieces(pieces);
+}
 fn test_context_new(name: &String, seed: Int) -> TestContext {
     var update = false;
     match env(&"YEV_UPDATE_SNAPSHOTS") {
@@ -483,7 +529,7 @@ fn test_split_lines(s: &String) -> List<String> {
     var i = 0;
     while i <= s.len() {
         if i == s.len() || s.byte_at(i) == 10 {
-            out.push(s.slice(start, i));
+            out.push(test_byte_slice(&s, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -650,11 +696,11 @@ fn test_escape(s: &String) -> String {
         } else if b == 9 {
             pieces.push("\\t");
         } else if b >= 32 && b < 127 {
-            pieces.push(s.slice(i, i + 1));
+            pieces.push(byte_string(s.byte_at(i)));
         } else {
             var esc = "\\x";
-            esc += hex.slice(b / 16, b / 16 + 1);
-            esc += hex.slice(b % 16, b % 16 + 1);
+            esc += byte_string(hex.byte_at(b / 16));
+            esc += byte_string(hex.byte_at(b % 16));
             pieces.push(esc);
         }
         i = i + 1;
@@ -678,26 +724,26 @@ fn test_fuzz_mutate(rng: &mut TestkitRng, input: &String, pool: &List<String>) -
         // Flip one byte.
         let at = testkit_rng_range(rng, 0, input.len());
         let flipped = (input.byte_at(at) + 1 + testkit_rng_range(rng, 0, 255)) % 256;
-        return input.slice(0, at) + byte_string(flipped) + input.slice(at + 1, input.len());
+        return test_byte_slice(&input, 0, at) + byte_string(flipped) + test_byte_slice(&input, at + 1, input.len());
     }
     if choice == 1 {
         // Insert a dictionary token.
         let at = testkit_rng_range(rng, 0, input.len() + 1);
         let tok = testkit_rng_range(rng, 0, dict.len());
-        return input.slice(0, at) + dict[tok] + input.slice(at, input.len());
+        return test_byte_slice(&input, 0, at) + dict[tok] + test_byte_slice(&input, at, input.len());
     }
     if choice == 2 {
         // Delete a slice.
         let at = testkit_rng_range(rng, 0, input.len());
         let span = 1 + testkit_rng_range(rng, 0, input.len() - at);
-        return input.slice(0, at) + input.slice(at + span, input.len());
+        return test_byte_slice(&input, 0, at) + test_byte_slice(&input, at + span, input.len());
     }
     if choice == 3 {
         // Duplicate a slice.
         let at = testkit_rng_range(rng, 0, input.len());
         let span = 1 + testkit_rng_range(rng, 0, input.len() - at);
-        let piece = input.slice(at, at + span);
-        return input.slice(0, at) + piece + piece + input.slice(at + span, input.len());
+        let piece = test_byte_slice(&input, at, at + span);
+        return test_byte_slice(&input, 0, at) + piece + piece + test_byte_slice(&input, at + span, input.len());
     }
     if choice == 4 && pool.len() > 0 {
         // Splice with another pool input.
@@ -708,12 +754,12 @@ fn test_fuzz_mutate(rng: &mut TestkitRng, input: &String, pool: &List<String>) -
         if other.len() > 0 {
             cut_b = testkit_rng_range(rng, 0, other.len());
         }
-        return input.slice(0, cut_a) + other.slice(cut_b, other.len());
+        return test_byte_slice(&input, 0, cut_a) + test_byte_slice(&other, cut_b, other.len());
     }
     if choice == 5 {
         // Truncate.
         let at = testkit_rng_range(rng, 0, input.len());
-        return input.slice(0, at);
+        return test_byte_slice(&input, 0, at);
     }
     if choice == 6 {
         // Repeat the whole input (bounded).
@@ -728,7 +774,7 @@ fn test_fuzz_mutate(rng: &mut TestkitRng, input: &String, pool: &List<String>) -
     // Insert one random byte.
     let at = testkit_rng_range(rng, 0, input.len() + 1);
     let byte = testkit_rng_range(rng, 0, 256);
-    return input.slice(0, at) + byte_string(byte) + input.slice(at, input.len());
+    return test_byte_slice(&input, 0, at) + byte_string(byte) + test_byte_slice(&input, at, input.len());
 }
 
 // Minimise a failing input by deleting chunks while the
@@ -741,7 +787,7 @@ fn test_fuzz_minimize(input: &String, target: fn(&String) -> Bool) -> String {
         var i = 0;
         var progressed = false;
         while i + chunk <= current.len() && steps < 512 {
-            let candidate = current.slice(0, i) + current.slice(i + chunk, current.len());
+            let candidate = test_byte_slice(&current, 0, i) + test_byte_slice(&current, i + chunk, current.len());
             steps = steps + 1;
             if !target(&candidate) {
                 current = candidate;
@@ -810,7 +856,7 @@ fn fuzz_run(name: &String, corpus: &List<String>, iterations: Int, seed: Int, ta
         let base = pool[base_at].slice(0, pool[base_at].len());
         var mutated = test_fuzz_mutate(&mut rng, &base, &pool);
         if mutated.len() > 8192 {
-            mutated = mutated.slice(0, 8192);
+            mutated = test_byte_slice(&mutated, 0, 8192);
         }
         ran = case_index + 1;
         if !target(&mutated) {

@@ -88,9 +88,12 @@ valid=true
 
 ## Functions
 
-158 top-level functions. Methods on the types above are documented by their declarations in `std/accessibility.yev` and by `yevc doc std/accessibility.yev`.
+162 top-level functions. Methods on the types above are documented by their declarations in `std/accessibility.yev` and by `yevc doc std/accessibility.yev`.
 
 ```text
+fn a11y_slice_boundary(data: &String, at: Int) -> Bool
+fn a11y_byte_slice(data: &String, start: Int, end: Int) -> String
+fn a11y_join_pieces(parts: List<String>) -> String
 fn a11y_new() -> A11yTree
 fn a11y_role_is_interactive(role: Int) -> Bool
 fn a11y_role_name(role: Int) -> String
@@ -211,6 +214,7 @@ fn a11y_exp(x: Float) -> Float
 fn a11y_powf(x: Float, y: Float) -> Float
 fn a11y_apca_luminance(color: Int) -> Float
 fn a11y_apca_clamp_black(y: Float) -> Float
+fn a11y_apca_lc(text_color: Int, bg_color: Int) -> Float
 fn a11y_apca_lc_milli(text_color: Int, bg_color: Int) -> Int
 fn a11y_apca_required_lc_milli(size_pt_milli: Int, bold: Bool) -> Int
 fn a11y_apca_meets(text_color: Int, bg_color: Int, size_pt_milli: Int, bold: Bool) -> Bool

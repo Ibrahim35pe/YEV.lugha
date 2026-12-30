@@ -122,9 +122,12 @@ scrubbed=token=[redacted] done
 
 ## Functions
 
-8 top-level functions. Methods on the types above are documented by their declarations in `std/log.yev` and by `yevc doc std/log.yev`.
+11 top-level functions. Methods on the types above are documented by their declarations in `std/log.yev` and by `yevc doc std/log.yev`.
 
 ```text
+fn log_slice_boundary(data: &String, at: Int) -> Bool
+fn log_byte_slice(data: &String, start: Int, end: Int) -> String
+fn log_join_pieces(parts: List<String>) -> String
 fn log_level_name(level: Int) -> String
 fn log_parse_level(name: &String) -> Int
 fn log_scrub(text: &String) -> String

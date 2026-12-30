@@ -36,7 +36,38 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat4_a11y.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat4_a11y.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat4_a11y.yev (see docs/std/cat4_a11y.md).
+// Build and run: yevc run examples/std/cat4_a11y.yev
+// Expected stdout:
+// found=true
+// secret=true
+// scrubbed=token=*** ok
+// contains=true
+import "../../std/cat4_a11y.yev";
+
+fn main() -> Int {
+    var tree = a11y_new();
+    let root = a11y_add(&mut tree, 0 - 1, A11Y_ROLE_MAIN, &"الرئيسية");
+    let button = a11y_add(&mut tree, root, A11Y_ROLE_BUTTON, &"حفظ");
+    println("found=" + to_string(cat4_find_by_label(&tree, &"حفظ") == button));
+    println("secret=" + to_string(cat4_label_is_secret(&"كلمة المرور")));
+    println("scrubbed=" + cat4_scrub_text(&"token=xyz123 ok"));
+    println("contains=" + to_string(cat4_contains(&"سلام عليكم", &"عليكم")));
+    return 0;
+}
+```
+
+Output:
+
+```output
+found=true
+secret=true
+scrubbed=token=*** ok
+contains=true
+```
 
 ## Constants
 

@@ -21,7 +21,41 @@ Adjust the path to where your file lives.
 
 ## Example
 
-No runnable example yet: `examples/std/cat2_news.yev` does not exist. The signatures below are extracted from the source; add an example there and regenerate with `python3 scripts/gen_std_docs.py`.
+Runnable as `yevc run examples/std/cat2_news.yev` (verified by `scripts/check_closure_docs.py`, which extracts this block, compiles it and compares stdout):
+
+```yev
+// Runnable example for std/cat2_news.yev (see docs/std/cat2_news.md).
+// Build and run: yevc run examples/std/cat2_news.yev
+// Expected stdout:
+// items=3
+// first=YEV released
+// deduped=2
+// yev=2
+import "../../std/cat2_news.yev";
+
+fn main() -> Int {
+    let feed = "<rss><channel>"
+        + "<item><title>YEV released</title><link>https://example.com/1</link></item>"
+        + "<item><title>Other news</title><link>https://example.com/2</link></item>"
+        + "<item><title>YEV released again</title><link>https://example.com/1</link></item>"
+        + "</channel></rss>";
+    let items = cat2_news_parse_feed(&feed, &"example");
+    println("items=" + to_string(items.len()));
+    println("first=" + items[0].title);
+    println("deduped=" + to_string(cat2_news_dedupe(&items).len()));
+    println("yev=" + to_string(cat2_news_filter_keyword(&items, &"YEV").len()));
+    return 0;
+}
+```
+
+Output:
+
+```output
+items=3
+first=YEV released
+deduped=2
+yev=2
+```
 
 ## Types
 

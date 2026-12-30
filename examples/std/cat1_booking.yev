@@ -1,0 +1,20 @@
+// Runnable example for std/cat1_booking.yev (see docs/std/cat1_booking.md).
+// Build and run: yevc run examples/std/cat1_booking.yev
+// Expected stdout:
+// free=true
+// earliest=600
+// nights=3
+// refund=5000
+// status=on_the_way
+import "../../std/cat1_booking.yev";
+
+fn main() -> Int {
+    let starts = [540, 660];
+    let ends = [600, 720];
+    println("free=" + to_string(cat1_slot_free(600, 660, &starts, &ends)));
+    println("earliest=" + to_string(cat1_earliest_slot(540, 780, 60, 30, &starts, &ends)));
+    println("nights=" + to_string(cat1_nights(10, 13)));
+    println("refund=" + to_string(cat1_cancellation_refund(10000, 48)));
+    println("status=" + cat1_order_status_name(2));
+    return 0;
+}

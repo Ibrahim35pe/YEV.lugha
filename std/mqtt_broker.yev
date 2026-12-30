@@ -98,6 +98,72 @@ struct MqttBrokerAuthMethod {
     challenge: String,
     expected_data: String
 }
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn mqtt_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn mqtt_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if mqtt_slice_boundary(data, lo)
+        && mqtt_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !mqtt_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !mqtt_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return mqttb_join_pieces(pieces);
+}
+fn mqttb_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn mqtt_broker_auth_method(method: &String,
                            challenge: &String,
                            expected_data: &String)
@@ -408,7 +474,7 @@ fn mqtt_saslprep_in_ranges(cp: Int,
     while i <= ranges.len() {
         if i == ranges.len()
                 || ranges.byte_at(i) == 44 {
-            let part = ranges.slice(start, i);
+            let part = mqtt_byte_slice(&ranges, start, i);
             var dash = 0 - 1;
             var j = 0;
             while j < part.len() {
@@ -424,9 +490,9 @@ fn mqtt_saslprep_in_ranges(cp: Int,
                 hi = lo;
             } else {
                 lo = mqtt_saslprep_parse_int(
-                    &part.slice(0, dash));
+                    &mqtt_byte_slice(&part, 0, dash));
                 hi = mqtt_saslprep_parse_int(
-                    &part.slice(dash + 1, part.len()));
+                    &mqtt_byte_slice(&part, dash + 1, part.len()));
             }
             if cp >= lo && cp <= hi {
                 return true;
@@ -682,7 +748,7 @@ fn mqtt_scram_escape_username(name: &String) -> String {
         } else if b == 44 {
             out += "=2C";
         } else {
-            out += name.slice(i, i + 1);
+            out += byte_string(name.byte_at(i));
         }
         i = i + 1;
     }
@@ -706,7 +772,7 @@ fn mqtt_scram_unescape_username(
             out += ",";
             i = i + 3;
         } else {
-            out += name.slice(i, i + 1);
+            out += byte_string(name.byte_at(i));
             i = i + 1;
         }
     }
@@ -743,12 +809,12 @@ fn mqtt_scram_parse_attrs(text: &String)
     var i = 0;
     while i <= text.len() {
         if i == text.len() || text.byte_at(i) == 44 {
-            let part = text.slice(start, i);
+            let part = mqtt_byte_slice(&text, start, i);
             if part.len() < 2 || part.byte_at(1) != 61 {
                 out.ok = false;
             } else {
-                out.keys.push(part.slice(0, 1));
-                out.values.push(part.slice(2, part.len()));
+                out.keys.push(mqtt_byte_slice(&part, 0, 1));
+                out.values.push(mqtt_byte_slice(&part, 2, part.len()));
             }
             start = i + 1;
         }
@@ -837,14 +903,13 @@ fn mqtt_scram_client_first_username(
     var bare = "";
     let header = "p=tls-server-end-point,,";
     if client_first.len() > header.len()
-            && client_first.slice(
-                0, header.len()) == header {
-        bare = client_first.slice(
+            && mqtt_byte_slice(&client_first, 0, header.len()) == header {
+        bare = mqtt_byte_slice(&client_first, 
             header.len(), client_first.len());
     } else if client_first.len() >= 3
-            && (client_first.slice(0, 3) == "n,,"
-                || client_first.slice(0, 3) == "y,,") {
-        bare = client_first.slice(
+            && (mqtt_byte_slice(&client_first, 0, 3) == "n,,"
+                || mqtt_byte_slice(&client_first, 0, 3) == "y,,") {
+        bare = mqtt_byte_slice(&client_first, 
             3, client_first.len());
     } else {
         return "";
@@ -883,9 +948,8 @@ fn mqtt_scram_server_first_cb(
     if channel_binding_data.len() > 0 {
         let header = "p=tls-server-end-point,,";
         if client_first.len() > header.len()
-                && client_first.slice(
-                    0, header.len()) == header {
-            bare = client_first.slice(
+                && mqtt_byte_slice(&client_first, 0, header.len()) == header {
+            bare = mqtt_byte_slice(&client_first, 
                 header.len(), client_first.len());
             expected_cb =
                 mqtt_scram_channel_binding_b64(
@@ -895,10 +959,10 @@ fn mqtt_scram_server_first_cb(
                 &"SCRAM-PLUS client-first must start with p=tls-server-end-point,,");
         }
     } else if client_first.len() >= 3
-            && (client_first.slice(0, 3) == "n,,"
-                || client_first.slice(0, 3) == "y,,") {
-        bare = client_first.slice(3, client_first.len());
-        if client_first.slice(0, 3) == "y,," {
+            && (mqtt_byte_slice(&client_first, 0, 3) == "n,,"
+                || mqtt_byte_slice(&client_first, 0, 3) == "y,,") {
+        bare = mqtt_byte_slice(&client_first, 3, client_first.len());
+        if mqtt_byte_slice(&client_first, 0, 3) == "y,," {
             expected_cb = "eSws";
         }
     } else {
@@ -982,8 +1046,8 @@ fn mqtt_scram_server_final(
             data: ""
         };
     }
-    let without_proof = client_final.slice(0, proof_at);
-    let proof_b64 = client_final.slice(
+    let without_proof = mqtt_byte_slice(&client_final, 0, proof_at);
+    let proof_b64 = mqtt_byte_slice(&client_final, 
         proof_at + 3, client_final.len());
     let attrs = mqtt_scram_parse_attrs(&without_proof);
     if !attrs.ok {
@@ -2668,7 +2732,7 @@ fn mqtt_broker_handle_connect(state: &mut MqttBrokerState,
                         .scram_channel_binding_data
                         .len() > 0
                     && options.auth_data.len() >= 3
-                    && options.auth_data.slice(0, 3)
+                    && mqtt_byte_slice(&options.auth_data, 0, 3)
                         == "y,," {
                 mqtt_broker_refuse_connect(state, idx, 5,
                     MQTT5_REASON_NOT_AUTHORIZED);
@@ -2906,8 +2970,8 @@ fn mqtt_broker_handle_publish(state: &mut MqttBrokerState,
             if &forward_props.user_properties[kp].key
                     != &"yev-cluster-origin" {
                 kept_props.push(Mqtt5UserProperty {
-                    key: forward_props
-                        .user_properties[kp].key.slice(0,
+                    key: mqtt_byte_slice(&forward_props
+                        .user_properties[kp].key, 0,
                             forward_props
                                 .user_properties[kp]
                                 .key.len()),
@@ -3499,7 +3563,7 @@ fn mqtt_broker_handle_auth(state: &mut MqttBrokerState,
                 && state.config
                     .scram_channel_binding_data.len() > 0
                 && auth.properties.auth_data.len() >= 3
-                && auth.properties.auth_data.slice(0, 3)
+                && mqtt_byte_slice(&auth.properties.auth_data, 0, 3)
                     == "y,," {
             mqtt_broker_disconnect_client(state, idx,
                 MQTT5_REASON_NOT_AUTHORIZED, 1);
@@ -3858,7 +3922,7 @@ fn mqtt_broker_handle_event(state: &mut MqttBrokerState,
             break;
         }
         state.clients[current].buffer =
-            state.clients[current].buffer.slice(
+            mqtt_byte_slice(&state.clients[current].buffer, 
                 packet.consumed,
                 state.clients[current].buffer.len());
         mqtt_broker_handle_packet(state, current, &packet);
@@ -3904,7 +3968,7 @@ fn mqtt_broker_has_prefix(text: &String,
     if text.len() < prefix.len() {
         return false;
     }
-    return &text.slice(0, prefix.len()) == prefix;
+    return &mqtt_byte_slice(&text, 0, prefix.len()) == prefix;
 }
 fn mqtt_broker_is_cluster_client(
         client_id: &String) -> Bool {
@@ -4002,7 +4066,7 @@ fn mqtt_cluster_dec_str(
         cursor.ok = false;
         return "";
     }
-    let value = cursor.text.slice(
+    let value = mqtt_byte_slice(&cursor.text, 
         cursor.pos + 1, cursor.pos + 1 + len);
     cursor.pos = cursor.pos + 1 + len;
     return value;
@@ -4282,13 +4346,13 @@ fn mqtt_broker_cluster_handle_inbound(
         if &message.properties.user_properties[i].key
                 != &"yev-cluster-origin" {
             kept.push(Mqtt5UserProperty {
-                key: message.properties
-                    .user_properties[i].key.slice(0,
+                key: mqtt_byte_slice(&message.properties
+                    .user_properties[i].key, 0,
                         message.properties
                             .user_properties[i]
                             .key.len()),
-                value: message.properties
-                    .user_properties[i].value.slice(0,
+                value: mqtt_byte_slice(&message.properties
+                    .user_properties[i].value, 0,
                         message.properties
                             .user_properties[i]
                             .value.len())
@@ -4323,7 +4387,7 @@ fn mqtt_broker_cluster_link(
     if colon <= 0 || colon + 1 >= peer.len() {
         return 1;
     }
-    let host = peer.slice(0, colon);
+    let host = mqtt_byte_slice(&peer, 0, colon);
     var port = 0;
     i = colon + 1;
     while i < peer.len() {
@@ -4407,15 +4471,15 @@ fn mqtt_broker_cluster_link(
                                     != &"yev-cluster-origin" {
                                 kept.push(
                                     Mqtt5UserProperty {
-                                        key: props
+                                        key: mqtt_byte_slice(&props
                                             .user_properties[k]
-                                            .key.slice(0,
+                                            .key, 0,
                                                 props
                                                 .user_properties[k]
                                                 .key.len()),
-                                        value: props
+                                        value: mqtt_byte_slice(&props
                                             .user_properties[k]
-                                            .value.slice(0,
+                                            .value, 0,
                                                 props
                                                 .user_properties[k]
                                                 .value.len())
@@ -4906,7 +4970,7 @@ fn mqtt_broker_split_rule(rule: &String) -> List<String> {
     var i = 0;
     while i <= rule.len() {
         if i == rule.len() || rule.byte_at(i) == 124 {
-            parts.push(rule.slice(start, i));
+            parts.push(mqtt_byte_slice(&rule, start, i));
             start = i + 1;
         }
         i = i + 1;
@@ -4943,11 +5007,11 @@ fn mqtt_broker_acl_allows(rules: &List<String>,
             if !topic_ok && !is_publish {
                 // Rule "a/#" covers filter "a/b/+".
                 if parts[1].len() >= 2
-                    && parts[1].slice(parts[1].len() - 2,
+                    && mqtt_byte_slice(&parts[1], parts[1].len() - 2,
                         parts[1].len()) == "/#"
                     && topic.len() > parts[1].len() - 2
-                    && topic.slice(0, parts[1].len() - 1)
-                        == parts[1].slice(0,
+                    && mqtt_byte_slice(&topic, 0, parts[1].len() - 1)
+                        == mqtt_byte_slice(&parts[1], 0,
                             parts[1].len() - 1) {
                     topic_ok = true;
                 }
@@ -5206,7 +5270,7 @@ fn mqtt_broker_persist_string(
         cursor.ok = false;
         return "";
     }
-    let value = cursor.data.slice(
+    let value = mqtt_byte_slice(&cursor.data, 
         cursor.pos, cursor.pos + len);
     cursor.pos = cursor.pos + len;
     return value;
@@ -5236,9 +5300,9 @@ fn mqtt_broker_load_persistence(
         },
     };
     let version2 = data.len() >= 5
-        && data.slice(0, 5) == "YEVB2";
+        && mqtt_byte_slice(&data, 0, 5) == "YEVB2";
     if data.len() < 5
-        || (!version2 && data.slice(0, 5) != "YEVB1") {
+        || (!version2 && mqtt_byte_slice(&data, 0, 5) != "YEVB1") {
         eprintln("mqtt broker: ignoring unreadable "
             + "persistence file");
         return;
@@ -5741,7 +5805,7 @@ fn mqtt_bridge_normalize_prefix(prefix: &String) -> String {
     while end > 0 && prefix.byte_at(end - 1) == 47 {
         end = end - 1;
     }
-    return prefix.slice(0, end);
+    return mqtt_byte_slice(&prefix, 0, end);
 }
 // "" when the configuration is usable, else the reason.
 fn mqtt_bridge_validate(config: &MqttBridgeConfig)
@@ -5937,9 +6001,9 @@ fn mqtt_bridge_remainder(prefix: &String, topic: &String)
         return "";
     }
     if topic.len() > normalized.len() + 1
-            && topic.slice(0, normalized.len()) == normalized
+            && mqtt_byte_slice(&topic, 0, normalized.len()) == normalized
             && topic.byte_at(normalized.len()) == 47 {
-        return topic.slice(normalized.len() + 1,
+        return mqtt_byte_slice(&topic, normalized.len() + 1,
             topic.len());
     }
     return byte_string(0);
@@ -5977,7 +6041,7 @@ fn mqtt_bridge_path_contains(path: &String, id: &String)
     var i = 0;
     while i <= path.len() {
         if i == path.len() || path.byte_at(i) == 44 {
-            if i > start && path.slice(start, i) == id {
+            if i > start && mqtt_byte_slice(&path, start, i) == id {
                 return true;
             }
             start = i + 1;
@@ -6667,8 +6731,8 @@ fn mqtt_bridge_run_n(config_in: &MqttBridgeConfig,
                                 }
                             } else {
                                 let item = MqttBridgeQueued {
-                                    dest_topic: decision
-                                        .dest_topic.slice(
+                                    dest_topic: mqtt_byte_slice(&decision
+                                        .dest_topic, 
                                             0, decision
                                                 .dest_topic
                                                 .len()),
@@ -6713,13 +6777,11 @@ fn mqtt_bridge_run_n(config_in: &MqttBridgeConfig,
                                     };
                                     if !sent {
                                         last_error = if side == 0 {
-                                            remote.last_error
-                                                .slice(0, remote
+                                            mqtt_byte_slice(&remote.last_error, 0, remote
                                                     .last_error
                                                     .len())
                                         } else {
-                                            local.last_error
-                                                .slice(0, local
+                                            mqtt_byte_slice(&local.last_error, 0, local
                                                     .last_error
                                                     .len())
                                         };

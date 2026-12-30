@@ -26,6 +26,72 @@
 // return a documented sentinel rather than a plausible number.
 
 // ---------- scalar helpers ----------
+// Byte-safe data[start..end) for arbitrary binary or
+// non-ASCII text: String.slice traps when a bound lands
+// inside a multi-byte character, which is wrong for the
+// byte ranges this unit cuts (same helper shape as
+// h264_byte_slice / http2_byte_slice). Bounds clamp.
+fn ml_slice_boundary(data: &String, at: Int) -> Bool {
+    if at <= 0 || at >= data.len() {
+        return true;
+    }
+    let byte = data.byte_at(at);
+    return byte < 128 || byte > 191;
+}
+fn ml_byte_slice(data: &String, start: Int, end: Int)
+    -> String {
+    var lo = start;
+    var hi = end;
+    if lo < 0 { lo = 0; }
+    if hi > data.len() { hi = data.len(); }
+    if lo >= hi { return ""; }
+    if ml_slice_boundary(data, lo)
+        && ml_slice_boundary(data, hi) {
+        return data.slice(lo, hi);
+    }
+    var pieces: List<String> = [];
+    var at = lo;
+    while at < hi {
+        if !ml_slice_boundary(data, at) {
+            pieces.push(byte_string(data.byte_at(at)));
+            at = at + 1;
+        } else {
+            var stop = hi;
+            while stop > at
+                && !ml_slice_boundary(data, stop) {
+                stop = stop - 1;
+            }
+            if stop == at {
+                pieces.push(byte_string(data.byte_at(at)));
+                at = at + 1;
+            } else {
+                pieces.push(data.slice(at, stop));
+                at = stop;
+            }
+        }
+    }
+    return ml_join_pieces(pieces);
+}
+fn ml_join_pieces(parts: List<String>) -> String {
+    var cur: List<String> = parts;
+    if cur.len() == 0 {
+        return "";
+    }
+    while cur.len() > 1 {
+        var next: List<String> = [];
+        var i = 0;
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(&cur[i] + &cur[i + 1]);
+            } else {
+                next.push(cur[i].slice(0, cur[i].len()));
+            }
+            i = i + 2;
+        }
+        cur = next;
+    }
+    return cur[0].slice(0, cur[0].len());
+}
 fn ml_abs(x: Float) -> Float {
     if x < 0.0 {
         return 0.0 - x;
@@ -3188,7 +3254,7 @@ fn ml_svm_serialize(model: &MlSvmModel) -> String {
 }
 
 fn ml_svm_deserialize(text: &String) -> MlSvmModel {
-    if text.len() < 11 || text.slice(0, 10) != "YEVLINEAR1" {
+    if text.len() < 11 || ml_byte_slice(&text, 0, 10) != "YEVLINEAR1" {
         return ml_svm_untrained();
     }
     let head = ml_parse_ints(text, 10, 2);
@@ -3234,7 +3300,7 @@ fn ml_kmeans_serialize(model: &MlKMeansModel) -> String {
 }
 
 fn ml_kmeans_deserialize(text: &String) -> MlKMeansModel {
-    if text.len() < 11 || text.slice(0, 10) != "YEVKMEANS1" {
+    if text.len() < 11 || ml_byte_slice(&text, 0, 10) != "YEVKMEANS1" {
         return ml_kmeans_untrained();
     }
     let head = ml_parse_ints(text, 10, 2);
@@ -3293,7 +3359,7 @@ fn ml_mlp_serialize(model: &MlMlpModel) -> String {
 }
 
 fn ml_mlp_deserialize(text: &String) -> MlMlpModel {
-    if text.len() < 8 || text.slice(0, 7) != "YEVMLP1" {
+    if text.len() < 8 || ml_byte_slice(&text, 0, 7) != "YEVMLP1" {
         return ml_mlp_untrained();
     }
     let head = ml_parse_ints(text, 7, 2);
@@ -3962,7 +4028,7 @@ fn ml_proto_string(r: &mut MlProtoReader) -> String {
         r.ok = false;
         return "";
     }
-    let s = r.data.slice(r.pos, r.pos + len);
+    let s = ml_byte_slice(&r.data, r.pos, r.pos + len);
     r.pos = r.pos + len;
     return s;
 }
@@ -4109,7 +4175,7 @@ fn ml_onnx_basename(s: &String) -> String {
         }
         i = i + 1;
     }
-    return s.slice(start, s.len());
+    return ml_byte_slice(&s, start, s.len());
 }
 
 fn ml_onnx_parse_tensor(r: &mut MlProtoReader,
@@ -4244,7 +4310,7 @@ fn ml_onnx_parse_tensor(r: &mut MlProtoReader,
             if stop > ext_contents[found].len() {
                 error[0] = 3;
             } else {
-                raw = ext_contents[found].slice(
+                raw = ml_byte_slice(&ext_contents[found], 
                     ext_offset, stop);
                 has_raw = true;
             }
@@ -4780,7 +4846,7 @@ fn ml_onnx_parse_with_external(
             if !sub.ok { r.ok = false; }
             if sub.ok {
                 model.training_infos.push(
-                    sub.data.slice(raw_start, raw_end));
+                    ml_byte_slice(&sub.data, raw_start, raw_end));
             }
             model.training_info_count =
                 model.training_info_count + 1;
@@ -6253,7 +6319,7 @@ fn ml27_shortest_float(x: Float, bits: Int) -> String {
     }
     while digits.len() > 1
             && digits.byte_at(digits.len() - 1) == 48 {
-        digits = digits.slice(0, digits.len() - 1);
+        digits = ml_byte_slice(&digits, 0, digits.len() - 1);
     }
     // Midpoint bounds to the neighbouring floats.
     var lo_b = 2 * m - 1;
@@ -6278,7 +6344,7 @@ fn ml27_shortest_float(x: Float, bits: Int) -> String {
         var cand = digits.slice(0, digits.len());
         var cand_exp = dec_exp;
         if digits.len() > p {
-            cand = digits.slice(0, p);
+            cand = ml_byte_slice(&digits, 0, p);
             let next = digits.byte_at(p) - 48;
             var rest_nonzero = false;
             i = p + 1;
@@ -6325,7 +6391,7 @@ fn ml27_shortest_float(x: Float, bits: Int) -> String {
             while cand.len() > 1
                     && cand.byte_at(cand.len() - 1)
                         == 48 {
-                cand = cand.slice(0, cand.len() - 1);
+                cand = ml_byte_slice(&cand, 0, cand.len() - 1);
             }
         }
         var d_int = 0;
@@ -6353,10 +6419,10 @@ fn ml27_shortest_float(x: Float, bits: Int) -> String {
     // NumPy-style placement: scientific outside
     // -4 <= dec_exp < 16.
     if chosen_exp < 0 - 4 || chosen_exp >= 16 {
-        var mant = chosen.slice(0, 1);
+        var mant = ml_byte_slice(&chosen, 0, 1);
         if chosen.len() > 1 {
             mant = mant + "."
-                + chosen.slice(1, chosen.len());
+                + ml_byte_slice(&chosen, 1, chosen.len());
         }
         var exp_sign = "+";
         var exp_val = chosen_exp;
@@ -6381,8 +6447,8 @@ fn ml27_shortest_float(x: Float, bits: Int) -> String {
     }
     if chosen_exp >= 0 {
         return sign
-            + chosen.slice(0, chosen_exp + 1) + "."
-            + chosen.slice(chosen_exp + 1,
+            + ml_byte_slice(&chosen, 0, chosen_exp + 1) + "."
+            + ml_byte_slice(&chosen, chosen_exp + 1,
                            chosen.len());
     }
     var zeros = "";

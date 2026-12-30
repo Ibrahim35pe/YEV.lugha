@@ -16,7 +16,16 @@ fn hello(req: ServerRequest) -> ServerResponse {
 }
 
 fn main() -> Int {
-    var db = sqlitew_create(&arg(1), 4096);
+    // Generated data goes under target/example-data/
+    // (relative to the working directory) when no
+    // database path argument is given.
+    make_dir(&"target");
+    make_dir(&"target/example-data");
+    var db_path = "target/example-data/closure11_stage4.db";
+    if arg_count() > 1 {
+        db_path = arg(1);
+    }
+    var db = sqlitew_create(&db_path, 4096);
     if !db.ok {
         println("open failed: " + db.error);
         return 1;

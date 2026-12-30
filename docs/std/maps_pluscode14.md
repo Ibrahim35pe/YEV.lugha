@@ -89,9 +89,12 @@ separator=8
 
 ## Functions
 
-29 top-level functions. Methods on the types above are documented by their declarations in `std/maps_pluscode14.yev` and by `yevc doc std/maps_pluscode14.yev`.
+32 top-level functions. Methods on the types above are documented by their declarations in `std/maps_pluscode14.yev` and by `yevc doc std/maps_pluscode14.yev`.
 
 ```text
+fn maps14_slice_boundary(data: &String, at: Int) -> Bool
+fn maps14_byte_slice(data: &String, start: Int, end: Int) -> String
+fn maps14_join_pieces(parts: List<String>) -> String
 fn maps14_upper(code: &String) -> String
 fn maps14_separator_at(code: &String) -> Int
 fn maps14_plus_code_is_valid(code_in: &String) -> Bool

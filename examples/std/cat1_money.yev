@@ -1,0 +1,20 @@
+// Runnable example for std/cat1_money.yev (see docs/std/cat1_money.md).
+// Build and run: yevc run examples/std/cat1_money.yev
+// Expected stdout:
+// money=123.45 EGP
+// split=334/333/3
+// change=1250
+// discount=1500
+import "../../std/cat1_money.yev";
+
+fn main() -> Int {
+    println("money=" + cat1_money_format(12345, &"EGP"));
+    let parts = cat1_split(1000, 3);
+    println("split=" + to_string(parts[0]) + "/" + to_string(parts[1]) + "/" + to_string(parts.len()));
+    match cat1_change(5000, 3750) {
+        Some(change) => println("change=" + to_string(change)),
+        None => println("change=none"),
+    };
+    println("discount=" + to_string(cat1_discount_amount(10000, 15, 0)));
+    return 0;
+}
