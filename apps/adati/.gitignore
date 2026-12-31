@@ -1,6 +1,0 @@
-build/
-*.keystore
-*.jks
-*.p12
-*.mobileprovision
-.env
