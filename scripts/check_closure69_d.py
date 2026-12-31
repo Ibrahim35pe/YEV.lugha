@@ -350,20 +350,23 @@ def main():
           bridge.count("0xFF000000u") >= 6)
 
     # Static: one density source + engine helpers in copies.
-    javas = [
+    # apps/ removed 2027-01-01 (language repo only; people
+    # write apps in YEV, apps do not live inside it). App
+    # copies are checked only when present.
+    javas = [rel for rel in [
         "android/java/com/yev/tasks/YevActivity.java",
         "apps/adati/android/java/com/yev/adati/YevActivity.java",
         "apps/hisabati/android/java/com/yev/hisabati/YevActivity.java",
-    ]
+    ] if (ROOT / rel).exists()]
     for rel in javas:
         text = (ROOT / rel).read_text()
         check(rel + " config density source",
               ".densityDpi" in text
               and "Math.round(px / density())" in text
               and "float density = density();" in text)
-    apps = ["apps/adati/src/main.yev",
+    apps = [rel for rel in ["apps/adati/src/main.yev",
             "apps/hisabati/src/main.yev",
-            "android/app/yev_tasks.yev"]
+            "android/app/yev_tasks.yev"] if (ROOT / rel).exists()]
     for rel in apps:
         text = (ROOT / rel).read_text()
         check(rel + " engine high-contrast + bold",
