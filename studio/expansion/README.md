@@ -17,10 +17,10 @@
 ## التطبيقات الجديدة (غير نبض وسوقنا)
 | التطبيق | الهوية | الأيقونة | البيانات |
 |---|---|---|---|
-| طقسي `studio/apps/taqsi` | مرجاني `#FF5E3A` ← وردي `#DB2777` | شمس وسحابة | Open-Meteo حيّ |
-| صرفي `studio/apps/sarfi` | بنفسجي `#7C3AED` ← فوشيا `#D946EF` | عملة ذهبية بسهمين | open.er-api + تقاطع Frankfurter |
-| مكتبتي `studio/apps/maktabati` | زمردي `#05A05A` ← ذهبي `#EAB308` | كتاب مفتوح | محلي + JSONPlaceholder |
-| لياقتي `studio/apps/liyaqati` | قرمزي `#E11D48` ← برتقالي `#F97316` | قلب ونبض | محلي |
+| تطبيق خارجي `studio/apps/external` | مرجاني `#FF5E3A` ← وردي `#DB2777` | شمس وسحابة | Open-Meteo حيّ |
+| تطبيق خارجي `studio/apps/external` | بنفسجي `#7C3AED` ← فوشيا `#D946EF` | عملة ذهبية بسهمين | open.er-api + تقاطع Frankfurter |
+| تطبيق خارجي `studio/apps/external` | زمردي `#05A05A` ← ذهبي `#EAB308` | كتاب مفتوح | محلي + JSONPlaceholder |
+| تطبيق خارجي `studio/apps/external` | قرمزي `#E11D48` ← برتقالي `#F97316` | قلب ونبض | محلي |
 
 كل تطبيق 5 شاشات وعمليات حقيقية وإعدادات لغة،
 وأيقونة مشغّل PNG خاصة (`icon.png`)، وmotif داخل

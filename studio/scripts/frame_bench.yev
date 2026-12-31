@@ -24,7 +24,7 @@ fn bench_home(app: &mut UiApp) -> Int {
     ui_add_checkbox(app, 16, 406, 328, 44, &"قراءة 20 صفحة", 0);
     ui_add_button(app, 16, 470, 328, 52, &"+ مهمة جديدة");
     ui_add_button(app, 16, 578, 76, 46, &"الرئيسية");
-    ui_add_button(app, 100, 578, 76, 46, &"مهامي");
+    ui_add_button(app, 100, 578, 76, 46, &"تطبيق خارجي");
     ui_add_button(app, 184, 578, 76, 46, &"إحصاءات");
     ui_add_button(app, 268, 578, 76, 46, &"الإعدادات");
     ui_screen(app, &"المنتجات");

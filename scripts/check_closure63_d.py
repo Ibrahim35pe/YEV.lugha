@@ -74,9 +74,9 @@ check("configChanges complete flag set",
       "smallestScreenSize|colorMode|grammaticalGender"
       "|fontWeightAdjustment" in mobile
       and "colorMode|grammaticalGender|fontWeightAdjustment"
-          in read("apps/adati/android/AndroidManifest.xml")
+          in read("apps/external/android/AndroidManifest.xml")
       and "colorMode|grammaticalGender|fontWeightAdjustment"
-          in read("apps/hisabati/android/AndroidManifest.xml")
+          in read("apps/external/android/AndroidManifest.xml")
       and "colorMode|grammaticalGender|fontWeightAdjustment"
           in read("android/app/AndroidManifest.xml"))
 check("bluetooth scan location honesty",
@@ -106,16 +106,16 @@ def transform(src, app_id, scheme, display):
         ("المنجزة", "Done"),
         ("مشاركة المهام", "Share"),
         ("مشاركة ملف", "Share file"),
-        ("مهامي", display),
+        ("تطبيق خارجي", display),
     ]:
         out = out.replace(a, b)
     return out
 
 
 for name, app_id, scheme, display in (
-        ("adati", "com.yev.adati", "adati", "عاداتي"),
-        ("hisabati", "com.yev.hisabati", "hisabati",
-         "حساباتي")):
+        ("external-app", "com.yev.external", "external-app", "تطبيق خارجي"),
+        ("external-app", "com.yev.external", "external-app",
+         "تطبيق خارجي")):
     pkg = app_id.replace(".", "/")
     pairs = [
         ("android/yev_android_bridge.c",
@@ -265,13 +265,13 @@ with tempfile.TemporaryDirectory() as tmp:
         compiled = tmp / "compiled-res"
         compiled.mkdir()
         res_files = [str(p) for p in sorted(
-            (ROOT / "apps/adati/android/res")
+            (ROOT / "apps/external/android/res")
             .rglob("*.xml"))]
         build = subprocess.run(
             [str(aapt2), "compile", "-o", str(compiled)]
             + res_files,
             capture_output=True, text=True)
-        check("aapt2 compile adati res",
+        check("aapt2 compile external-app res",
               build.returncode == 0)
         if build.returncode == 0:
             flat = [str(p) for p in sorted(
@@ -280,12 +280,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 [str(aapt2), "link", "-o",
                  str(tmp / "c63.apk"), "-I",
                  str(android_jar), "--manifest",
-                 str(ROOT / "apps/adati/android/"
+                 str(ROOT / "apps/external/android/"
                      "AndroidManifest.xml"),
                  "--min-sdk-version", "21",
                  "--target-sdk-version", "34"] + flat,
                 capture_output=True, text=True)
-            check("aapt2 link adati manifest+res",
+            check("aapt2 link external-app manifest+res",
                   build.returncode == 0)
             if build.returncode != 0:
                 print(build.stderr[-2000:])

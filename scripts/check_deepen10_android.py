@@ -136,7 +136,7 @@ def main():
               and "versionName='1.0.0'" in badging)
         check("min/target SDK", "sdkVersion:'21'" in badging
               and "targetSdkVersion:'34'" in badging)
-        check("arabic label", "application-label-ar:'مهامي'"
+        check("arabic label", "application-label-ar:'تطبيق خارجي'"
               in badging)
         check("icon present", "ic_launcher" in badging)
         check("ABIs arm64-v8a + x86_64",

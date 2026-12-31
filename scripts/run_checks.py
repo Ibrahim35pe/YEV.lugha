@@ -34,7 +34,7 @@ Batch71-d added closure70_b (162/162 examples, pdf/image/font/
 h264/aliases), closure70_c (Studio language layer) and
 closure71_d (this coherence audit), closure71_b (pdf/image/
 font/h264 oracles) and closure71_c (Studio mui preview +
-Makhzouni) — batch70's checks other
+ExternalApp) — batch70's checks other
 than 70_d were not gating anything. Batch72-d gates closure71_a with SKIP_FIXED_POINT=1 (its slice/
 RAII differential probes gate every change; only the fixed-point
 re-proof, like closure70_a, stays a manual per-batch proof) and

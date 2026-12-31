@@ -190,7 +190,7 @@ def main():
               "name='com.yev.tasks.YevActivity'" in badging)
         check("min/target SDK", "sdkVersion:'21'" in badging
               and "targetSdkVersion:'34'" in badging)
-        check("arabic label", "application-label-ar:'مهامي'"
+        check("arabic label", "application-label-ar:'تطبيق خارجي'"
               in badging)
         check("ABIs arm64-v8a + x86_64",
               "native-code: 'arm64-v8a' 'x86_64'" in badging)

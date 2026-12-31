@@ -175,16 +175,16 @@ def transform(src, app_id, scheme, display):
         ("المنجزة", "Done"),
         ("مشاركة المهام", "Share"),
         ("مشاركة ملف", "Share file"),
-        ("مهامي", display),
+        ("تطبيق خارجي", display),
     ]:
         out = out.replace(a, b)
     return out
 
 
 for name, app_id, scheme, display in (
-        ("adati", "com.yev.adati", "adati", "عاداتي"),
-        ("hisabati", "com.yev.hisabati", "hisabati",
-         "حساباتي")):
+        ("external-app", "com.yev.external", "external-app", "تطبيق خارجي"),
+        ("external-app", "com.yev.external", "external-app",
+         "تطبيق خارجي")):
     pkg = app_id.replace(".", "/")
     pairs = [
         ("android/yev_android_bridge.c",

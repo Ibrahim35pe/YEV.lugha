@@ -608,12 +608,12 @@ def main(argv=None):
     known_identity = [
         (("نبض", "nabdh"), "#7C3AED", "#D946EF", "pulse"),
         (("سوق", "souq"), "#F97316", "#EF4444", "cart"),
-        (("طقس", "taqsi"), "#FF5E3A", "#DB2777", "sun"),
-        (("صرف", "sarfi"), "#7C3AED", "#D946EF", "coin"),
+        (("طقس", "external-app"), "#FF5E3A", "#DB2777", "sun"),
+        (("صرف", "external-app"), "#7C3AED", "#D946EF", "coin"),
         (("مكتب", "maktab"), "#059669", "#EAB308", "book"),
         (("لياق", "صحت", "liyaqa"), "#E11D48", "#F97316",
          "heart"),
-        (("وسائط", "wasait", "media"), "#2563EB", "#9333EA",
+        (("وسائط", "external-app", "media"), "#2563EB", "#9333EA",
          "media"),
     ]
     hay = (args.app_name + " " + args.slug + " "

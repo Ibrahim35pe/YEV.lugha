@@ -9,7 +9,7 @@ Verified defects fixed (see docs/closure59-d.md):
    system theme/language never reached YEV. New
    OS-settings bits 64/128 ride the existing push
    (forced fresh on config change + resume); each app
-   (tasks/adati/hisabati + the default template)
+   (tasks/external-app/external-app + the default template)
    applies only on a genuine system change, so
    routine insets pushes never override the user's
    own dark toggle or a persisted choice.
@@ -60,8 +60,8 @@ hw = read("android/java/com/yev/tasks/YevHardwareSessions.java")
 mobile = read("src/mobile_tools.rs")
 apps = {
     "tasks": read("android/app/yev_tasks.yev"),
-    "adati": read("apps/adati/src/main.yev"),
-    "hisabati": read("apps/hisabati/src/main.yev"),
+    "external-app": read("apps/external/src/main.yev"),
+    "external-app": read("apps/external/src/main.yev"),
 }
 
 # 1. System dark/RTL bits + apply-on-change.
@@ -108,13 +108,13 @@ check("generated manifest uses YevTheme",
       and "android/res/values-night/themes.xml" in mobile
       and "Theme.Material.Light.NoActionBar" in mobile)
 for rel in ("android/app/AndroidManifest.xml",
-            "apps/adati/android/AndroidManifest.xml",
-            "apps/hisabati/android/AndroidManifest.xml"):
+            "apps/external/android/AndroidManifest.xml",
+            "apps/external/android/AndroidManifest.xml"):
     check(f"{rel} YevTheme",
           "@style/YevTheme" in read(rel)
           and "Theme.Material.NoActionBar" not in read(rel))
-for base in ("android/app", "apps/adati/android",
-             "apps/hisabati/android"):
+for base in ("android/app", "apps/external/android",
+             "apps/external/android"):
     check(f"{base} theme res pair",
           "Theme.Material.Light.NoActionBar"
           in read(f"{base}/res/values/themes.xml")
@@ -176,16 +176,16 @@ def transform(src, app_id, scheme, display):
         ("المنجزة", "Done"),
         ("مشاركة المهام", "Share"),
         ("مشاركة ملف", "Share file"),
-        ("مهامي", display),
+        ("تطبيق خارجي", display),
     ]:
         out = out.replace(a, b)
     return out
 
 
 for name, app_id, scheme, display in (
-        ("adati", "com.yev.adati", "adati", "عاداتي"),
-        ("hisabati", "com.yev.hisabati", "hisabati",
-         "حساباتي")):
+        ("external-app", "com.yev.external", "external-app", "تطبيق خارجي"),
+        ("external-app", "com.yev.external", "external-app",
+         "تطبيق خارجي")):
     pkg = app_id.replace(".", "/")
     pairs = [
         ("android/yev_android_bridge.c",
@@ -335,13 +335,13 @@ with tempfile.TemporaryDirectory() as tmp:
         compiled = tmp / "compiled-res"
         compiled.mkdir()
         res_files = [str(p) for p in sorted(
-            (ROOT / "apps/adati/android/res")
+            (ROOT / "apps/external/android/res")
             .rglob("*.xml"))]
         build = subprocess.run(
             [str(aapt2), "compile", "-o", str(compiled)]
             + res_files,
             capture_output=True, text=True)
-        check("aapt2 compile adati res",
+        check("aapt2 compile external-app res",
               build.returncode == 0)
         if build.returncode == 0:
             flat = [str(p) for p in sorted(
@@ -350,12 +350,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 [str(aapt2), "link", "-o",
                  str(tmp / "c59.apk"), "-I",
                  str(android_jar), "--manifest",
-                 str(ROOT / "apps/adati/android/"
+                 str(ROOT / "apps/external/android/"
                      "AndroidManifest.xml"),
                  "--min-sdk-version", "21",
                  "--target-sdk-version", "34"] + flat,
                 capture_output=True, text=True)
-            check("aapt2 link adati manifest+res",
+            check("aapt2 link external-app manifest+res",
                   build.returncode == 0)
             if build.returncode != 0:
                 print(build.stderr[-2000:])

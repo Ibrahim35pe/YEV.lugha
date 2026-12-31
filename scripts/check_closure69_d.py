@@ -61,7 +61,7 @@ fn check(c: &mut C, name: &String, cond: Bool) -> Unit {
 
 fn build(app: &mut MuiApp) -> Unit {
     let root = mui_root(app);
-    let _bar = mui_app_bar(app, root, &"عاداتي Habits");
+    let _bar = mui_app_bar(app, root, &"تطبيق خارجي Habits");
     let t = mui_text(app, root,
         &"قراءة عشر صفحات كل يوم في الصباح الباكر مع القهوة");
     mui_set_margin(app, t, 16, 8, 16, 8);
@@ -120,8 +120,8 @@ fn main() -> Int {
             == mui_text_width(&base, &"قراءة عشر صفحات كل يوم",
                               MUI_TEXT_BODY));
         check(&mut c, &"title width invariant",
-            mui_text_width(&s, &"عاداتي Habits", MUI_TEXT_TITLE)
-            == mui_text_width(&base, &"عاداتي Habits",
+            mui_text_width(&s, &"تطبيق خارجي Habits", MUI_TEXT_TITLE)
+            == mui_text_width(&base, &"تطبيق خارجي Habits",
                               MUI_TEXT_TITLE));
         let cap_d = mui_text_width(&s, &"سلسلة 12 يوم",
                                    MUI_TEXT_CAPTION)
@@ -355,8 +355,8 @@ def main():
     # copies are checked only when present.
     javas = [rel for rel in [
         "android/java/com/yev/tasks/YevActivity.java",
-        "apps/adati/android/java/com/yev/adati/YevActivity.java",
-        "apps/hisabati/android/java/com/yev/hisabati/YevActivity.java",
+        "apps/external/android/java/com/yev/external-app/YevActivity.java",
+        "apps/external/android/java/com/yev/external-app/YevActivity.java",
     ] if (ROOT / rel).exists()]
     for rel in javas:
         text = (ROOT / rel).read_text()
@@ -364,8 +364,8 @@ def main():
               ".densityDpi" in text
               and "Math.round(px / density())" in text
               and "float density = density();" in text)
-    apps = [rel for rel in ["apps/adati/src/main.yev",
-            "apps/hisabati/src/main.yev",
+    apps = [rel for rel in ["apps/external/src/main.yev",
+            "apps/external/src/main.yev",
             "android/app/yev_tasks.yev"] if (ROOT / rel).exists()]
     for rel in apps:
         text = (ROOT / rel).read_text()

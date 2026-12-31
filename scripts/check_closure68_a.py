@@ -21,7 +21,7 @@ debugger instrumentation fixes.
    a big app" report. Snapshots now render moved
    bindings as `<moved>`, async calls infer Task<ret>,
    and rendering borrows instead of moving handles.
-3. Big-app checker probe: apps/adati + apps/hisabati
+3. Big-app checker probe: apps/external + apps/external
    check ok (CPU ~1s each; wall time under parallel
    load is throttling, not a checker failure).
 
@@ -445,7 +445,7 @@ with tempfile.TemporaryDirectory() as td:
     # Big-app checker probe (CPU-bound; generous
     # timeout because wall time under parallel load is
     # throttling, not a checker failure).
-    for app in ("adati", "hisabati"):
+    for app in ("external-app", "external-app"):
         f = ROOT / "apps" / app / "src" / "main.yev"
         r = run([YEVC, "check", str(f)], timeout=600)
         check(f"big app {app} checks",

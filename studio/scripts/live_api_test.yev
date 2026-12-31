@@ -38,7 +38,7 @@ fn build_live_app(url: &String) -> StudioAndroidApp {
         &"current.time", &"time_hm");
     ui_screen(&mut collected, &"الرئيسية");
     ui_add_panel(&mut collected, 16, 16, 328, 168,
-        &"طقسي — القاهرة الآن");
+        &"تطبيق خارجي — القاهرة الآن");
     ui_add_label(&mut collected, 32, 30, 296, 30,
         &"القاهرة، مصر");
     ui_add_label(&mut collected, 32, 62, 180, 52,
@@ -51,7 +51,7 @@ fn build_live_app(url: &String) -> StudioAndroidApp {
         &"+ حدّث الطقس الآن");
     ui_add_button(&mut collected, 16, 578, 62, 46,
         &"الرئيسية");
-    var app = studio_android_create(&"طقسي", collected,
+    var app = studio_android_create(&"تطبيق خارجي", collected,
         &"", 360, 640, 1000, 1, 1);
     // Build-time seed, as build_apk.py injects.
     studio_live_seed(&mut app, &"temp", &"0.0");

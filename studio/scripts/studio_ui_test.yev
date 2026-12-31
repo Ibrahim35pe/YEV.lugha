@@ -22,11 +22,11 @@ fn build_app() -> StudioAndroidApp {
     ui_add_button(&mut collected, 16, 578, 76, 46,
                   &"الرئيسية");
     ui_add_button(&mut collected, 100, 578, 76, 46,
-                  &"مهامي");
+                  &"تطبيق خارجي");
     ui_add_button(&mut collected, 184, 578, 76, 46,
                   &"الإعدادات");
-    ui_screen(&mut collected, &"مهامي");
-    ui_add_label(&mut collected, 16, 16, 328, 32, &"مهامي");
+    ui_screen(&mut collected, &"تطبيق خارجي");
+    ui_add_label(&mut collected, 16, 16, 328, 32, &"تطبيق خارجي");
     ui_add_checkbox(&mut collected, 16, 172, 328, 52,
                     &"مهمة أولى", 0);
     ui_add_checkbox(&mut collected, 16, 232, 328, 52,
@@ -34,7 +34,7 @@ fn build_app() -> StudioAndroidApp {
     ui_add_button(&mut collected, 16, 578, 76, 46,
                   &"الرئيسية");
     ui_add_button(&mut collected, 100, 578, 76, 46,
-                  &"مهامي");
+                  &"تطبيق خارجي");
     ui_add_button(&mut collected, 184, 578, 76, 46,
                   &"الإعدادات");
     ui_screen(&mut collected, &"الإعدادات");
@@ -45,7 +45,7 @@ fn build_app() -> StudioAndroidApp {
     ui_add_button(&mut collected, 16, 578, 76, 46,
                   &"الرئيسية");
     ui_add_button(&mut collected, 100, 578, 76, 46,
-                  &"مهامي");
+                  &"تطبيق خارجي");
     ui_add_button(&mut collected, 184, 578, 76, 46,
                   &"الإعدادات");
     return studio_android_create(&"نبض", collected, &"",

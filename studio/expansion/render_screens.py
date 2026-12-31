@@ -10,7 +10,7 @@ of the app first, exactly like the APK build.
 
 Usage:
   python3 studio/expansion/render_screens.py \
-      studio/apps/taqsi/main.yev "طقسي" taqsi \
+      studio/apps/external/main.yev "تطبيق خارجي" external-app \
       [--accent #FF5E3A --accent2 #DB2777 --icon-style sun]
 Output: ~/workspace/yev-studio-apk/screens-expansion/
         <slug>-<n>.png and <slug>-all.png

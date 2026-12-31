@@ -734,7 +734,7 @@ def main():
                   f"uses-feature-not-required: name='{feature}'"
                   in badging)
         check("arabic label + ABIs",
-              "application-label-ar:'مهامي'" in badging
+              "application-label-ar:'تطبيق خارجي'" in badging
               and "native-code: 'arm64-v8a' 'x86_64'" in badging)
         verify = run([str(BUILD_TOOLS / "apksigner"), "verify",
                       "--verbose", str(apk1)])
