@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Closure47: new app عاداتي (com.yev.adati v1.0.0 vc1), a
+"""Closure47: new app تطبيق خارجي (com.yev.external v1.0.0 vc1), a
 brand-new Arabic RTL habit tracker at Ibrahim's order (not
-حساباتي, not مهامي), scaffolded with `yevc mobile init` and
-built with `yevc mobile build` from apps/adati/.
+تطبيق خارجي, not تطبيق خارجي), scaffolded with `yevc mobile init` and
+built with `yevc mobile build` from apps/external/.
 
-Checks: full yev_android_* contract identical to حساباتي,
-generated bridge identical to حساباتي modulo app name (so
+Checks: full yev_android_* contract identical to تطبيق خارجي,
+generated bridge identical to تطبيق خارجي modulo app name (so
 batch45 a11y guard + batch46 deadlock fix are present),
 yev.toml android-only / vibration-only / habits privacy,
-manifest VIBRATE only, YEVADATI1 checksummed persistence,
+manifest VIBRATE only, YEVEXTERNAL1 checksummed persistence,
 seeded examples, streak/week logic, host self-test present,
 APK dex/lib markers.
 """
@@ -18,7 +18,7 @@ import sys
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-APP = ROOT / "apps" / "adati"
+APP = ROOT / "apps" / "external-app"
 fails = []
 
 
@@ -29,20 +29,20 @@ def check(name, ok):
 
 
 main = (APP / "src" / "main.yev").read_text()
-his = (ROOT / "apps" / "hisabati" / "src" / "main.yev").read_text()
+his = (ROOT / "apps" / "external-app" / "src" / "main.yev").read_text()
 
 
 def entry_points(text):
     return sorted(re.findall(r"^fn (yev_android_\w+)", text, re.M))
 
 
-check("entry points identical to hisabati (30)",
+check("entry points identical to external-app (30)",
       entry_points(main) == entry_points(his)
       and len(entry_points(main)) == 30)
 check("habit domain present",
       all(s in main for s in (
           "ada_streak", "ada_week", "ada_toggle_today",
-          "ada_delete_habit", "YEVADATI1", "time_ms()",
+          "ada_delete_habit", "YEVEXTERNAL1", "time_ms()",
           "قراءة عشر صفحات", "المشي ثلاثين دقيقة",
           "شرب الماء")))
 check("no finance leftovers",
@@ -73,21 +73,21 @@ check("manifest VIBRATE only",
       and "POST_NOTIFICATIONS" not in manifest)
 
 bridge = (APP / "android" / "yev_android_bridge.c").read_text()
-his_bridge = (ROOT / "apps" / "hisabati" / "android"
+his_bridge = (ROOT / "apps" / "external-app" / "android"
               / "yev_android_bridge.c").read_text()
 norm = lambda t, a, b: t.replace(a, "APP").replace(b, "APP")
-check("bridge identical to hisabati modulo name",
-      norm(bridge, "adati", "عاداتي")
-      == norm(his_bridge, "hisabati", "حساباتي"))
+check("bridge identical to external-app modulo name",
+      norm(bridge, "external-app", "تطبيق خارجي")
+      == norm(his_bridge, "external-app", "تطبيق خارجي"))
 check("batch46 do_probe fix in bridge",
       "int do_probe = 0;" in bridge)
-java = (APP / "android" / "java" / "com" / "yev" / "adati"
+java = (APP / "android" / "java" / "com" / "yev" / "external-app"
         / "YevActivity.java").read_text()
 check("batch45 a11y guard + batch46 dedup in Java",
       "accessibilityEnabled()" in java
       and "lastOsSettings" in java)
 
-apk = APP / "build" / "android" / "adati.apk"
+apk = APP / "build" / "android" / "external-app.apk"
 if apk.exists():
     z = zipfile.ZipFile(apk)
     dex = z.read("classes.dex")
@@ -98,8 +98,8 @@ if apk.exists():
     libs = [n for n in z.namelist() if n.endswith("libyev.so")]
     check("APK has libyev.so (arm64 + x86_64)", len(libs) == 2)
     lib = z.read("lib/arm64-v8a/libyev.so")
-    check("APK lib carries adati domain",
-          "YEVADATI1".encode() in lib
+    check("APK lib carries external-app domain",
+          "YEVEXTERNAL1".encode() in lib
           and "قراءة عشر صفحات".encode() in lib)
 else:
     check("APK exists", False)

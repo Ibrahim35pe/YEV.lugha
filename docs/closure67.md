@@ -1,7 +1,7 @@
 # Closure batch 67 — compiler/self-host, Studio language option
 
 Base `53191db`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 Priority (Ibrahim): full compiler in YEV itself — "كل حاجه بلغتنا";
 Studio language selectable English/Arabic, not Arabic only.
 

@@ -1,7 +1,7 @@
 # Closure batch 66 — compiler/self-host parity, fixed point
 
 Base `1009b33`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 Priority (Ibrahim): full compiler in YEV itself — "كل حاجه بلغتنا".
 
 - **A self-host compiler/checker/parser parity + fixed point:**

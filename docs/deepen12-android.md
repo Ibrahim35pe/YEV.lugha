@@ -38,7 +38,7 @@ shim surface.
 | MOB §11 tools: hot reload | Decision layer: protocol version, dev-only gate, loopback/token auth, monotonic generations, change classification (code/assets reload; native/manifest restart; breaking schema refused), checksummed bounded state snapshot, verify window with rollback + quarantine. Transport + bundle swap on device = (a) |
 | MOB §5/§11 GPU rendering, frame budget | Decision layer: capability tiers (software/GLES2/GLES3/Vulkan), strict fallback chain with failed-tier memory, frame budget/jank classes, adaptive quality with hysteresis/cooldown, per-tier texture caps, render scale. GLES/Vulkan renderer itself = (a); current renderer stays software |
 | MOB §13 build/signing/distribution | APK+AAB rebuilt reproducibly (below); permission audit exact |
-| MOB §17.1 reference app | «مهامي» records bridge-probed adapter/GPU facts; opts into no adapter, declares none of their permissions |
+| MOB §17.1 reference app | «تطبيق خارجي» records bridge-probed adapter/GPU facts; opts into no adapter, declares none of their permissions |
 
 ## What was built
 

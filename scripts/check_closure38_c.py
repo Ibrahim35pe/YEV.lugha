@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Closure38 track C checks: mobile_ui layout/RTL/button clipping.
 
-Found by rendering «مهامي» frames (1080x1920, 1080x2400,
+Found by rendering «تطبيق خارجي» frames (1080x1920, 1080x2400,
 720x1600) and auditing node rects + edge ink:
 1. Root column overflow at 360x640dp: tool row 2 and the
    keyboard toggle were below the bottom edge; the sensors
@@ -112,7 +112,7 @@ fn scene(w: Int, h: Int, kb: Bool) -> Bool {
     mui_set_density_milli(&mut app, 3000);
     mui_set_rtl(&mut app, true);
     let root = mui_root(&app);
-    let _bar = mui_app_bar(&mut app, root, &"مهامي");
+    let _bar = mui_app_bar(&mut app, root, &"تطبيق خارجي");
     let summary = mui_text(&mut app, root,
         &"المتبقية: 500  المنجزة: 499  التقدم: 99%");
     mui_set_margin(&mut app, summary, 16, 0, 16, 0);

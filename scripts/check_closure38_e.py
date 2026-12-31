@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closure38-e regression checks: «مهامي» v1.2.3 exits on phone.
+"""Closure38-e regression checks: «تطبيق خارجي» v1.2.3 exits on phone.
 
 Root cause: the YEV GC only collects when the allocating
 thread is GC-registered (yev_gc_collect skips when it cannot

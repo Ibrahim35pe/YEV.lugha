@@ -64,7 +64,7 @@ accepted and ran such code correctly.)
 
 Claim: debugger instrumentation type mismatch on the big app «نبض»;
 preview draws constants. Coordinator probe: `yevc trace
-apps/adati/src/main.yev` instrumented, compiled and ran with no type
+apps/external/src/main.yev` instrumented, compiled and ran with no type
 mismatch (90s timeout = the app loop). So the defect is
 construct-specific. Probing `yevc debug <file> --all` (debug mode
 adds line snapshots rendering every visible binding; trace does not)
@@ -107,9 +107,9 @@ derive Ord/Hash, generic class) passes trace/debug.
 
 ## 3. "Checker failed on a big app" (external report, not reproduced)
 
-- `yevc check apps/adati/src/main.yev` (2579 lines, imports
+- `yevc check apps/external/src/main.yev` (2579 lines, imports
   `std/mobile_ui.yev` + `std/mobile.yev`, ~16k lines total) and
-  `apps/hisabati` (2639 lines) both check ok, ~0.8–0.9s CPU each.
+  `apps/external` (2639 lines) both check ok, ~0.8–0.9s CPU each.
   Wall times of 5–7s seen under parallel load are the 1.5-CPU
   throttling of this VM, not checker work. Import diamonds are
   deduplicated (8-level diamond checks in 0.03s CPU); deep nesting
@@ -126,7 +126,7 @@ derive Ord/Hash, generic class) passes trace/debug.
   under `debug`/`trace` instrumentation failed to check at all.
   That is fixed. No Stage 0 checker false error was reproduced on
   our big apps.
-- The self-hosted checker on `apps/adati` took 3m57s wall (under
+- The self-hosted checker on `apps/external` took 3m57s wall (under
   parallel load) and then failed `error[E101]: List<Int> has no
   method \`resize\`` in `std/gfx.yev` — a real parity defect:
   Stage 0 has `List.resize`, the self-hosted checker rejected it
@@ -135,7 +135,7 @@ derive Ord/Hash, generic class) passes trace/debug.
   apps at all. Both are fixed (`selfhost/checker.yev` method table,
   `selfhost/compiler.yev` codegen + `yev_list_resize` runtime
   helper; negative length clamps to 0, as Stage 0; after the fix
-  the self-hosted checker accepts adati, §Verification). The
+  the self-hosted checker accepts external-app, §Verification). The
   self-hosted checker is still far slower than Stage 0 on app-scale
   input (minutes vs ~1s CPU) — documented, not fixed here.
 
@@ -159,7 +159,7 @@ derive Ord/Hash, generic class) passes trace/debug.
   struct/enum, nested derive, class hierarchy, list resize, empty/unit) with
   Stage 0 stdout == self-host-compiled stdout (hash values included);
   5 negative probes rejected by all four tools with the expected
-  code; 5 debugger cases under plain/debug/trace; adati + hisabati
+  code; 5 debugger cases under plain/debug/trace; external-app + external-app
   check. Result: PASS, 0 failures.
 - Note: `scripts/check_closure67_a.py` negative cases `derive_ord` /
   `derive_hash` expected E205 and are superseded by this batch.
@@ -167,7 +167,7 @@ derive Ord/Hash, generic class) passes trace/debug.
   -D warnings` clean; `cargo test --release` 166 passed (one
   existing unit test updated: it used `@derive(Hash)` as its E205
   example, now `@derive(Bogus)`).
-- Self-hosted checker on `apps/adati/src/main.yev` after the
+- Self-hosted checker on `apps/external/src/main.yev` after the
   `List.resize` fix: ok in 4m5s wall under parallel load (was:
   E101 failure at 3m57s). Still minutes vs Stage 0 ~1s CPU.
 - Edited meta/lt derive functions verified byte-identical across

@@ -17,7 +17,7 @@ Check: `python3 scripts/check_closure65_d.py`
 30/30 + 10/10, Java shim compiles against android-34,
 bridge compiles with NDK clang arm64 + x86_64 at API 21
 `-Wall -Wextra -Werror`, AArch64 runtime assembles with
-NDK clang, aapt2 compile+link of the عاداتي
+NDK clang, aapt2 compile+link of the تطبيق خارجي
 manifest/resources).
 
 ## Fixed
@@ -126,7 +126,7 @@ manifest/resources).
   AArch64 IDNA cap/hyphen refusals, GPS-less
   location fallback, scoped TalkBack search, and
   typed-open sharing need the next phone build.
-  عاداتي as installed works and is unaffected; every
+  تطبيق خارجي as installed works and is unaffected; every
   new path above is host-proven only.
 - Self-host runtime slice parity is the self-host
   track's surface (its generated runtime has its own
@@ -148,7 +148,7 @@ manifest/resources).
   (a11y incl. the new deep-chain check, session
   policy), bridge NDK clang arm64 + x86_64 API 21
   `-Werror`, AArch64 runtime assembling with NDK
-  clang, and aapt2 compile+link of the adati
+  clang, and aapt2 compile+link of the external-app
   manifest/resources.
 - Defect verification before fixing: `"éx".slice(1, 1)`
   run against the base compiler exited 101 with the

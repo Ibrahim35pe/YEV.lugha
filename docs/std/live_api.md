@@ -93,7 +93,7 @@ fn main() -> Int {
     ui_add_label(&mut collected, 32, 62, 180, 52, &"{temp}°");
     ui_add_label(&mut collected, 216, 72, 112, 30, &"{condition}");
     ui_add_button(&mut collected, 16, 518, 328, 48, &"+ حدّث الطقس الآن");
-    var app = studio_android_create(&"طقسي", collected, &"", 360, 640, 1000, 1, 1);
+    var app = studio_android_create(&"تطبيق خارجي", collected, &"", 360, 640, 1000, 1, 1);
     println("live state before=" + to_string(app.live_state));
     // Offline: apply a canned response exactly as the
     // spawned fetch would deliver it. The full live path

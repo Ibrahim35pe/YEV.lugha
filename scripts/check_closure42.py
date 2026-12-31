@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Closure42: main-thread stack bounds + GC scan validation.
 
-Root-cause candidates for مهامي still exiting on tap
+Root-cause candidates for تطبيق خارجي still exiting on tap
 (SM-A315F/API 30) after closure41:
 1. gc_register_current_thread called pthread_getattr_np
    on the main thread; bionic's main-thread path reads

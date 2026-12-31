@@ -9,7 +9,7 @@ unified (duplicate t() fallback, selectors synced) + mui_*
 preview extraction; d CI workflow + unified check runner,
 docs counts/license, closure50_c/51_c stale fixes.
 Merged verification: cargo test 174/174, studio tests pass,
-check_closure70_b/c/d pass, adati APK rebuilt+mobile check
+check_closure70_b/c/d pass, external-app APK rebuilt+mobile check
 0 errors. Honest remainders: audit 15/38/109 (device/hosting/
 codec), closure_docs slice-trap examples, phone proof of new
 paths pending Ibrahim.

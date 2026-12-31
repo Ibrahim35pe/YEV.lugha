@@ -17,7 +17,7 @@ numbers are in docs/closure46-perf.md):
   List.resize pre-sizing in checker/YIR/all three runtimes;
 - mobile_ui mui_render_over (no double background fill),
   mui_touch_move_visual, mui_index fast path;
-- حساباتي frame carries the cache across per-frame
+- تطبيق خارجي frame carries the cache across per-frame
   canvases and does not redraw on non-visual MOVE.
 """
 import pathlib
@@ -35,7 +35,7 @@ def check(name, ok):
 
 
 for rel in ("android/yev_android_bridge.c",
-            "apps/hisabati/android/yev_android_bridge.c"):
+            "apps/external/android/yev_android_bridge.c"):
     src = (ROOT / rel).read_text()
     check(rel + " letterbox re-dirty only on pending resize",
           "if (atomic_load(&g.pending_size) != 0)" in src)
@@ -77,15 +77,15 @@ check("mui_render_over + touch_move_visual + index fast path",
       and "fn mui_touch_move_visual" in mui
       and "app.nodes[id - 1].id == id" in mui)
 
-app = (ROOT / "apps/hisabati/src/main.yev").read_text()
-check("hisabati cache carried across frames",
+app = (ROOT / "apps/external/src/main.yev").read_text()
+check("external-app cache carried across frames",
       "frame_caches: List<GfxTextCache>" in app
       and "gfx_canvas_take_text_cache" in app)
-check("hisabati MOVE redraw only when visual",
+check("external-app MOVE redraw only when visual",
       "mui_touch_move_visual" in app
       and "action != YEV_TOUCH_MOVE" in app)
 
-apk = ROOT / "apps/hisabati/build/android/hisabati.apk"
+apk = ROOT / "apps/external/build/android/external-app.apk"
 if apk.exists():
     z = zipfile.ZipFile(apk)
     libs = [n for n in z.namelist() if n.endswith("libyev.so")]

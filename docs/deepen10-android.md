@@ -24,7 +24,7 @@ still pending.
 
 ## What was built this wave
 
-A real app, not hello-world: **YEV Tasks «مهامي»**, an Arabic
+A real app, not hello-world: **YEV Tasks «تطبيق خارجي»**, an Arabic
 RTL task manager written only in YEV
 (`android/app/yev_tasks.yev`), adapted to Android by a
 toolchain-internal C embedder (`android/yev_android_bridge.c`,
@@ -100,7 +100,7 @@ deep link valid+rejected/pause-save/restart-restore/corrupt
 recovery/rotation-draft/Arabic keyboard/frame pixels/
 semantics), reproducible APK sha256 across two builds, aapt2
 badging (package `com.yev.tasks`, v1.0.0, SDK 21/34, Arabic
-label مهامي, icon, ABIs), exact permission set, apksigner
+label تطبيق خارجي, icon, ABIs), exact permission set, apksigner
 v2+v3 verified, ELF machine + exported symbols + system-only
 imports per ABI, AAB structure, AArch64 asm exports.
 Also: `cargo test` 78/78, `scripts/check_m6.py` passed,

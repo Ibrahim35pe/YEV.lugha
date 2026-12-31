@@ -19,7 +19,7 @@ tests 31/31 + 10/10, Java shim compiles against
 android-34, bridge compiles with NDK clang arm64 +
 x86_64 at API 21 `-Wall -Wextra -Werror`, AArch64
 runtime assembles with NDK clang, aapt2
-compile+link of the عاداتي manifest/resources).
+compile+link of the تطبيق خارجي manifest/resources).
 
 ## Fixed
 
@@ -197,7 +197,7 @@ compile+link of the عاداتي manifest/resources).
   HardwareSessions restart order and pending-media
   promotion, biometric single-delivery, the new
   permission facts, and the AArch64 IDNA decode
-  refusals need the next phone build. عاداتي as
+  refusals need the next phone build. تطبيق خارجي as
   installed works and is unaffected; every new
   path above is host-proven only. AArch64 has no
   qemu here, so the IDNA decode is
@@ -223,7 +223,7 @@ compile+link of the عاداتي manifest/resources).
   (a11y 31/31, session policy 10/10), bridge NDK
   clang arm64 + x86_64 API 21 `-Werror`, AArch64
   runtime assembling with NDK clang, and aapt2
-  compile+link of the adati manifest/resources.
+  compile+link of the external-app manifest/resources.
 - Defect verification before fixing: logic probe
   (`yev_px_to_dp(INT_MAX,1) == -1000`,
   `yev_language_rtl("ji") == 0`, biometric/NFC
@@ -244,7 +244,7 @@ compile+link of the عاداتي manifest/resources).
   --release` 166 passed / 0 failed, `cargo clippy
   --release --all-targets` clean, `cargo build
   --release` clean. `yevc mobile android` on a copy
-  of عاداتي regenerated a manifest, rules file,
+  of تطبيق خارجي regenerated a manifest, rules file,
   Java shim and bridge byte-identical to the
   re-synced app copy (the only diff in the tree is
   the pre-existing closure55-d `formatted="false"`

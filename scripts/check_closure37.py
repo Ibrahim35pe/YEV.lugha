@@ -91,7 +91,7 @@ if yevc.exists():
                                  text=True)
             lines = run.stdout.strip().splitlines()
             check("literal chain value correct",
-                  lines[:1] == ["مهامي YEV"])
+                  lines[:1] == ["تطبيق خارجي YEV"])
             check("font data length unchanged",
                   lines[1:2] == ["78948"])
 else:

@@ -1,7 +1,7 @@
 # Closure batch 63 — language/library/engine quality
 
 Base `426234e`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 
 - **A language/compiler:** generic type aliases with bounds/where
   (transparent expansion, cycle/arity diagnostics), `for` pattern

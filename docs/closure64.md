@@ -1,7 +1,7 @@
 # Closure batch 64 — language/library/engine quality
 
 Base `219b411`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 Priority this batch (Ibrahim): compiler development/missing things,
 self-host parity first.
 

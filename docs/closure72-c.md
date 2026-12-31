@@ -2,7 +2,7 @@
 
 Base `7a5cc5d`, additions only, no commit/push/upload.
 Scope: `studio/` + `scripts/check_closure72_c.py` + this doc;
-`apps/` unchanged (Makhzouni re-verified, not modified).
+`apps/` unchanged (ExternalApp re-verified, not modified).
 
 ## What changed
 
@@ -66,14 +66,14 @@ in `studio/src/studio.rs`, module in `studio/src/lib.rs`):
   clip-path. `ui_add_*` apps keep the studio identity.
 
 Live probe (Studio `/api/preview`, host):
-- `apps/adati`: 16 widgets / 20 nodes, RTL, scroll
+- `apps/external`: 16 widgets / 20 nodes, RTL, scroll
   content 209 / max 0 — appbar 0,0,360,56; input row
   flex 3:1 RTL (input x104 w240, إضافة x16 w80);
   tab bar in flow y208 h64, first tab selected at right;
   habit row + حذف inside scroll, empty state below it;
   switch + keyboard button at the bottom. No crash block,
   no keyboard rows (default state).
-- `apps/hisabati`: 25 widgets / 30 nodes, 8 category
+- `apps/external`: 25 widgets / 30 nodes, 8 category
   chips (2 rows × 4, w79), scroll content 168 / max 67
   with the empty state clipped by the viewport.
 - Every `mui_` source under apps/examples/std/tests
@@ -82,21 +82,21 @@ Live probe (Studio `/api/preview`, host):
 ## Screenshots (host-rendered, not device captures)
 
 - `~/workspace/your_files/yev-studio-editor-b72.png` —
-  Studio editor open on `apps/makhzouni` `screen_home`
+  Studio editor open on `apps/external` `screen_home`
   with the live phone preview large beside the code
   (headless Chromium against the local Studio server,
   host-rendered, visually verified).
-- `~/workspace/your_files/yev-app-b72.png` — Makhzouni
+- `~/workspace/your_files/yev-app-b72.png` — ExternalApp
   all-5-screens contact sheet via
   `studio/scripts/render_screens.py` (same studio_ui
   engine the APK uses).
 
-## Makhzouni re-verification (unchanged code)
+## ExternalApp re-verification (unchanged code)
 
-- `yevc build apps/makhzouni/src/main.yev` + run: exit 0,
+- `yevc build apps/external/src/main.yev` + run: exit 0,
   5 screens / 83 widgets, `فحوص: 14 · فشل: 0`, computed
   preview values as before (6 products, 100 units, 7300).
-- `yevc mobile check apps/makhzouni`: 0 errors, same
+- `yevc mobile check apps/external`: 0 errors, same
   3 warnings (min_android 23, unknown store data-type
   mapping, generated manifest not committed).
 - APK not rebuilt (app code unchanged since batch 71);
@@ -116,7 +116,7 @@ Live probe (Studio `/api/preview`, host):
   engine-true tab-bar flow. Integrator: swap the
   `closure71_c` gate in `scripts/run_checks.py` for
   `closure72_c` (run_checks is track-D scope, untouched
-  here). Makhzouni/i18n needles are carried into 72-c.
+  here). ExternalApp/i18n needles are carried into 72-c.
 - Clippy: no new warnings except needless-range-loop
   style notes in grid arrange (index needed for column
   geometry) and one `or_else` closure note.
@@ -137,7 +137,7 @@ Live probe (Studio `/api/preview`, host):
 - Percent-sign bidi placement in rendered labels is an
   engine text-shaping trait, unchanged here.
 - Phone proof of the preview-vs-device design match and
-  of Makhzouni remains external (Ibrahim's phone).
+  of ExternalApp remains external (Ibrahim's phone).
 
 ## Preview-design fix (Ibrahim complaint, same batch)
 
@@ -146,7 +146,7 @@ dimmed the whole canvas to 45% opacity, mui colours were
 washed out, dynamic text rendered `···`, wrapped Arabic
 overlapped the next widget (CSS 15px vs 14px measure,
 0.58em Arabic width), panel titles drew over inner labels,
-and Makhzouni had no tab bar at all (nav authored before
+and ExternalApp had no tab bar at all (nav authored before
 the first `ui_screen` was filtered out with screen `""`)
 and previewed in fixed studio purple instead of its own
 rose/orange identity. Fixed in `ui.html`/`studio.rs`/
@@ -156,11 +156,11 @@ rose/orange identity. Fixed in `ui.html`/`studio.rs`/
   solid primary, cards/fields solid surface with shadow,
   labels full-strength; dynamic text is a solid content
   bar, never dots; Arabic measure 0.64em + 1.6 leading and
-  mui CSS sizes match the measure, so no overlap (Adati
+  mui CSS sizes match the measure, so no overlap (ExternalApp
   hint verified two clean lines).
 - ui_add identity theme from the server mirrors
   `studio_identity_for` (name from the header comment,
-  same hash/table): Makhzouni previews rose/orange on a
+  same hash/table): ExternalApp previews rose/orange on a
   tinted ground with hero motif, stat cards, orange
   progress, red checks (no strikethrough), gradient
   primary button, and a real icon tab bar on every screen
@@ -171,9 +171,9 @@ rose/orange identity. Fixed in `ui.html`/`studio.rs`/
   and refits on stage resize so the tab bar is never
   clipped behind the bottom tools; computed-values badge
   is one short line (full values in its tooltip).
-- Verified visually (host-rendered): Makhzouni home +
-  products screens and Adati mui preview in the running
-  Studio; screenshot above is the Makhzouni proof.
+- Verified visually (host-rendered): ExternalApp home +
+  products screens and ExternalApp mui preview in the running
+  Studio; screenshot above is the ExternalApp proof.
 
 ## Preview app-only cleanup (Ibrahim, same batch)
 
@@ -193,6 +193,6 @@ screen, active dot highlighted, `aria-label` only).
 The freed head/tab height goes to the phone, which now
 fills the pane from the top. Screenshot
 `yev-studio-editor-b72.png` regenerated and visually
-verified host-rendered: dots + large Makhzouni phone,
+verified host-rendered: dots + large ExternalApp phone,
 no other text in the preview pane. This supersedes the
 badge/screen-chips/dynamic-bar details above.

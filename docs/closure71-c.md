@@ -48,8 +48,8 @@ remain `mui_render_to_ppm` on host / the phone itself.
 Percent-sign bidi placement in rendered labels (`٪83`)
 is an engine text-shaping trait, unchanged here.
 
-## Real app: مخزوني (Makhzouni)
-New complete product under `apps/makhzouni/` (not a
+## Real app: تطبيق خارجي (ExternalApp)
+New complete product under `apps/external/` (not a
 demo): Arabic RTL shop inventory — products/categories,
 buy/sell prices in integer piastres, stock + low-stock
 thresholds, sell/restock/remove with named Arabic error
@@ -63,15 +63,15 @@ computed preview values from the real core.
 
 Proof:
 - Host self-test 14/14 (`yevc build` + run, exit 0).
-- `yevc mobile check apps/makhzouni`: 0 errors
+- `yevc mobile check apps/external`: 0 errors
   (3 warnings: min_android 23, unknown store data-type
   mapping, generated manifest not committed).
 - Signed APK via `studio/scripts/build-apk.sh`
   (apksigner + aapt2 verified inside): package
-  `com.yev.makhzouni`, 1.0.0, min 23 / target 34,
+  `com.yev.external`, 1.0.0, min 23 / target 34,
   6,767,951 B, sha256
   `ee3e81ff3cd68beee345bb81908d3910e2bddcea75d19a2bac4a7e37e71d9f5c`,
-  copy at `~/workspace/your_files/makhzouni-1.0.0.apk`
+  copy at `~/workspace/your_files/external-app-1.0.0.apk`
   (debug-signed; not committed).
 - All-5-screens contact sheet (host-rendered by the
   same studio_ui engine the APK uses, not a device
@@ -84,5 +84,5 @@ Proof:
   unit tests).
 - `python3 scripts/check_closure71_c.py`: fails=0.
 - Live `/api/preview` checked for a mui source (theme +
-  kinds + bg colour) and for Makhzouni (71 widgets,
+  kinds + bg colour) and for ExternalApp (71 widgets,
   5 screens, computed values).

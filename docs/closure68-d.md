@@ -20,7 +20,7 @@ tests 31/31 + 10/10, Java shim compiles against
 android-34, bridge compiles with NDK clang arm64 +
 x86_64 at API 21 `-Wall -Wextra -Werror`, AArch64
 runtime assembles with NDK clang, aapt2
-compile+link of the عاداتي manifest/resources).
+compile+link of the تطبيق خارجي manifest/resources).
 
 ## Fixed
 
@@ -194,7 +194,7 @@ compile+link of the عاداتي manifest/resources).
   21/22 secure-storage refusal, export encode
   ordering, announcement binder failure, clipboard
   URI-clip null, and the NFC first-tag race need
-  the next phone build. عاداتي as installed works
+  the next phone build. تطبيق خارجي as installed works
   and is unaffected; every new path above is
   host-proven only.
 - AArch64 IDNA non-ASCII encoding and full
@@ -223,7 +223,7 @@ compile+link of the عاداتي manifest/resources).
   host tests (a11y 31/31, session policy 10/10),
   bridge NDK clang arm64 + x86_64 API 21 `-Werror`,
   AArch64 runtime assembling with NDK clang, and
-  aapt2 compile+link of the adati
+  aapt2 compile+link of the external-app
   manifest/resources.
 - Defect verification before fixing: stale-crash
   path by inspection (only the launcher Continue
@@ -248,7 +248,7 @@ compile+link of the عاداتي manifest/resources).
   closure68-d mobile validation test), clippy and
   release build clean. Post-fix probes: std mirror
   probe reads NEEDS_PERMISSION/READY as documented
-  above; mobile probe refusals and adati
+  above; mobile probe refusals and external-app
   regeneration sync recorded in the batch report.
   Prior check script 67-d re-run after the fixes:
   0 failures.

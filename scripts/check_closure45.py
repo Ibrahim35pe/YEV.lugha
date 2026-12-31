@@ -6,7 +6,7 @@ service runs kills the app (external spec item 10). Fix:
 accessibilityEnabled() guard (AccessibilityManager.isEnabled)
 before every sendAccessibilityEventUnchecked and
 announceForAccessibility, plus IllegalStateException catch
-for the check/send race, in template + حساباتي copy.
+for the check/send race, in template + تطبيق خارجي copy.
 """
 import pathlib
 import sys
@@ -23,7 +23,7 @@ def check(name, ok):
 
 
 for rel in ("android/java/com/yev/tasks/YevActivity.java",
-            "apps/hisabati/android/java/com/yev/hisabati/"
+            "apps/external/android/java/com/yev/external-app/"
             "YevActivity.java"):
     src = (ROOT / rel).read_text()
     check(rel + " isEnabled guard",
@@ -37,7 +37,7 @@ for rel in ("android/java/com/yev/tasks/YevActivity.java",
           "if (!accessibilityEnabled())" in src
           and "catch (IllegalStateException e)" in src)
 
-apk = ROOT / "apps/hisabati/build/android/hisabati.apk"
+apk = ROOT / "apps/external/build/android/external-app.apk"
 if apk.exists():
     z = zipfile.ZipFile(apk)
     dex = z.read("classes.dex")

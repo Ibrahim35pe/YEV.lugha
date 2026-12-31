@@ -1,7 +1,7 @@
 # Closure batch 68 — compiler/self-host, external-report defects
 
 Base `281019c`, 118 std units (no new), no push until ارفع, no app
-sent. Phone: عاداتي works; new paths host-proven only. Studio/editor
+sent. Phone: تطبيق خارجي works; new paths host-proven only. Studio/editor
 untouched (Ibrahim's).
 
 - **A compiler/self-host + external reports:** `@derive(Ord/Hash)`
@@ -11,10 +11,10 @@ untouched (Ibrahim's).
   reproduced (`yevc debug --all` failed its own check: E201 moved
   heap locals/scrutinees, E102 async `Task` inference) and fixed in
   `src/debugger.rs` only. "Checker failed on big app": Stage 0 not
-  reproduced (adati/hisabati ok ~1s CPU); real parity defects fixed —
+  reproduced (external-app/external-app ok ~1s CPU); real parity defects fixed —
   self-hosted checker non-Copy pattern bindings, missing
   `List.resize` in self-hosted checker/compiler (big apps could not
-  be checked/compiled by them at all; self-hosted checker on adati
+  be checked/compiled by them at all; self-hosted checker on external-app
   now ok, minutes-slow, documented). Preview draws constants: no
   preview renderer in `src/` — Studio-side boundary, not edited.
   Detail: docs/closure68-a.md.

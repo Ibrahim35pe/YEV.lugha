@@ -1,7 +1,7 @@
 # Closure batch 65 — compiler/self-host parity priority
 
 Base `ef38148`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 Priority (Ibrahim): full compiler in YEV itself — "كل حاجه بلغتنا";
 external reviewer called the self-host compiler incomplete.
 

@@ -16,7 +16,7 @@ Check: `python3 scripts/check_closure64_d.py`
 29/29 + 10/10, Java shim compiles against android-34,
 bridge compiles with NDK clang arm64 + x86_64 at API 21,
 `-Wall -Wextra -Werror`, aapt2 compile+link of the
-عاداتي manifest/resources).
+تطبيق خارجي manifest/resources).
 
 ## Fixed
 
@@ -33,7 +33,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   non-Arabic phone. Host-reproduced before fixing
   (English default locale still produced the Arabic
   state word). Both are now locale-aware: Arabic
-  stays for Arabic locales (عاداتي/حساباتي on an
+  stays for Arabic locales (تطبيق خارجي/تطبيق خارجي on an
   Arabic phone are unchanged), English otherwise,
   matching the rest of the generated template.
   Host-tested in both locales.
@@ -143,7 +143,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   step-detector permission outcome, BLE
   CONNECT-denied refusal, strong-only biometric
   prompt, and system-navigation keys need the next
-  phone build. عاداتي as installed works and is
+  phone build. تطبيق خارجي as installed works and is
   unaffected by this round; every new path above is
   host-proven only.
 - HardwareSessions remains compile-verified and
@@ -159,7 +159,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   (138 checks), Java shim javac vs android-34, Java
   host tests (a11y 29, session policy 10), bridge
   NDK clang arm64 + x86_64 API 21 `-Werror`, and
-  aapt2 compile+link+dump of the adati
+  aapt2 compile+link+dump of the external-app
   manifest/resources.
 - Prior check script 63-d re-run after the fixes:
   0 failures.

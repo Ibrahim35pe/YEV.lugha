@@ -103,5 +103,5 @@ documented rather than changed silently.
   scanner: a `"Point"`/`"coordinates"` appearing inside
   a properties string can still mislead it. The strict
   `geo_geojson_parse_any` path is the one to prefer.
-- Phone/device proof unchanged (عاداتي already works);
+- Phone/device proof unchanged (تطبيق خارجي already works);
   nothing here was phone-tested.

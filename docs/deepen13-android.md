@@ -45,7 +45,7 @@ result classification), and bridge fact probing.
 | Error taxonomy | One outcome vocabulary + category (user/permission/hardware/os-service/config/transient/fatal/security) + retryable + recovery decision; OS codes mapped per kind; unknown codes are ERROR/fatal, never OK and never retryable by default; SecurityException = denied |
 | MOB §10 privacy | Precision cap, capture foreground gate, biometric no-raw-data + binding, least-privilege manifest planning per SDK + over-declaration audit (INTERNET never justified) |
 | MOB §13 build/signing | APK+AAB rebuilt reproducibly (below); permission audit exact |
-| MOB §17.1 reference app | «مهامي» records bridge-probed bluetooth/NFC facts; opts into no session, declares none of their permissions |
+| MOB §17.1 reference app | «تطبيق خارجي» records bridge-probed bluetooth/NFC facts; opts into no session, declares none of their permissions |
 
 ## What was built
 

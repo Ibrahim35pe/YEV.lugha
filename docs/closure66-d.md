@@ -18,7 +18,7 @@ tests 31/31 + 10/10, Java shim compiles against
 android-34, bridge compiles with NDK clang arm64 +
 x86_64 at API 21 `-Wall -Wextra -Werror`, AArch64
 runtime assembles with NDK clang, aapt2
-compile+link of the عاداتي manifest/resources
+compile+link of the تطبيق خارجي manifest/resources
 including the new data-extraction rules).
 
 ## Fixed
@@ -189,7 +189,7 @@ including the new data-extraction rules).
   order, data-extraction rules on an Android 12+
   device transfer, JNI fluent-failure paths, and
   the AArch64 IDNA label refusals need the next
-  phone build. عاداتي as installed works and is
+  phone build. تطبيق خارجي as installed works and is
   unaffected; every new path above is host-proven
   only. AArch64 has no qemu here, so the IDNA
   check is assemble-verified plus logic-read, the
@@ -214,7 +214,7 @@ including the new data-extraction rules).
   session policy 10/10), bridge NDK clang arm64 +
   x86_64 API 21 `-Werror`, AArch64 runtime
   assembling with NDK clang, and aapt2
-  compile+link of the adati manifest/resources
+  compile+link of the external-app manifest/resources
   (linked manifest carries `dataExtractionRules`
   → `xml/data_extraction_rules`, verified by
   `aapt2 dump`).
@@ -240,7 +240,7 @@ including the new data-extraction rules).
   `closure66d_data_extraction_rules` template
   test), `cargo clippy --release --all-targets`
   clean, `cargo build --release` clean.
-  `yevc mobile android` on a copy of عاداتي
+  `yevc mobile android` on a copy of تطبيق خارجي
   regenerated a manifest, rules file, Java shim
   and bridge byte-identical to the re-synced app
   copy (the only diff in the tree is the

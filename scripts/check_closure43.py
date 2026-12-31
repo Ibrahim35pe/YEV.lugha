@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Closure43: new app حساباتي (com.yev.hisabati) replaces
-مهامي at Ibrahim's order, built via `yevc mobile init` +
-`yevc mobile build` from apps/hisabati/.
+"""Closure43: new app تطبيق خارجي (com.yev.external) replaces
+تطبيق خارجي at Ibrahim's order, built via `yevc mobile init` +
+`yevc mobile build` from apps/external/.
 
 Checks: app contract complete, no INTERNET permission,
 generated bridge carries the batch37-42 fixes (it is
@@ -14,7 +14,7 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-APP = ROOT / "apps" / "hisabati"
+APP = ROOT / "apps" / "external-app"
 fails = []
 
 
@@ -52,18 +52,18 @@ check("versioned checksummed persistence",
       "YEVHISAB1" in main and "mob_checksum" in main
       and "corrupt_recovered" in main)
 check("host self-test present",
-      "YEV HISABATI HOST TEST PASSED" in main)
+      "YEV EXTERNAL HOST TEST PASSED" in main)
 
 toml = (APP / "yev.toml").read_text()
-check("package id com.yev.hisabati",
-      'id = "com.yev.hisabati"' in toml)
+check("package id com.yev.external",
+      'id = "com.yev.external"' in toml)
 check("no internet permission declared",
       "internet" not in toml.split("[mobile.permissions]")[1]
       .split("[mobile.privacy]")[0])
 
 manifest = (APP / "android" / "AndroidManifest.xml").read_text()
 check("manifest package + label",
-      'package="com.yev.hisabati"' in manifest)
+      'package="com.yev.external"' in manifest)
 check("manifest has no INTERNET",
       "android.permission.INTERNET" not in manifest)
 check("manifest cutout shortEdges (closure38-a parity)",
@@ -81,7 +81,7 @@ for marker in ["current_stack_top", "yev_gc_spawn_begin",
                "closure42"]:
     check(f"generated bridge carries {marker}",
           marker in bridge)
-check("generated bridge JNI renamed to hisabati",
+check("generated bridge JNI renamed to external-app",
       "Java_com_yev_hisabati_" in bridge
       and "Java_com_yev_tasks_" not in bridge)
 # Crash self-report (addition): handler in bridge template,
@@ -106,7 +106,7 @@ check("java uncaught-exception reporter",
       "installCrashReporter" in java
       and "yev_crash.txt" in java)
 gen_java = (APP / "android" / "java" / "com" / "yev"
-            / "hisabati" / "YevActivity.java").read_text()
+            / "external-app" / "YevActivity.java").read_text()
 check("generated java has crash reporter",
       "installCrashReporter" in gen_java)
 check("app crash banner + dismiss",

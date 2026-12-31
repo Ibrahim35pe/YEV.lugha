@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closure44: حساباتي crashed on phone; crash banner never
+"""Closure44: تطبيق خارجي crashed on phone; crash banner never
 showed because it rendered inside the crashing startup path.
 Fixes: pure-Java YevLauncher shows previous crash before any
 native load + starting marker, sensor/adapter probing deferred
@@ -48,7 +48,7 @@ seg = rt.split("yev_rt_io_watch_open:")[1].split("yev_rt_io_watch_close")[0]
 check("io_watch_open errno slot not saved-x19",
       "str x0, [sp, 32]" in seg and "str x0, [sp, 16]" not in seg)
 
-apk = ROOT / "apps/hisabati/build/android/hisabati.apk"
+apk = ROOT / "apps/external/build/android/external-app.apk"
 if apk.exists():
     z = zipfile.ZipFile(apk)
     dex = z.read("classes.dex")

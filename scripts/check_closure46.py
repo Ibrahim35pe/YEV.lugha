@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Closure46: حساباتي v1.0.2 opened and rendered on device,
+"""Closure46: تطبيق خارجي v1.0.2 opened and rendered on device,
 then ANR ("لا يستجيب"), buttons dead.
 
 Root cause: bridge_thread held g.mutex across render_locked()
@@ -32,7 +32,7 @@ def check(name, ok):
 
 
 for rel in ("android/yev_android_bridge.c",
-            "apps/hisabati/android/yev_android_bridge.c"):
+            "apps/external/android/yev_android_bridge.c"):
     src = (ROOT / rel).read_text()
     m = re.search(r"static void\* bridge_thread.*?\n\}\n", src, re.S)
     body = m.group(0) if m else ""
@@ -45,7 +45,7 @@ for rel in ("android/yev_android_bridge.c",
           "int do_probe = 0;" in body and "if (do_probe)" in body)
 
 for rel in ("android/java/com/yev/tasks/YevActivity.java",
-            "apps/hisabati/android/java/com/yev/hisabati/"
+            "apps/external/android/java/com/yev/external-app/"
             "YevActivity.java"):
     src = (ROOT / rel).read_text()
     check(rel + " os-settings dedup",
@@ -55,7 +55,7 @@ for rel in ("android/java/com/yev/tasks/YevActivity.java",
           "public void yevA11yChanged() {\n"
           "        // closure46" in src)
 
-apk = ROOT / "apps/hisabati/build/android/hisabati.apk"
+apk = ROOT / "apps/external/build/android/external-app.apk"
 if apk.exists():
     z = zipfile.ZipFile(apk)
     dex = z.read("classes.dex")

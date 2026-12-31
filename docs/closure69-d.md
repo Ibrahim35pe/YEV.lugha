@@ -41,7 +41,7 @@ fs 850/1150/1300: 128/174/196dp vs 130/173/194 before).
 
 ### 2. `mui_app_new` defaults are not phone defaults
 Defaults: density 1000, font scale 1000, LTR, light theme,
-zero insets. The adati trace (ui 360x640 density 1000
+zero insets. The external-app trace (ui 360x640 density 1000
 rtl=false vs app 360x800 density 2000 rtl=true) is exactly
 this: placeholder/default inputs vs real phone inputs. A
 preview building with `mui_app_new` alone shows a different

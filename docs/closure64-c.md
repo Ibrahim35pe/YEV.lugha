@@ -5,7 +5,7 @@ Base `219b411` (batch 63), branch `closure64-c`, worktree
 changed, no new std unit (still 118). Host-only verification
 with a fresh `yevc` built in this worktree
 (`CARGO_TARGET_DIR=/tmp/yev64c-target`); no phone proof is
-claimed — عاداتي on Ibrahim's phone is the device check for
+claimed — تطبيق خارجي on Ibrahim's phone is the device check for
 the next app built on this branch. Nothing pushed, no app
 sent.
 

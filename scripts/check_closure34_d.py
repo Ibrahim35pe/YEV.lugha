@@ -261,7 +261,7 @@ fn main() -> Int {
     let root = mui_root(&app);
     mui_set_padding(&mut app, root, 20);
     mui_set_gap(&mut app, root, 14);
-    let _bar = mui_app_bar(&mut app, root, &"مهامي اليومية");
+    let _bar = mui_app_bar(&mut app, root, &"تطبيق خارجي اليومية");
     let _t1 = mui_text_styled(&mut app, root,
         &"مرحبا بالعالم Hello YEV 123", MUI_TEXT_TITLE);
     let _t2 = mui_text(&mut app, root,

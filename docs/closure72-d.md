@@ -59,7 +59,7 @@ Closable here, other tracks / later batches:
 External (not closable on this host):
 
 - Device/platform proof for the 38 status-(2) units and phone
-  proof of «مخزوني»/new paths (Ibrahim's phone).
+  proof of «تطبيق خارجي»/new paths (Ibrahim's phone).
 - iOS proof (needs macOS/Xcode); hosted registry instance;
   live external services/codecs named in STATUS.md remainders.
 - CI has still never run on GitHub (no push yet); the workflow

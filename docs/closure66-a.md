@@ -198,7 +198,7 @@ with Stage 0's.
     emission of the example (`emit-asm-aarch64`), not
     device- or emulator-verified. No phone/device
     proof is claimed for anything in this batch; the
-    phone app «عاداتي» is untouched by this work.
+    phone app «تطبيق خارجي» is untouched by this work.
 - Earlier remainders outside this track's scope
   (joint-exhaustiveness sealed-class detail, alias
   bounds through patterns, const-evaluation corners,
