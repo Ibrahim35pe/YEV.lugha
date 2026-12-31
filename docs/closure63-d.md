@@ -19,7 +19,7 @@ Check: `python3 scripts/check_closure63_d.py`
 26/26 + 10/10, Java shim compiles against android-34,
 bridge compiles with NDK clang arm64 + x86_64 at API 21,
 `-Wall -Wextra -Werror`, aapt2 compile+link of the
-عاداتي manifest/resources).
+تطبيق خارجي manifest/resources).
 
 ## Fixed
 
@@ -73,7 +73,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   `onConfigurationChanged`, which never fired because
   the activity was recreated instead). Added to the
   generated manifest and the three shipped app
-  manifests (`android/app`, عاداتي, حساباتي); the list
+  manifests (`android/app`, تطبيق خارجي, تطبيق خارجي); the list
   is now the complete SDK `configChanges` flag set
   (`attrs_manifest.xml`, android-34). aapt2 link at
   minSdk 21/target 34 verified.
@@ -103,7 +103,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   unsafe intent launch, PendingIntent mutability,
   notification permission, recycle, world-readable,
   cleartext, trust-manager/hostname-verifier): 0 errors
-  over the shim + عاداتي manifest.
+  over the shim + تطبيق خارجي manifest.
 - Mouse-wheel scroll, media/headset keys: still no
   contract in `yev_android_touch`/the key mapping to
   deliver them honestly (closure62-d reasoning stands);
@@ -118,7 +118,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   TalkBack on API 21–29, hardware volume keys, gamepad
   A/B, bold-text toggle without recreation, and BLE
   scan results for a bluetooth-only app need the next
-  phone build. عاداتي as installed works and is
+  phone build. تطبيق خارجي as installed works and is
   unaffected by this round; every new path above is
   host-proven only.
 
@@ -131,7 +131,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   (137 checks), Java shim javac vs android-34, Java
   host tests (a11y 26, session policy 10), bridge NDK
   clang arm64 + x86_64 API 21 `-Werror`, and aapt2
-  compile+link+dump of the adati manifest/resources
+  compile+link+dump of the external-app manifest/resources
   (night theme variant present; complete configChanges
   list links at minSdk 21).
 - Android lint (`NewApi`, minSdk 21, android-34

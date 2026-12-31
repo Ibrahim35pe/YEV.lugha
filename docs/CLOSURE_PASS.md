@@ -848,7 +848,7 @@ Tracks A–E merged (A+B, then C with lt-fragment union conflicts resolved, then
 Enumeration audits Plugin/Cloud/Game/Audio (closure33-audit.md): Plugin 28 req, 10 gaps closed (confined imports, per-capability entries, runner validation, declared∩granted audit, live output cap, Landlock read-only, stored handlers) → promoted (3)→(2) except device/platform proof, signing/registry/WASM scoped to package/ecosystem (flagged); Cloud 42 rows, batch-32 tails 3→0 + ch.18 cache/build/CI logic, stays (3) external/governance; Game 38 items, TURN IPv6/ECS/replay-v3/fixed-timestep/checksum, stays (3) governance+tails; Audio 22 rows, MPEG Layer I+II + free-format + CRC-16 all layers, stays (3) AAC tails/blocked/governance. Counter: 118 units, 5 complete in full, 31→32 complete except deferred device proof, chapters 0/31, stages 1–13 all 0 closable-here. Blocked untouched: yev.net UTS46/DNSSEC, yev.device/media; device proof last. Verification merged sequentially: cargo fmt clean, cargo test --release 148/148, clippy 11 warnings (pre-existing set), checks a 38/38, b 47/47, c 47/47, d 88/88. No push.
 
 ## Closure batch 34 (2026-12-27)
-Ibrahim confirmed the two remaining blocked tracks. A: runtime UTS #46 IDNA + DNSSEC-validating resolver (x86-64, root anchors, NSEC/NSEC3, fail-closed; 45/45, idna differential 14,994/0, delv oracle; AArch64 getaddrinfo parity named remainder). B: yev.device/media §20.14 catalog/broker/recorder/GIF codec/Android adapter surface (97/97; hardware proof deferred). C: real Arabic RTL Android app «مهامي» v1.2.0 rebuilt after D (host 89/89, signed APK 1,155,946 B sha256 a8e079a3…, screenshot via mui_render path, not device capture). D: outline-font text engine (Noto Naskh Arabic + Liberation Sans subset, Arabic shaping/lam-alef/diacritics, UAX#9 bidi, AA; 10/10, proof PNG). Merge fixes: clippy 10→0 warnings; compiler big-stack thread (debug stack overflow on large app); AArch64 cond-branch widening to yev_rt_* (±1MiB range exceeded at .text>1MiB). Counter unchanged 5/32, 118 units, chapters 0/31, stages 1-13 zero closable-here; device proof last. Verification merged: cargo test --release 148/148, fmt clean, clippy 0, checks a 45/45 b 97/97 c 89/89 d 10/10. No push.
+Ibrahim confirmed the two remaining blocked tracks. A: runtime UTS #46 IDNA + DNSSEC-validating resolver (x86-64, root anchors, NSEC/NSEC3, fail-closed; 45/45, idna differential 14,994/0, delv oracle; AArch64 getaddrinfo parity named remainder). B: yev.device/media §20.14 catalog/broker/recorder/GIF codec/Android adapter surface (97/97; hardware proof deferred). C: real Arabic RTL Android app «تطبيق خارجي» v1.2.0 rebuilt after D (host 89/89, signed APK 1,155,946 B sha256 a8e079a3…, screenshot via mui_render path, not device capture). D: outline-font text engine (Noto Naskh Arabic + Liberation Sans subset, Arabic shaping/lam-alef/diacritics, UAX#9 bidi, AA; 10/10, proof PNG). Merge fixes: clippy 10→0 warnings; compiler big-stack thread (debug stack overflow on large app); AArch64 cond-branch widening to yev_rt_* (±1MiB range exceeded at .text>1MiB). Counter unchanged 5/32, 118 units, chapters 0/31, stages 1-13 zero closable-here; device proof last. Verification merged: cargo test --release 148/148, fmt clean, clippy 0, checks a 45/45 b 97/97 c 89/89 d 10/10. No push.
 
 ## Closure batch 35 (2026-12-27)
 Android crash on device (app exited on tap) root-caused: (1) YevActivity missing System.loadLibrary("yev") — native methods unbound at first nativeOsSettings; (2) AArch64 runtime referenced glibc-only __errno_location + stdin/stdout/stderr vars (bionic __errno; stdio vars API23+, __sF before) — BIND_NOW dlopen failure. Fixed: static loadLibrary, weak portable errno/stdio surface with init, build-time undefined-symbol audit vs API-21 bionic stubs (both ABIs pass). External 20-item review verified in code: real+fixed list_bounds x2 clobber (now x9), frame cap 720x1280→1080x1920 + bilinear, examples 117/141 unformatted→0, stale zip/tls/mobile docs; real+reported dead_code allow (54), 81/118 strict counter, yevc mobile no APK/AAB itself, bridge tied com.yev.tasks; partial secure_storage (std plaintext, bridge AES-256-GCM Keystore); not real/stale manifest (fixed b34), string_from LR, >8 args offset, cond branch (fixed b34), Arabic input/bidi/text (fixed b34), zip DEFLATE, TLS IPv4-only. CI workflow added. APK v1.2.1 sha256 2a0d914d…, host 89/89, cargo 148/148, fmt/clippy clean, check_closure35 0 failures. Device proof pending Ibrahim install. No push.
@@ -934,9 +934,9 @@ APK v1.2.5 vc7 sha256 81d1442b... Screenshot host
 mui_render 780x1688 full frame no clipping.
 Detail: docs/closure38-{a,b,c,d,e}.md. No push.
 
-## Closure batch 43 (2026-12-28) — new app «حساباتي»
-Ibrahim: delete مهامي, make a new app. حساباتي
-(com.yev.hisabati v1.0.0 vc1) at apps/hisabati/ via
+## Closure batch 43 (2026-12-28) — new app «تطبيق خارجي»
+Ibrahim: delete تطبيق خارجي, make a new app. تطبيق خارجي
+(com.yev.external v1.0.0 vc1) at apps/external/ via
 `yevc mobile init`/`mobile build`: Arabic RTL expense/income
 tracker (amount+label, numeric pad + Arabic keyboard,
 8 categories, totals/balance, filter tabs, tap-to-delete,
@@ -951,13 +951,13 @@ cargo test --release 153/153, APK sha256 c1d51f3d…
 pending. Detail: docs/closure43.md. No push.
 
 ## Batch 44
-حساباتي crashed on phone too; crash banner unreachable by
+تطبيق خارجي crashed on phone too; crash banner unreachable by
 construction (rendered inside crashing startup). Pure-Java
 YevLauncher now shows previous crash before native load +
 starting marker; sensor/adapter probing deferred past
 first frame; io_watch_open x19 clobber fixed. Six named
 defects verified fixed in shipped lib; emulator claim
-unverifiable here (no KVM/system image). حساباتي v1.0.1
+unverifiable here (no KVM/system image). تطبيق خارجي v1.0.1
 vc2. See docs/closure44.md.
 
 ## Batch 45
@@ -966,17 +966,17 @@ stage=12 IllegalStateException "Accessibility off" — a11y
 events sent while no service runs (external item 10).
 accessibilityEnabled() isEnabled guard + IllegalState catch
 on every unchecked send and announcement, template + app
-copy. حساباتي v1.0.2 vc3, check_closure45 0 failures,
+copy. تطبيق خارجي v1.0.2 vc3, check_closure45 0 failures,
 cargo test 153/153. See docs/closure45.md. No push.
 
 ## Batch 47
-New app «عاداتي» (com.yev.adati v1.0.0 vc1) at apps/adati/:
+New app «تطبيق خارجي» (com.yev.external v1.0.0 vc1) at apps/external/:
 Arabic RTL habit tracker (seeded examples, add via Arabic
 keyboard, tap-to-toggle today, streak/total/last-7-days,
-الكل/اليوم/منجزة tabs, delete, dark mode), YEVADATI1
+الكل/اليوم/منجزة tabs, delete, dark mode), YEVEXTERNAL1
 checksummed persistence, VIBRATE only, no INTERNET. Today =
 time_ms()/86400000 epoch day (UTC rollover; no tz from
-bridge). Bridge identical to حساباتي modulo name (batch45/46
+bridge). Bridge identical to تطبيق خارجي modulo name (batch45/46
 fixes in). Host self-test 73/73, mobile check 0 errors,
 check_closure47 0 failures, APK sha256 fb17b0e8…,
 screenshot host-rendered. Phone verdict pending.
@@ -1232,7 +1232,7 @@ library examples 143->162/162, pdf reader, image QOI fix, font
 runs, h264 capability, public aliases; Studio language layer
 unified + mui_* preview extraction; CI workflow + unified check
 runner, docs counts/license. Merged verification: cargo test
-174/174, studio tests pass, check_closure70_b/c/d pass, adati APK
+174/174, studio tests pass, check_closure70_b/c/d pass, external-app APK
 rebuilt+mobile check 0 errors. Honest remainders: audit
 15/38/109 (device/hosting/codec), closure_docs slice-trap
 examples (root-fixed in batch 71), phone proof pending Ibrahim.
@@ -1245,7 +1245,7 @@ Stage0+self-host, fixed point byte-identical 23,095,782 B;
 pdf Flate/ASCII85/predictor/ToUnicode Arabic, image TGA +
 HEIC/AVIF routing, font direction, h264 SEI/codec/SAR
 oracle-verified; Studio mui preview all constructors + engine
-theme/colours + RTL tabs; new real app «مخزوني» inventory
+theme/colours + RTL tabs; new real app «تطبيق خارجي» inventory
 5 screens/persistence/reports/APK, editor+app host
 screenshots; CI timeout/runner gates/counts 162/163/325.
 Detail: docs/closure71.md. No push.

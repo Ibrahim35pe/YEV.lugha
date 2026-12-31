@@ -18,7 +18,7 @@ Check: `python3 scripts/check_closure61_d.py`
 26/26 + 10/10, Java shim compiles against android-34,
 bridge compiles with NDK clang arm64 + x86_64 at API 21,
 `-Wall -Wextra -Werror`, aapt2 compile+link of the
-عاداتي manifest/resources).
+تطبيق خارجي manifest/resources).
 
 ## Fixed
 
@@ -123,7 +123,7 @@ still not wired, as documented in its header)
   joining the bridge thread and rebuilding the app
   mid-session. Added to the generated manifest and to
   the three shipped app manifests (`android/app`,
-  عاداتي, حساباتي); the legacy plain-NativeActivity
+  تطبيق خارجي, تطبيق خارجي); the legacy plain-NativeActivity
   `android/AndroidManifest.xml` was left as is.
 
 ## Audited, deliberately unchanged
@@ -147,7 +147,7 @@ still not wired, as documented in its header)
   hardware-keyboard mapping, TalkBack subtree search
   and expanded/required announcements, the location
   listener on API 21–29, and BT-keyboard attach without
-  recreation need the next phone build; عاداتي as
+  recreation need the next phone build; تطبيق خارجي as
   installed is unaffected by this round.
 - Expanded/required announcements ride the API 30+
   state description (same gate the existing switch/
@@ -163,7 +163,7 @@ still not wired, as documented in its header)
   test compile+run (131 checks), Java shim javac vs
   android-34, Java host tests (a11y 26, session policy
   10), bridge NDK clang arm64 + x86_64 API 21
-  `-Werror`, and aapt2 compile+link+dump of the adati
+  `-Werror`, and aapt2 compile+link+dump of the external-app
   manifest/resources (night theme variant present).
 - Prior check scripts 49-d…60-d re-run sequentially
   after the fixes: 0 failures each (one evolved

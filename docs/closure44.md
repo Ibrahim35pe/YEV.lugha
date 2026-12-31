@@ -1,7 +1,7 @@
-# Closure batch 44 — حساباتي crashed too; crash report unreachable
+# Closure batch 44 — تطبيق خارجي crashed too; crash report unreachable
 
-حساباتي v1.0.0 crashed instantly on Ibrahim's Samsung
-SM-A315F (API 30), same as مهامي. The batch-43 crash banner
+تطبيق خارجي v1.0.0 crashed instantly on Ibrahim's Samsung
+SM-A315F (API 30), same as تطبيق خارجي. The batch-43 crash banner
 never showed.
 
 ## Emulator claim — unverifiable here
@@ -18,7 +18,7 @@ reproduced here. Static audits instead:
 - All six named defects (glibc symbols, missing
   loadLibrary, LR overwrite, >8-args offset, list_set
   clobber, cond-branch widening) verified FIXED in current
-  code and in the shipped حساباتي binary disassembly. The
+  code and in the shipped تطبيق خارجي binary disassembly. The
   fixes did reach the APK this time.
 - Full runtime LR/register audit: one new minor defect,
   yev_rt_io_watch_open clobbered saved x19 on the
@@ -59,7 +59,7 @@ record nothing at all.
 
 ## Deliverable
 
-حساباتي v1.0.1 versionCode 2, same package/key, installs
+تطبيق خارجي v1.0.1 versionCode 2, same package/key, installs
 over v1.0.0. Host self-test 70/70, cargo test --release
 153/153, fmt/clippy clean, check_closure44 0 failures.
 Screenshot host-rendered, not device capture. Phone

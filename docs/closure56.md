@@ -1,7 +1,7 @@
 # Closure batch 56 — language/library/engine quality
 
 Base `1fe6223`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 
 - **A compiler:** local functions now hoisted as guide claimed —
   sibling/mutual/forward/nested calls, local overloads by type,

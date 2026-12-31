@@ -8,7 +8,7 @@ runtimes' exported surface, and `src/mobile_tools.rs`
 template generation at 9c79b0f, beyond closure48–57-d. Each
 candidate verified in code (and, where possible, against
 the SDK's `api-versions.xml` / platform docs) before
-fixing. Additions only; no app built or sent; عاداتي phone
+fixing. Additions only; no app built or sent; تطبيق خارجي phone
 path gains only these fixes through the shared bridge/shim
 sources, whose generated copies under `apps/*/android` were
 re-synced through the exact `android_template_source`
@@ -140,7 +140,7 @@ still not wired, as documented in its header)
   cold-start flag handling, deep-link non-redelivery,
   pre-33 notification truth (incl. the AppOps route),
   launcher forwarding and the BLE pre-31 checks need
-  the next phone build; عاداتي as installed is
+  the next phone build; تطبيق خارجي as installed is
   unaffected by this round.
 
 ## Evidence

@@ -1,6 +1,6 @@
 # Closure batch 49 — language/library/engine quality + completeness
 
-Ibrahim: عاداتي works; improve the language itself, libraries and
+Ibrahim: تطبيق خارجي works; improve the language itself, libraries and
 engines at highest accuracy, complete anything missing without
 him having to say. No app sent; report causes/improvements.
 4 parallel tracks from 270e595, merged locally, no push.

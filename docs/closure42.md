@@ -1,6 +1,6 @@
 # Closure batch 42 — main-thread stack bounds, GC scan validation
 
-Ibrahim screenshot: مهامي v1.2.8 still closed due to
+Ibrahim screenshot: تطبيق خارجي v1.2.8 still closed due to
 error on SM-A315F/API 30, Android suggesting clear cache.
 
 ## Audits (parallel, evidence-based)
@@ -46,6 +46,6 @@ then abort in libc, never `gc: registered main thread`.
   re-registers with the box.
 
 ## Deliverables
-- مهامي v1.2.9 vc11 (same key, installs over v1.2.8).
+- تطبيق خارجي v1.2.9 vc11 (same key, installs over v1.2.8).
 - Screenshot: host-rendered, not device capture.
 Phone verdict pending Ibrahim. Not pushed.

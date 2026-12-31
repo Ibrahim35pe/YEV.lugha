@@ -1,7 +1,7 @@
 # Closure batch 45 — phone crash report: Accessibility off
 
 The batch-44 launcher dialog worked: Ibrahim's screenshot
-shows the recorded crash from حساباتي v1.0.1 on his Samsung
+shows the recorded crash from تطبيق خارجي v1.0.1 on his Samsung
 SM-A315F:
 
     YEVCrash1 signal=0 stage=12
@@ -21,7 +21,7 @@ Host tests never saw it: no Android accessibility manager.
 
 In both the template
 (`android/java/com/yev/tasks/YevActivity.java`, embedded via
-include_str in mobile_tools) and the حساباتي copy:
+include_str in mobile_tools) and the تطبيق خارجي copy:
 
 - `accessibilityEnabled()`: AccessibilityManager.isEnabled()
   with RuntimeException guard.
@@ -34,7 +34,7 @@ include_str in mobile_tools) and the حساباتي copy:
 
 ## Deliverable
 
-حساباتي v1.0.2 versionCode 3, same package/key, installs
+تطبيق خارجي v1.0.2 versionCode 3, same package/key, installs
 over v1.0.1. APK sha256 eba81677…, dex verified to contain
 the accessibilityEnabled guard. Screenshot host-rendered,
 not device capture (UI unchanged).

@@ -1,6 +1,6 @@
 # Closure batch 41 — GC signal handler restorer (engine)
 
-Ibrahim: both مهامي v1.2.7 and hello still exit
+Ibrahim: both تطبيق خارجي v1.2.7 and hello still exit
 immediately on SM-A315F/API 30.
 
 ## Audits (parallel, evidence-based)
@@ -37,7 +37,7 @@ fault, not the app.
 - scripts/check_closure41.py regression checks.
 
 ## Deliverables
-- مهامي v1.2.8 vc10 (same key, installs over v1.2.7),
+- تطبيق خارجي v1.2.8 vc10 (same key, installs over v1.2.7),
   sha256 748adff3…
 - hello40 rebuilt with fixed lib/dex, sha256 6f283d29…
 - Screenshot: host-rendered, not device capture.

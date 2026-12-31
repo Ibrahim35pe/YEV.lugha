@@ -8,7 +8,7 @@ runtimes' exported surface, `src/mobile_tools.rs` template
 generation, and the three apps' OS-settings handling at
 1c9a21e, beyond closure48–58-d. Each candidate verified in
 code (and, where possible, on the host) before fixing.
-Additions only; no app built or sent; عاداتي phone path
+Additions only; no app built or sent; تطبيق خارجي phone path
 gains only these fixes through the shared bridge/shim
 sources, whose generated copies under `apps/*/android` were
 re-synced through the exact `android_template_source`
@@ -23,7 +23,7 @@ Check: `python3 scripts/check_closure59_d.py`
 19/19 + 10/10, Java shim compiles against android-34,
 bridge compiles with NDK clang arm64 + x86_64 at API 21,
 `-Wall -Wextra -Werror`, aapt2 compile+link of the
-عاداتي manifest/resources with a night theme variant).
+تطبيق خارجي manifest/resources with a night theme variant).
 
 ## Fixed
 
@@ -49,7 +49,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   both sides), so the first push is never a spurious
   change. RTL is the platform's own
   `Configuration.getLayoutDirection()` truth.
-- Each app (مهامي / عاداتي / حساباتي) and the default
+- Each app (تطبيق خارجي / تطبيق خارجي / تطبيق خارجي) and the default
   template contract in `mobile_tools.rs` now track the
   last system values (`system_dark` / `system_rtl`,
   seeded from the create arguments) and apply a value
@@ -64,8 +64,8 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
 - Host proof in each app's own self-test (created
   light+RTL, dark toggled manually): routine push
   keeps manual dark, system dark off/on followed,
-  system RTL off/on followed — tasks 96/96, adati
-  77/77, hisabati 74/74 via `yevc run`.
+  system RTL off/on followed — tasks 96/96, external-app
+  77/77, external-app 74/74 via `yevc run`.
 
 ### Theme resources
 - The generated manifest theme was the fixed dark
@@ -76,8 +76,8 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   emits a `values/themes.xml` (Light parent) /
   `values-night/themes.xml` (dark parent) `YevTheme`
   pair and the manifest (application + launcher)
-  references `@style/YevTheme`; the tasks/adati/
-  hisabati manifests and `res/` copies were synced the
+  references `@style/YevTheme`; the tasks/external-app/
+  external-app manifests and `res/` copies were synced the
   same way. Verified with aapt2 compile+link and
   `dump resources` showing the `(night)` variant with
   a different parent. YEV's own canvas follows the
@@ -169,7 +169,7 @@ still not wired, as documented in its header)
   system dark/RTL flip while running and while paused,
   the light/night starting window and launcher dialog,
   the permission-revocation sync and the hardware
-  session refusals need the next phone build; عاداتي
+  session refusals need the next phone build; تطبيق خارجي
   as installed is unaffected by this round.
 
 ## Evidence
@@ -183,10 +183,10 @@ still not wired, as documented in its header)
   javac vs android-34, Java host tests (a11y 19,
   session policy 10), bridge NDK clang arm64 + x86_64
   API 21 `-Werror`, and aapt2 compile+link+dump of
-  the adati manifest/resources (night theme variant
+  the external-app manifest/resources (night theme variant
   present).
 - App host self-tests via `yevc run`: tasks 96/96,
-  adati 77/77, hisabati 74/74, including the new
+  external-app 77/77, external-app 74/74, including the new
   routine-push / system-flip checks in each.
 - Fresh `yevc`: `cargo fmt --check` clean,
   `cargo test --release` 161 passed, 0 failed

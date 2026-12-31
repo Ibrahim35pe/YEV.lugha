@@ -1,7 +1,7 @@
 # Closure batch 60 — language/library/engine quality
 
 Base `77aac46`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 
 - **A compiler:** bound builtin method values (`let f = xs.push;`,
   mutation visible in original), builtin function values (fixed-signature

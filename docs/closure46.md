@@ -1,7 +1,7 @@
 # Closure batch 46 — ANR after first frame: bridge self-deadlock
 
-حساباتي v1.0.2 opened on Ibrahim's Samsung SM-A315F and
-rendered the Arabic UI, then hung severely ("حساباتي لا
+تطبيق خارجي v1.0.2 opened on Ibrahim's Samsung SM-A315F and
+rendered the Arabic UI, then hung severely ("تطبيق خارجي لا
 يستجيب"), buttons dead. Ibrahim's instruction: fix the
 language/engine, not the app — every developer would hit
 this — and do not send an app every minute; report causes
@@ -31,7 +31,7 @@ bridge thread, no Android looper.
 ## Fix
 
 - Probe runs after `pthread_mutex_unlock` (`do_probe` flag),
-  in the template bridge and the حساباتي copy (regenerated
+  in the template bridge and the تطبيق خارجي copy (regenerated
   from the template, which also resyncs closure44 crash-mask
   bits the checked-in copy lacked).
 - Hardening from the Java audit: `pushOsSettings()` dedups
@@ -46,11 +46,11 @@ bridge thread, no Android looper.
 
 ## Deliverable (built, NOT sent per Ibrahim's instruction)
 
-حساباتي v1.0.3 versionCode 4, same package/key:
-`apps/hisabati/build/android/hisabati.apk`, sha256
-5ed84738…, copied to `~/workspace/your_files/yev-hisabati.apk`.
+تطبيق خارجي v1.0.3 versionCode 4, same package/key:
+`apps/external/build/android/external-app.apk`, sha256
+5ed84738…, copied to `~/workspace/your_files/yev-external-app.apk`.
 Screenshot host-rendered, not device capture, UI unchanged:
-`~/workspace/your_files/yev-hisabati-screenshot.png`.
+`~/workspace/your_files/yev-external-app-screenshot.png`.
 Phone verdict pending; do not claim responsiveness until
 Ibrahim confirms. No push until ارفع.
 

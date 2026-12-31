@@ -1,4 +1,4 @@
-# Closure batch 38 track E (2026-12-28) — «مهامي» still exits
+# Closure batch 38 track E (2026-12-28) — «تطبيق خارجي» still exits
 
 Ibrahim installed v1.2.3: the app still exits on the phone,
 and edge clipping remains. Batches 35–37 fixed real load /

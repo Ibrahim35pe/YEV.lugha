@@ -11,7 +11,7 @@ Audit of all three runtimes (`runtime/yev_rt_aarch64.s`,
 generation) at 1fe6223, beyond closure48–55-d. Each
 candidate verified in code (and, where possible, by
 reproduction) before fixing. Additions only; no app
-built or sent; عاداتي phone path untouched except
+built or sent; تطبيق خارجي phone path untouched except
 through the shared bridge/shim sources, whose
 generated copies under `apps/*/android` were re-synced
 through the exact `android_template_source` transform
@@ -163,7 +163,7 @@ compile+link+dump of apostrophe/backslash app names).
   Java shim compiles with javac against android-34,
   all three runtimes assemble. Sensor-timestamp
   rebase, permission request-code filtering and the
-  API-level guards need the next phone build; عاداتي
+  API-level guards need the next phone build; تطبيق خارجي
   as installed is unaffected by this round.
 
 ## Evidence

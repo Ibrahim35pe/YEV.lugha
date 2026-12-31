@@ -2,7 +2,7 @@
 
 Audit of `runtime/`, the Android bridge (`android/yev_android_bridge.c`,
 `yev_android_logic.h`, Java shim) and `src/mobile_tools.rs` at
-270e595 (عاداتي working on device after the closure45 a11y guard
+270e595 (تطبيق خارجي working on device after the closure45 a11y guard
 and closure46 bridge self-deadlock fix). Each candidate was
 verified in code (and, where applicable, NDK headers /
 disassembly / host execution) before fixing. Additions only;

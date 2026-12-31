@@ -19,7 +19,7 @@ Check: `python3 scripts/check_closure60_d.py`
 21/21 + 10/10, Java shim compiles against android-34,
 bridge compiles with NDK clang arm64 + x86_64 at API 21,
 `-Wall -Wextra -Werror`, aapt2 compile+link of the
-عاداتي manifest/resources).
+تطبيق خارجي manifest/resources).
 
 ## Fixed
 
@@ -105,10 +105,10 @@ still not wired, as documented in its header)
 
 ### Template generation
 - The SAF export default file name was
-  `yev-tasks.txt` in every generated app — عاداتي and
-  حساباتي exported under the Tasks name. The template
+  `yev-tasks.txt` in every generated app — تطبيق خارجي and
+  تطبيق خارجي exported under the Tasks name. The template
   transform now rewrites it to `<scheme>.txt`
-  (`adati.txt` / `hisabati.txt` in the synced copies),
+  (`external-app.txt` / `external-app.txt` in the synced copies),
   and the parameterised-template test asserts no
   `yev-tasks` leak. Prior check scripts' template-sync
   transforms (49-d…59-d) gained the same replace;
@@ -144,7 +144,7 @@ still not wired, as documented in its header)
   multi-root TalkBack tree, launcher marker clearing,
   Bluetooth/NFC/sensor callback guards and the
   warm-intent route+URI delivery need the next phone
-  build; عاداتي as installed is unaffected by this
+  build; تطبيق خارجي as installed is unaffected by this
   round.
 
 ## Evidence
@@ -158,7 +158,7 @@ still not wired, as documented in its header)
   javac vs android-34, Java host tests (a11y 21,
   session policy 10), bridge NDK clang arm64 + x86_64
   API 21 `-Werror`, and aapt2 compile+link+dump of
-  the adati manifest/resources (night theme variant
+  the external-app manifest/resources (night theme variant
   present).
 - Prior check scripts 49-d…59-d re-run sequentially
   after the fixes: 0 failures each (template-sync

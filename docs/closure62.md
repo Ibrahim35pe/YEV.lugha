@@ -1,7 +1,7 @@
 # Closure batch 62 — language/library/engine quality
 
 Base `bd1079d`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 
 - **A compiler/runtime:** slice bound 0 is always a boundary in all
   3 runtimes (batch-61 trap broke mobile_ui_test render/ppm on any

@@ -1,7 +1,7 @@
 # Closure batch 58 — language/library/engine quality
 
 Base `9c79b0f`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 
 - **A compiler:** annotations on local functions parse/enforce/
   round-trip; sibling type inference (`x == Option::None`, `xs == []`,

@@ -1,13 +1,13 @@
-# Closure batch 43 — new app «حساباتي» replaces «مهامي»
+# Closure batch 43 — new app «تطبيق خارجي» replaces «تطبيق خارجي»
 
-Ibrahim's order: delete مهامي, make a new app. The مهامي
+Ibrahim's order: delete تطبيق خارجي, make a new app. The تطبيق خارجي
 reference app sources stay in the repo (additions only,
 original preserved; it is also the bridge/shim template
-source), but the deliverable app is now حساباتي.
+source), but the deliverable app is now تطبيق خارجي.
 
 ## App
-- «حساباتي» `com.yev.hisabati` v1.0.0 vc1, Arabic RTL
-  expense/income tracker at `apps/hisabati/` (yevc mobile
+- «تطبيق خارجي» `com.yev.external` v1.0.0 vc1, Arabic RTL
+  expense/income tracker at `apps/external/` (yevc mobile
   init structure: `yev.toml`, `src/main.yev` importing
   `std/mobile_ui.yev` + `std/mobile.yev` by relative path,
   generated `android/`).
@@ -43,29 +43,29 @@ source), but the deliverable app is now حساباتي.
 - One generator divergence found and fixed in
   `src/mobile_tools.rs`: the generated manifest lacked
   `android:windowLayoutInDisplayCutoutMode="shortEdges"`
-  (closure38-a, present in the مهامي manifest). Generated
+  (closure38-a, present in the تطبيق خارجي manifest). Generated
   manifests now match.
 - Selection marker `✓` does not exist in the UI font
   (rendered `?` in the host screenshot); the app uses
   parentheses `(مصروف)` instead.
 
 ## Verification (sequential)
-- Host self-test: 70/70 checks (`YEV HISABATI HOST TEST
+- Host self-test: 70/70 checks (`YEV EXTERNAL HOST TEST
   PASSED`), incl. UI add/delete, totals, filters, both
   keyboards, restart persistence, corrupt/tamper recovery,
   import/export round-trip, frame + semantics + a11y.
-- `yevc mobile check apps/hisabati`: 0 errors
+- `yevc mobile check apps/external`: 0 errors
   (2 warnings: min_android 21 old, custom privacy type).
 - `scripts/check_closure43.py`: 0 failures.
 - cargo fmt clean; cargo clippy --release -D warnings
   clean; cargo test --release 153/153.
 - APK signed (project debug keystore, gitignored),
   apksigner verify v1/v2/v3 true; aapt badging
-  `com.yev.hisabati` vc1 `1.0.0`, label «حساباتي»,
-  launchable `com.yev.hisabati.YevActivity`, only VIBRATE;
+  `com.yev.external` vc1 `1.0.0`, label «تطبيق خارجي»,
+  launchable `com.yev.external.YevActivity`, only VIBRATE;
   dex contains `loadLibrary("yev")`; arm64 lib exports
   `ANativeActivity_onCreate` + all 7 JNI natives under the
-  hisabati prefix; LOAD align 0x4000 (16 KiB).
+  external-app prefix; LOAD align 0x4000 (16 KiB).
 - Rebuild from the same tree reproduces the identical APK
   sha256 `c1d51f3db86fa2431c6e6b5d94dd34616ba51c9daba99809956773fd06eb066e`.
 - Screenshot: host-rendered mui frame (780x1688), NOT a
@@ -95,7 +95,7 @@ crash on screen:
   `yev_android_logic.h`, updated at each milestone.
 - Runtime die/panic and uncaught Java exceptions write the
   same record with signal=0 and a sanitised `msg=`.
-- Next launch: حساباتي reads the file at create and shows
+- Next launch: تطبيق خارجي reads the file at create and shows
   a prominent Arabic banner (reason + last stage + detail
   + "صوّر هذه الشاشة وأرسلها للمطوّر") with an
   «إخفاء تقرير العطل» button that truncates the file.

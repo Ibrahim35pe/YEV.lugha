@@ -1,6 +1,6 @@
 # Closure batch 48 — quality pass (colors, graphics, text, UI, libraries)
 
-Ibrahim: عاداتي works; improve inside — colors, graphics, writing,
+Ibrahim: تطبيق خارجي works; improve inside — colors, graphics, writing,
 engines at highest accuracy; libraries complete anything missing
 without him having to say. No app sent every minute; report first.
 

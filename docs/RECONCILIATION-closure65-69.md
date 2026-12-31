@@ -40,7 +40,7 @@ and are unchanged here.
 - **Android frame — exact proportional scale and the 2560 cap**
   kept, with closure66-d's extreme-dimension checks (updated to the
   2560 cap). The merged bridge/logic/activity are re-synced into
-  `apps/adati` and `apps/hisabati`.
+  `apps/external` and `apps/external`.
 - **Guide** — closure69-a raw-string contract plus the
   `std/arabic_text.yev` pointer and HTML example.
 

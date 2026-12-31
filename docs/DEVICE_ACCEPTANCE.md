@@ -32,7 +32,7 @@ for every fail.
 
 - [ ] APK installs without error; no "app not installed" or
       signature conflict.
-- [ ] App icon and Arabic name «مهامي» appear in the launcher.
+- [ ] App icon and Arabic name «تطبيق خارجي» appear in the launcher.
 - [ ] App info shows only the declared permissions
       (`POST_NOTIFICATIONS`, `VIBRATE`); no INTERNET, camera,
       location, microphone, or biometric permission is listed.

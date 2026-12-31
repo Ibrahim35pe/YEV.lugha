@@ -1,6 +1,6 @@
 # Closure batch 38 — track C: mobile_ui layout/RTL/button clipping
 
-Audit method: rendered «مهامي» frames headlessly through the
+Audit method: rendered «تطبيق خارجي» frames headlessly through the
 `mui_render` path at 1080x1920 (360x640dp @3x), 1080x2400 and
 720x1600 (360x800dp), plus dark mode, notes tab, Arabic
 keyboard open, 12 long tasks, long toast, sensors line, font

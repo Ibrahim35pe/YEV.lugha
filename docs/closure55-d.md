@@ -7,7 +7,7 @@ parity, GC, spawn), the Android bridge
 `src/mobile_tools.rs` (template generation) at ca71e94,
 beyond closure48–54. Each candidate verified in code
 (and, where possible, by reproduction) before fixing.
-Additions only; no app built or sent; عاداتي phone path
+Additions only; no app built or sent; تطبيق خارجي phone path
 untouched except through the shared bridge/shim sources,
 whose generated copies under `apps/*/android` were
 re-synced through the exact `android_template_source`

@@ -1,7 +1,7 @@
 # Closure batch 57 — language/library/engine quality
 
 Base `f2f1999`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 
 - **A compiler:** for-each now iterates non-Copy elements
   (List<String>/struct/List<List>/Array<String>/fn/generic) by

@@ -11,7 +11,7 @@ Audit of all three runtimes (`runtime/yev_rt_aarch64.s`,
 generation) at f2f1999, beyond closure48–56-d. Each
 candidate verified in code (and, where possible, by
 reproduction) before fixing. Additions only; no app
-built or sent; عاداتي phone path untouched except
+built or sent; تطبيق خارجي phone path untouched except
 through the shared bridge/shim sources, whose
 generated copies under `apps/*/android` were re-synced
 through the exact `android_template_source` transform.
@@ -36,7 +36,7 @@ fixed manifest-comment form).
   and YEV emoji/NUL left through `NewStringUTF`
   truncated at the NUL or as bytes the modified
   decoder is not required to accept. BMP text (Arabic)
-  is identical in both encodings, which is why عاداتي
+  is identical in both encodings, which is why تطبيق خارجي
   never showed it. New pure transcoder in the logic
   header (`yev_utf8_to_modified_utf8`,
   `yev_modified_utf8_to_utf8_inplace`, host-tested:
@@ -134,7 +134,7 @@ fixed manifest-comment form).
   all three runtimes assemble. Emoji/NUL transcoding
   on the real share/import/a11y paths, permission
   revocation sync and the API 21–22 fallbacks need
-  the next phone build; عاداتي as installed is
+  the next phone build; تطبيق خارجي as installed is
   unaffected by this round.
 
 ## Evidence

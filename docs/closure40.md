@@ -5,7 +5,7 @@ engine or the app itself?
 
 ## Bisect evidence
 - Minimal hello (all 28 bridge entry points, same build
-  path, byte-identical dex) and مهامي both start and render
+  path, byte-identical dex) and تطبيق خارجي both start and render
   under Unicorn AArch64 emulation of the real arm64
   libyev.so, including fresh/valid/corrupt/garbage/old
   saved state. Sequential native startup is sound.
@@ -23,7 +23,7 @@ scan and could be swept in the second alloc, then written
 through dangling. First frame allocates >16MiB, so a
 collect lands during startup every launch. The x86-64 twin
 spills every callee-saved register; host tests cannot see
-this. **Engine/runtime fault, not مهامي app code.**
+this. **Engine/runtime fault, not تطبيق خارجي app code.**
 
 ## Fixes
 - alloc_zero + free spill x20-x28 (272-byte frame);

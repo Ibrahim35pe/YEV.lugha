@@ -1,7 +1,7 @@
 # Closure batch 59 — language/library/engine quality
 
 Base `1c9a21e`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 
 - **A compiler:** nested variant patterns (`Option::Some(Option::Some(v))`,
   struct/literal/range payloads, nested if/while-let, let-else, pattern

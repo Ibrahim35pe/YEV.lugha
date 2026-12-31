@@ -20,7 +20,7 @@ Check: `python3 scripts/check_closure62_d.py`
 26/26 + 10/10, Java shim compiles against android-34,
 bridge compiles with NDK clang arm64 + x86_64 at API 21,
 `-Wall -Wextra -Werror`, aapt2 compile+link of the
-عاداتي manifest/resources).
+تطبيق خارجي manifest/resources).
 
 ## Fixed
 
@@ -63,7 +63,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   joining the bridge thread and rebuilding the app
   mid-session. Added to the generated manifest and
   to the three shipped app manifests (`android/app`,
-  عاداتي, حساباتي). All three values are API 1, safe
+  تطبيق خارجي, تطبيق خارجي). All three values are API 1, safe
   at minSdk 21; aapt2 link verified.
 - iOS Info.plist emitted a usage-description key
   once per permission, so permissions sharing a key
@@ -115,7 +115,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   DPAD/Shift+Tab navigation, SIM-change without
   recreation, ClipData share through the launcher,
   and the Kashmiri RTL seed need the next phone
-  build; عاداتي as installed is unaffected by this
+  build; تطبيق خارجي as installed is unaffected by this
   round.
 - iOS generation is file generation only (no
   macOS/Xcode here): the plist/privacy dedup is
@@ -132,7 +132,7 @@ bridge compiles with NDK clang arm64 + x86_64 at API 21,
   javac vs android-34, Java host tests (a11y 26,
   session policy 10), bridge NDK clang arm64 +
   x86_64 API 21 `-Werror`, and aapt2 compile+link+
-  dump of the adati manifest/resources (night theme
+  dump of the external-app manifest/resources (night theme
   variant present; new configChanges values link).
 - Prior check script 61-d re-run after the fixes:
   0 failures.

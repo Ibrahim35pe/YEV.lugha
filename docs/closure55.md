@@ -1,7 +1,7 @@
 # Closure batch 55 — language/library/engine quality
 
 Base `ca71e94`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 
 - **A compiler:** trait default methods implemented (guide claimed them,
   parser rejected bodies) — synthesized per impl, contracts enforced,

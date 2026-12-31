@@ -1,4 +1,4 @@
-# Closure batch 34 — track C: real Android app «مهامي»
+# Closure batch 34 — track C: real Android app «تطبيق خارجي»
 
 ## What exists
 
@@ -6,7 +6,7 @@ A complete, usable Arabic RTL Android app written in YEV
 (`android/app/yev_tasks.yev`, ~2,350 lines), adapted to Android by the
 toolchain bridge (`android/yev_android_bridge.c`) and the Java shim
 (`android/java/com/yev/tasks/`, the FlutterActivity role — no app logic).
-Package `com.yev.tasks`, label «مهامي» (ar) / "YEV Tasks", version 1.1.0
+Package `com.yev.tasks`, label «تطبيق خارجي» (ar) / "YEV Tasks", version 1.1.0
 (versionCode 2), minSdk 21, targetSdk 34, fully offline (no INTERNET
 permission; only POST_NOTIFICATIONS + VIBRATE).
 

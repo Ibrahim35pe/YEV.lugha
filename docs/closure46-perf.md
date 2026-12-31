@@ -1,7 +1,7 @@
 # Closure batch 46-perf — frame cost (engine, not app)
 
 After the closure46 ANR fix, Audit C measured an 810x1800
-حساباتي frame at 146ms host (phone est. 0.5–1.5s): text
+تطبيق خارجي frame at 146ms host (phone est. 0.5–1.5s): text
 supersampling ~75% of label cost with no glyph cache,
 canvas new+clear double fill 35–43ms, GC churn ~30MB per
 frame, letterbox re-dirty causing perpetual redraw, touch
@@ -12,7 +12,7 @@ built and verified locally, NOT sent, NOT pushed.
 
 ## Host measurement (same harness before/after)
 
-Harness: حساباتي seeded with 6 entries, 810x1800 frame,
+Harness: تطبيق خارجي seeded with 6 entries, 810x1800 frame,
 3 cold + 30 timed frames, checksum over sampled pixels.
 
 - Before (29fbd5f): cold ~222ms, median 221ms, min 217ms.
@@ -52,7 +52,7 @@ Harness: حساباتي seeded with 6 entries, 810x1800 frame,
    (~30ms host). `gfx_canvas_ensure_size` reuses a
    same-size buffer; `mui_render_over` skips the second
    background clear when the buffer was just filled with
-   the background. حساباتي carries the label cache across
+   the background. تطبيق خارجي carries the label cache across
    frames; the pixel buffer still moves to the bridge
    each frame (ownership), now pre-sized and filled once.
 4. Blit fast paths: 1:1 direct format convert, integer-
@@ -70,7 +70,7 @@ Harness: حساباتي seeded with 6 entries, 810x1800 frame,
 
 ## Deliverable (built, NOT sent)
 
-حساباتي v1.0.3 versionCode 4 rebuilt with fresh yevc,
+تطبيق خارجي v1.0.3 versionCode 4 rebuilt with fresh yevc,
 same package/key. Screenshot host-rendered, not device
 capture, UI unchanged. Phone verdict still pending; do
 not claim responsiveness until Ibrahim confirms and

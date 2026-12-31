@@ -1,7 +1,7 @@
 # Closure batch 61 — language/library/engine quality
 
 Base `d26c812`, 118 std units (no new), no push until ارفع, no app sent.
-Phone: عاداتي works; new paths host-proven only.
+Phone: تطبيق خارجي works; new paths host-proven only.
 
 - **A compiler/runtime:** `String.slice` bounds inside a multi-byte
   character now trap in all 3 runtimes (was invalid UTF-8 output);
